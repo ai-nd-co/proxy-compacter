@@ -1,0 +1,275 @@
+// Idle-wake compaction against the real proxy process and a fake local upstream (no GLM, no network): a main
+// conversation quiet longer than COMPACT_IDLE_SECS and at least COMPACT_IDLE_MIN_TOKENS big is compacted before its
+// next request goes out, and nothing of that request reaches the upstream until the compaction has settled.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { sessionKey } from '../src/trigger.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const listen = (srv) => new Promise((r) => srv.listen(0, '127.0.0.1', () => r(srv.address().port)));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(cond, ms = 15000) { const end = Date.now() + ms; while (!cond()) { if (Date.now() > end) throw new Error('timed out waiting'); await sleep(25); } }
+
+// A main-thread request; `hour`: its cache breakpoint asks for the 1-hour TTL (Claude Code's main threads do, its
+// subagents do not). `turns` grows the conversation like the next request of the same session.
+function body({ turns = 20, hour = true, sid = 'iw-1', first = 'context' } = {}) {
+  const messages = [
+    { role: 'user', content: [{ type: 'text', text: first }] },
+    { role: 'system', content: [{ type: 'text', text: 'claude.md' }] },
+  ];
+  for (let i = 0; i < turns; i++) {
+    messages.push({ role: 'assistant', content: [{ type: 'text', text: `answer ${i} ` + 'x'.repeat(400) }] });
+    messages.push({ role: 'user', content: [{ type: 'text', text: `question ${i}` }] });
+  }
+  if (hour) messages.at(-1).content[0].cache_control = { type: 'ephemeral', ttl: '1h' };
+  return JSON.stringify({ model: 'm', metadata: { user_id: JSON.stringify({ session_id: sid }) }, tools: [{ name: 'T' }], messages, stream: false });
+}
+
+function post(port, payload, { abortAfterMs } = {}) {
+  return new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port, path: '/v1/messages', method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer test' } }, (res) => {
+      let b = ''; res.on('data', (c) => (b += c)); res.on('end', () => resolve({ status: res.statusCode, body: b }));
+    });
+    req.on('error', () => resolve({ status: 'aborted' }));
+    if (abortAfterMs) setTimeout(() => req.destroy(), abortAfterMs);
+    req.end(payload);
+  });
+}
+
+// Fake upstream: records each request's raw bytes and whether the compactor's mark existed when it arrived; answers
+// with `usageTokens` of input so the proxy knows the conversation's real context.
+async function upstream(t, mark, usageTokens = 5000) {
+  const seen = [];
+  const srv = http.createServer((req, res) => {
+    const chunks = []; req.on('data', (c) => chunks.push(c)); req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      seen.push({ raw, body: JSON.parse(raw), markAtArrival: fs.existsSync(mark), at: Date.now() });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: usageTokens } }));
+    });
+  });
+  const port = await listen(srv);
+  t.after(() => srv.close());
+  return { port, seen };
+}
+
+async function proxy(t, upPort, store, env) {
+  const probe = http.createServer(); const port = await listen(probe); probe.close();
+  const proc = spawn(process.execPath, [path.join(here, '..', 'src', 'proxy.mjs')], {
+    env: { ...process.env, PORT: String(port), UPSTREAM: `http://127.0.0.1:${upPort}`, STORE_DIR: store,
+      COMPACTOR: path.join(here, 'fixtures', 'idle-compactor.mjs'), COMPACT_TRIGGER: '1000000000', COMPACT_MIN_SPAN: '0',
+      COMPACT_FRACTION: '0.75', COMPACT_IDLE_SECS: '1', ...env },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  const p = { port, proc, log: '' };
+  proc.stderr.on('data', (c) => (p.log += c));
+  p.exited = new Promise((r) => proc.on('exit', r));
+  t.after(() => proc.kill('SIGKILL'));
+  await until(() => p.log.includes('proxy on'));
+  return p;
+}
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'pc-iw-'));
+const count = (log, re) => (log.match(re) || []).length;
+
+test('idle and over the threshold: the request is held, compacted, then forwarded once on the compacted conversation', async (t) => {
+  const dir = tmp(), mark = path.join(dir, 'mark');
+  const up = await upstream(t, mark);
+  const p = await proxy(t, up.port, path.join(dir, 'store'), { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TEST_DELAY_MS: '1500', COMPACT_TEST_MARK: mark });
+  assert.match(p.log, /idleWake=1000@1s/);
+  assert.equal((await post(p.port, body({ turns: 20 }))).status, 200);   // first request: nothing known, never idle
+  assert.equal(up.seen.length, 1);
+  assert.ok(!p.log.includes('idle-wake compaction:'), 'the first request is not an idle wake');
+  await sleep(1300);                                                      // quiet longer than COMPACT_IDLE_SECS
+  const t0 = Date.now();
+  const pending = post(p.port, body({ turns: 21 }));
+  await until(() => p.log.includes('request held'));
+  await sleep(300);                                                       // mid-compaction
+  assert.equal(up.seen.length, 1, 'nothing reached the upstream while the compaction ran');
+  // the same conversation without the 1-hour breakpoint (any main request of the key) waits too
+  const sameKey = post(p.port, body({ turns: 21, hour: false }));
+  await sleep(200);
+  assert.equal(up.seen.length, 1, 'a same-key request does not bypass the hold');
+  const r = await pending;
+  assert.equal(r.status, 200);
+  assert.equal((await sameKey).status, 200);
+  assert.equal(up.seen.length, 3, 'each forwarded exactly once');
+  assert.ok(up.seen.slice(1).every((x) => x.markAtArrival), 'both reached the upstream only after the compaction finished');
+  assert.ok(up.seen.slice(1).every((x) => JSON.stringify(x.body.messages).includes('idle stub:')), 'both on the compacted conversation');
+  assert.ok(up.seen[1].at - t0 >= 700, 'it waited for the compaction');
+  assert.ok(JSON.stringify(up.seen[1].body.messages).includes('idle stub:'), 'on the compacted conversation');
+  assert.ok(up.seen[1].body.messages.length < JSON.parse(body({ turns: 21 })).messages.length);
+  assert.match(p.log, /idle-wake compaction: iw-1-[0-9a-f]{10} idle 0 min, context 5000 \(usage\), threshold 1000, fraction 0\.75; request held/);
+  assert.match(p.log, /idle-wake compaction: iw-1-[0-9a-f]{10} done in \d+\.\d s, 5000 -> \d+ est tokens, request waited \d+\.\d s/);
+  assert.equal(count(p.log, /\[compact\] iw-1-[0-9a-f]{10}: start at/g), 1, 'one compaction');
+  // the next request right after is not idle: forwarded under the new rule, no second compaction
+  await post(p.port, body({ turns: 22 }));
+  assert.equal(count(p.log, /\[compact\] iw-1-[0-9a-f]{10}: start at/g), 1);
+  assert.ok(JSON.stringify(up.seen.at(-1).body.messages).includes('idle stub:'));
+});
+
+test('under the threshold, not idle, or a subagent (no 1-hour cache): forwarded unchanged, no compaction', async (t) => {
+  const dir = tmp(), mark = path.join(dir, 'mark');
+  const up = await upstream(t, mark);
+  const p = await proxy(t, up.port, path.join(dir, 'store'), { COMPACT_IDLE_MIN_TOKENS: '100000', COMPACT_TEST_DELAY_MS: '10', COMPACT_TEST_MARK: mark });
+  // under the threshold (usage says 5000)
+  await post(p.port, body({ turns: 20 }));
+  await sleep(1300);
+  const under = body({ turns: 21 });
+  await post(p.port, under);
+  assert.equal(up.seen[1].raw, under, 'under the threshold: byte-identical');
+  const q = await proxy(t, up.port, path.join(dir, 'store2'), { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TEST_DELAY_MS: '10', COMPACT_TEST_MARK: mark, COMPACT_IDLE_SECS: '30' });
+  // not idle (30 s window)
+  await post(q.port, body({ sid: 'iw-2', turns: 20 }));
+  await sleep(200);
+  const notIdle = body({ sid: 'iw-2', turns: 21 });
+  await post(q.port, notIdle);
+  assert.equal(up.seen.at(-1).raw, notIdle, 'not idle: byte-identical');
+  const r = await proxy(t, up.port, path.join(dir, 'store3'), { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TEST_DELAY_MS: '10', COMPACT_TEST_MARK: mark });
+  // a subagent: idle and big, but its cache breakpoints use the default 5-minute TTL
+  await post(r.port, body({ sid: 'iw-3', turns: 20, hour: false, first: 'subagent task' }));
+  await sleep(1300);
+  const sub = body({ sid: 'iw-3', turns: 21, hour: false, first: 'subagent task' });
+  await post(r.port, sub);
+  assert.equal(up.seen.at(-1).raw, sub, 'subagent: byte-identical');
+  for (const x of [p, q, r]) assert.ok(!x.log.includes('idle-wake compaction'), x.log);
+  assert.ok(!fs.existsSync(mark), 'no compaction ran');
+  assert.ok(!fs.existsSync(path.join(dir, 'store3', 'idle-seen.json')), 'a subagent is not even recorded');
+});
+
+test('a failed compaction is retried once; a second failure forwards the request unchanged and says so', async (t) => {
+  const dir = tmp(), mark = path.join(dir, 'mark');
+  const up = await upstream(t, mark);
+  const p = await proxy(t, up.port, path.join(dir, 'store'), { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TEST_DELAY_MS: '200', COMPACT_TEST_FAIL: '99', COMPACT_TEST_MARK: mark });
+  await post(p.port, body({ turns: 20 }));
+  await sleep(1300);
+  const b = body({ turns: 21 });
+  const r = await post(p.port, b);
+  assert.equal(r.status, 200, 'the request is never failed because of this feature');
+  assert.equal(up.seen.length, 2);
+  assert.equal(up.seen[1].raw, b, 'forwarded as it would have been: byte-identical');
+  assert.match(p.log, /idle-wake compaction: iw-1-[0-9a-f]{10} attempt 1 failed \(stub failure 1\); retrying once/);
+  assert.match(p.log, /idle-wake compaction failed: iw-1-[0-9a-f]{10} after \d+\.\d s \(stub failure 2\); forwarded uncompacted/);
+  assert.equal(count(p.log, /\[compact\] iw-1-[0-9a-f]{10}: start at/g), 2, 'exactly two attempts');
+});
+
+test('one failure then success: the retry compacts and the request goes out compacted', async (t) => {
+  const dir = tmp(), mark = path.join(dir, 'mark');
+  const up = await upstream(t, mark);
+  const p = await proxy(t, up.port, path.join(dir, 'store'), { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TEST_DELAY_MS: '100', COMPACT_TEST_FAIL: '1', COMPACT_TEST_MARK: mark });
+  await post(p.port, body({ turns: 20 }));
+  await sleep(1300);
+  await post(p.port, body({ turns: 21 }));
+  assert.equal(up.seen.length, 2);
+  assert.equal(up.seen[1].markAtArrival, true);
+  assert.ok(JSON.stringify(up.seen[1].body.messages).includes('idle stub:'));
+  assert.ok(!p.log.includes('forwarded uncompacted'));
+});
+
+test('a caller that gives up while held is not forwarded; its retry joins the same compaction and goes out compacted', async (t) => {
+  const dir = tmp(), mark = path.join(dir, 'mark');
+  const up = await upstream(t, mark);
+  const p = await proxy(t, up.port, path.join(dir, 'store'), { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TEST_DELAY_MS: '1500', COMPACT_TEST_MARK: mark });
+  await post(p.port, body({ turns: 20 }));
+  await sleep(1300);
+  const first = await post(p.port, body({ turns: 21 }), { abortAfterMs: 300 });   // a client timeout mid-hold
+  assert.equal(first.status, 'aborted');
+  const retry = await post(p.port, body({ turns: 21 }));                          // arrives while the compaction runs
+  assert.equal(retry.status, 200);
+  await until(() => /caller disconnected during idle-wake compaction; not forwarded/.test(p.log));
+  assert.equal(up.seen.length, 2, 'the abandoned attempt never reached the upstream; the retry did, once');
+  assert.equal(up.seen[1].markAtArrival, true);
+  assert.ok(JSON.stringify(up.seen[1].body.messages).includes('idle stub:'));
+  assert.match(p.log, /request waited \d+\.\d s for the running compaction \(done\)/);
+  assert.equal(count(p.log, /\[compact\] iw-1-[0-9a-f]{10}: start at/g), 1, 'joined, not duplicated');
+});
+
+test('restart: a persisted last-seen time keeps idle detection; with no record the first request is not idle', async (t) => {
+  const dir = tmp(), mark = path.join(dir, 'mark'), store = path.join(dir, 'store');
+  const up = await upstream(t, mark);
+  const env = { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TEST_DELAY_MS: '10', COMPACT_TEST_MARK: mark };
+  const a = await proxy(t, up.port, store, env);
+  await post(a.port, body({ turns: 20 }));
+  const seenFile = path.join(store, 'idle-seen.json');
+  const rec = JSON.parse(fs.readFileSync(seenFile, 'utf8'));
+  assert.equal(Object.keys(rec).length, 1);
+  assert.match(Object.keys(rec)[0], /^iw-1-[0-9a-f]{10}$/);
+  a.proc.kill('SIGTERM'); await a.exited;
+  // a restarted proxy with the record: the conversation's quiet time counts from before the restart
+  const b = await proxy(t, up.port, store, env);
+  await sleep(1300);
+  await post(b.port, body({ turns: 21 }));
+  assert.match(b.log, /idle-wake compaction: iw-1-[0-9a-f]{10} idle 0 min, context \d+ \(estimate\)/, 'after a restart: the calibrated estimate');
+  assert.equal(up.seen.at(-1).markAtArrival, true);
+  b.proc.kill('SIGTERM'); await b.exited;
+  // with no record: the first request after the restart is not idle
+  fs.rmSync(seenFile); fs.rmSync(mark);
+  const c = await proxy(t, up.port, store, env);
+  await sleep(1300);
+  const n = up.seen.length;
+  await post(c.port, body({ sid: 'iw-1', turns: 23 }));
+  assert.ok(!c.log.includes('idle-wake compaction'), 'no record: not idle');
+  assert.ok(!fs.existsSync(mark));
+  assert.equal(up.seen.length, n + 1);
+});
+
+test('env unset (feature off): an idle, big main conversation is forwarded byte-identical and nothing is recorded', async (t) => {
+  const dir = tmp(), mark = path.join(dir, 'mark'), store = path.join(dir, 'store');
+  const up = await upstream(t, mark, 5_000_000);
+  const p = await proxy(t, up.port, store, { COMPACT_IDLE_MIN_TOKENS: '', COMPACT_TEST_DELAY_MS: '10', COMPACT_TEST_MARK: mark });
+  assert.ok(!p.log.includes('idleWake='), 'the startup line is as before');
+  const b1 = body({ turns: 20 }), b2 = body({ turns: 21 });
+  await post(p.port, b1);
+  await sleep(1300);
+  await post(p.port, b2);
+  // negative control for the hold test above: without the feature the same timeline reaches the upstream uncompacted
+  assert.equal(up.seen[0].raw, b1);
+  assert.equal(up.seen[1].raw, b2);
+  assert.equal(up.seen[1].markAtArrival, false);
+  assert.ok(!p.log.includes('idle-wake'));
+  assert.ok(!fs.existsSync(path.join(store, 'idle-seen.json')), 'no last-seen file');
+});
+
+test('a restart during the hold: the retry is still an idle wake and is compacted before it goes out', async (t) => {
+  const dir = tmp(), mark = path.join(dir, 'mark'), store = path.join(dir, 'store');
+  const up = await upstream(t, mark);
+  // last request two hours ago (persisted by an earlier process): older than the once-a-minute throttle
+  fs.mkdirSync(store, { recursive: true });
+  fs.writeFileSync(path.join(store, 'idle-seen.json'), JSON.stringify({ [sessionKey(JSON.parse(body()))]: Date.now() - 7_200_000 }));
+  const a = await proxy(t, up.port, store, { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TEST_DELAY_MS: '5000', COMPACT_TEST_MARK: mark });
+  const lost = post(a.port, body({ turns: 21 }));
+  await until(() => a.log.includes('request held'));
+  const joined = post(a.port, body({ turns: 21 }));          // a retry that joins the hold
+  await sleep(200);
+  a.proc.kill('SIGKILL'); await a.exited;                    // the proxy dies mid-hold
+  assert.equal((await lost).status, 'aborted');
+  assert.equal((await joined).status, 'aborted');
+  assert.equal(up.seen.length, 0, 'the held requests never reached the upstream');
+  const b = await proxy(t, up.port, store, { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TEST_DELAY_MS: '10', COMPACT_TEST_MARK: mark });
+  await post(b.port, body({ turns: 21 }));                   // the client's retry, right away
+  assert.match(b.log, /idle-wake compaction: iw-1-[0-9a-f]{10} idle 120 min/, 'neither held arrival was persisted');
+  assert.equal(up.seen.length, 1);
+  assert.equal(up.seen[0].markAtArrival, true);
+  assert.ok(JSON.stringify(up.seen[0].body.messages).includes('idle stub:'));
+});
+
+test('an idle wake over the hard cap shares one hold budget with the hard-cap path (no second full wait)', async (t) => {
+  const dir = tmp(), mark = path.join(dir, 'mark');
+  const up = await upstream(t, mark);
+  const p = await proxy(t, up.port, path.join(dir, 'store'), { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TEST_DELAY_MS: '5000',
+    COMPACT_TEST_MARK: mark, COMPACT_TOTAL_TIMEOUT_MS: '500', COMPACT_HARD_CAP: '2000' });
+  await post(p.port, body({ turns: 3 }));                    // small: under the hard cap, nothing compacted
+  await sleep(1300);
+  const t0 = Date.now();
+  const r = await post(p.port, body({ turns: 21 }));         // idle, and over the hard cap; the compactor never finishes in time
+  const waited = Date.now() - t0;
+  assert.equal(r.status, 200);
+  assert.match(p.log, /idle-wake compaction failed: iw-1-[0-9a-f]{10} after \d+\.\d s \(not done within 1 s\); forwarded uncompacted/);
+  assert.ok(waited >= 450, `held for the budget (${waited} ms)`);
+  assert.ok(waited < 850, `one 500 ms budget, not two (${waited} ms)`);
+});

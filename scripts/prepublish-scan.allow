@@ -1,0 +1,9 @@
+# Known-neutral values the generic identifier patterns of scripts/prepublish-scan.sh would otherwise report: one Perl
+# regex per line, matched case-insensitively and replaced by a space before the line is checked again. Each entry ends
+# in a lookahead for its delimiter, so a longer real value that starts the same way (/home/me-team, /home/u.name) is
+# still reported, and a delimiter that starts the next value is left in place.
+# synthetic home directories in test fixtures
+/home/(?:u|me|x)(?=[/'"`]|$)
+[/\\]{1,2}Users[/\\]{1,2}(?:me|u)(?=[/\\'"`]|$)
+# synthetic Telegram chat ids in test fixtures
+-1000000000[0-9]{3}(?![0-9])

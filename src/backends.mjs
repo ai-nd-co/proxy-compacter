@@ -1,0 +1,446 @@
+// Summariser backends: who writes the notes. One interface for all of them:
+//
+//   backend.complete({ system, messages, maxOutput, timeoutMs }) -> { text, thinkingText?, usage?, stop }
+//   backend.{ name, model, label, contextTokens, supportsThinking }
+//
+// `glm` is the HTTP Messages call in compactor.mjs (fetchJson), unchanged: its complete() is built there
+// (glmBackend). The two here run the person's own CLI, with their own login, in print mode:
+//
+//   claude-cli  `claude -p --output-format json`, system prompt from a file, no tools, no MCP servers, no settings
+//               files (which could route it back through this proxy), no session saved
+//   codex-cli   `codex exec --sandbox read-only --json -o <file> --ephemeral --disable shell_tool --disable
+//               unified_exec` in an empty directory: no command tool, no session saved
+//
+// Each call gets its own empty working directory (mode 700, removed afterwards: it holds the prompt), the prompt on
+// stdin, a minimal environment (childEnv: what the CLI needs to start and find its own login, no credentials of this
+// process), and the call's deadline; at the deadline the child's whole process group is killed by pid. Nothing limits
+// the backend's thinking: no effort, thinking or output-token setting is passed unless the operator sets one.
+// Failures are thrown as errors with a category `code` (CLI_TIMEOUT, CLI_EXIT, CLI_AUTH, CLI_BAD_OUTPUT, CLI_ERROR,
+// CLI_SPAWN, CLI_SETUP) and never carry the child's output, which may quote the material. The isolation flags are
+// required: a CLI whose help does not list them is refused (CLI_SETUP) before any conversation text is sent.
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export const CLI_BACKENDS = ['claude-cli', 'codex-cli'];
+export const BACKEND_NAMES = ['glm', ...CLI_BACKENDS];
+// the context window assumed when none is configured: a Sonnet-class or GPT-5-class model's
+export const DEFAULT_CONTEXT_TOKENS = { 'claude-cli': 200000, 'codex-cli': 200000 };
+export const DEFAULT_MODEL = { 'claude-cli': 'sonnet', 'codex-cli': null };
+const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
+const KILL_GRACE_MS = 3000;
+
+// The chunk size (material tokens, compactor's estimate) one call may carry so the call fits the backend's window:
+// room is kept for the prompt's own text and for the answer with its thinking. Infinity when the window is unknown.
+export const PROMPT_RESERVE_TOKENS = 16000, OUTPUT_RESERVE_TOKENS = 64000;
+export function fitChunkTokens(contextTokens) {
+  if (!Number.isFinite(contextTokens) || contextTokens <= 0) return Number.POSITIVE_INFINITY;
+  return Math.max(4000, Math.floor((contextTokens - PROMPT_RESERVE_TOKENS - OUTPUT_RESERVE_TOKENS) * 0.85));
+}
+
+export const backendError = (code, message, extra = {}) => Object.assign(new Error(message), { name: 'BackendError', code, ...extra });
+
+// --- the prompt as text ------------------------------------------------------------------------------------------
+// A CLI takes one prompt, not a message list: the messages are rendered in order, each turn under a role line. A
+// single user message (layout 1) is its own text. Tool calls and results (layout 2/3 excerpts) become labelled text.
+const flatten = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.map((b) => (b?.type === 'text' ? b.text : `[${b?.type || 'unknown'} block]`)).join('\n') : '');
+export function renderMessages(messages) {
+  if (!Array.isArray(messages)) return '';
+  if (messages.length === 1 && messages[0]?.role === 'user' && typeof messages[0].content === 'string') return messages[0].content;
+  return messages.map((m) => {
+    const blocks = typeof m.content === 'string' ? [{ type: 'text', text: m.content }] : (Array.isArray(m.content) ? m.content : []);
+    const body = blocks.map((b) => {
+      if (b?.type === 'text') return b.text;
+      if (b?.type === 'tool_use') return `[tool call: ${b.name}]\n${JSON.stringify(b.input ?? {})}`;
+      if (b?.type === 'tool_result') return `[tool result${b.is_error ? ', error' : ''}]\n${flatten(b.content)}`;
+      return `[${b?.type || 'unknown'} block]`;
+    }).join('\n\n');
+    return `[[${m.role === 'assistant' ? 'assistant' : 'user'} turn]]\n${body}`;
+  }).join('\n\n');
+}
+
+// --- finding and spawning the binary -----------------------------------------------------------------------------
+// No shell: the binary is found on PATH here and spawned with an argument array. On Windows an npm `.cmd` shim is
+// read for the script it starts, which is then run with this node; any other `.cmd`/`.bat` goes through cmd.exe with
+// every argument quoted, and an argument cmd.exe could misread (a quote, %, a line break) is refused.
+const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
+const isExec = (p, platform) => {
+  if (!isFile(p)) return false;
+  if (platform === 'win32') return true;
+  try { fs.accessSync(p, fs.constants.X_OK); return true; } catch { return false; }
+};
+// Windows: a bare name tries PATHEXT's extensions only (npm also writes an extensionless sh launcher next to the .cmd,
+// which Windows cannot start); a name with an extension is taken as it is. A path is made absolute here, as the child
+// runs in its own directory.
+export function findOnPath(name, { env = process.env, platform = process.platform } = {}) {
+  const win = platform === 'win32';
+  const pathext = String(env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
+  const exts = !win ? [''] : (path.extname(name) ? [''] : pathext);
+  const withExt = (base) => [...new Set(exts.flatMap((e) => [base + e.toLowerCase(), base + e]))];
+  if (/[\\/]/.test(name)) return withExt(path.resolve(name)).find((p) => isExec(p, platform)) || null;
+  const dirs = String((win ? env.Path ?? env.PATH : env.PATH) || '').split(win ? ';' : ':').map((d) => d.replace(/^"(.*)"$/, '$1')).filter(Boolean);
+  for (const d of dirs) for (const p of withExt(path.resolve(d, name))) if (isExec(p, platform)) return p;
+  return null;
+}
+// the script an npm cmd-shim starts: `"%dp0%\node_modules\pkg\cli.js" %*` (also %~dp0), or the native executable
+// a package's bin names (Claude Code 2.1 declares bin/claude.exe)
+export function shimScript(cmdPath) {
+  let text;
+  try { text = fs.readFileSync(cmdPath, 'utf8'); } catch { return null; }
+  const m = /"%~?dp0%?\\([^"%]+?\.(?:c|m)?js|[^"%]+?\.exe)"/i.exec(text);
+  if (!m) return null;
+  const script = path.join(path.dirname(cmdPath), ...m[1].split('\\'));
+  return isFile(script) ? script : null;
+}
+// A batch file that is not an npm shim would need cmd.exe, a shell: it is refused, and the binary is set to the .exe or
+// the script itself (COMPACT_CLAUDE_BIN, COMPACT_CODEX_BIN).
+export function resolveCommand(bin, args, { env = process.env, platform = process.platform } = {}) {
+  const found = findOnPath(bin, { env, platform });
+  if (!found) throw backendError('CLI_SPAWN', `${bin}: not found on PATH`);
+  if (platform === 'win32' && /\.(?:cmd|bat)$/i.test(found)) {
+    const script = shimScript(found);
+    if (script) return /\.exe$/i.test(script) ? { command: script, args } : { command: process.execPath, args: [script, ...args] };
+    throw backendError('CLI_SPAWN', `${path.basename(found)} is a batch file that is not an npm shim; set the binary to the .exe or the script it runs`);
+  }
+  if (platform === 'win32' && /\.js$|\.mjs$|\.cjs$/i.test(found)) return { command: process.execPath, args: [found, ...args] };
+  return { command: found, args };
+}
+
+// children still running, killed when this process exits (a detached child would outlive it)
+const live = new Set();
+let exitHook = false;
+// POSIX: the child leads its own process group, and the whole group is signalled whether or not the leader is still
+// there (a descendant may hold the pipes open after it exited). `sync`: from the exit hook, where no timer runs any
+// more, so SIGKILL at once. Windows: taskkill /T while the leader lives (a descendant of a leader already gone is not
+// reached; see README).
+function killTree(child, platform = process.platform, sync = false) {
+  if (!child.pid) return;
+  if (platform === 'win32') {
+    if (child.exitCode != null || child.signalCode != null) return;
+    const args = ['/pid', String(child.pid), '/T', '/F'];
+    if (sync) spawnSync('taskkill', args, { stdio: 'ignore', windowsHide: true });
+    else spawn('taskkill', args, { stdio: 'ignore', windowsHide: true }).on('error', () => {}).unref();
+    return;
+  }
+  const group = (sig) => { try { process.kill(-child.pid, sig); return true; } catch { return false; } };
+  if (sync) { group('SIGKILL'); return; }
+  if (!group('SIGTERM')) { try { child.kill('SIGTERM'); } catch { /* gone */ } }
+  const t = setTimeout(() => group('SIGKILL'), KILL_GRACE_MS);
+  t.unref();
+}
+
+// Runs one child to completion: { code, signal, stdout, stderr, timedOut }. Never rejects for the child's own failure.
+export function runChild({ command, args, windowsVerbatimArguments, stdin = '', cwd, env, timeoutMs, platform = process.platform }) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+        windowsVerbatimArguments: !!windowsVerbatimArguments, detached: platform !== 'win32' });
+    } catch (e) {
+      reject(backendError('CLI_SPAWN', `could not start ${path.basename(command)} (${e.code || e.name})`));
+      return;
+    }
+    live.add(child);
+    if (!exitHook) {
+      exitHook = true;
+      process.once('exit', () => { for (const c of live) killTree(c, process.platform, true); });
+    }
+    const out = [], err = [];
+    let outBytes = 0, errBytes = 0, timedOut = false, tooBig = false, settled = false;
+    // a child stays in `live` until it has gone, past a timeout too, so the exit hook still takes it
+    const finish = (v) => { if (settled) return; settled = true; clearTimeout(timer); resolve(v); };
+    child.stdout.on('data', (d) => { outBytes += d.length; if (outBytes > MAX_OUTPUT_BYTES) { tooBig = true; killTree(child, platform); } else out.push(d); });
+    child.stderr.on('data', (d) => { if (errBytes < 65536) { err.push(d); errBytes += d.length; } });
+    child.stdin.on('error', () => { /* the child stopped reading: its exit says why */ });
+    child.on('error', (e) => {
+      live.delete(child);
+      if (settled) return;
+      settled = true; clearTimeout(timer);
+      reject(backendError('CLI_SPAWN', `could not start ${path.basename(command)} (${e.code || e.name})`));
+    });
+    child.on('close', (code, signal) => {
+      live.delete(child);
+      // whatever the CLI left running in its group goes with it (POSIX)
+      if (platform !== 'win32') killTree(child, platform);
+      finish({ code, signal, timedOut, tooBig, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') });
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree(child, platform);
+      // the deadline is the caller's: it does not wait for the child to go
+      finish({ code: null, signal: 'SIGTERM', timedOut: true, tooBig, stdout: '', stderr: '' });
+    }, Math.max(1, timeoutMs));
+    child.stdin.end(stdin);
+  });
+}
+
+// The child's environment: only the names a CLI needs to start, find its own login and reach the network (an allow
+// list), never this process's credentials or the rest of its environment. COMPACT_BACKEND_ENV adds names (comma
+// separated; `PREFIX_*` for a prefix), e.g. OPENAI_API_KEY for a Codex that logs in with a key. STRIPPED_ENV never passes,
+// even when named: ANTHROPIC_BASE_URL may point at this very proxy (a recursion: the summary call would be compacted by
+// the proxy it serves); ANTHROPIC_CUSTOM_HEADERS can carry the client key; GLM_API_KEY and the client key are not the
+// child's.
+export const STRIPPED_ENV = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'GLM_API_KEY', 'COMPACT_CLIENT_KEY', 'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT'];
+export const CHILD_ENV = [
+  // POSIX
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LANGUAGE', 'TZ', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
+  'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS',
+  // Windows
+  'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH',
+  'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'COMMONPROGRAMFILES', 'USERNAME',
+  'USERDOMAIN', 'COMPUTERNAME', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS',
+  // the CLIs' own homes, proxies and certificates
+  'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'ALL_PROXY', 'NODE_EXTRA_CA_CERTS',
+  'SSL_CERT_FILE', 'SSL_CERT_DIR',
+];
+export function childEnv(base = process.env, extra = {}) {
+  const named = String(base.COMPACT_BACKEND_ENV || '').split(',').map((x) => x.trim().toUpperCase()).filter((x) => /^[A-Z_][A-Z0-9_()]*\*?$/.test(x));
+  const allowed = (k) => {
+    const u = k.toUpperCase();
+    if (STRIPPED_ENV.includes(u)) return false;
+    return CHILD_ENV.includes(u) || u.startsWith('LC_') || named.some((n) => (n.endsWith('*') ? u.startsWith(n.slice(0, -1)) : u === n));
+  };
+  const env = {};
+  for (const [k, v] of Object.entries(base)) if (v != null && allowed(k)) env[k] = v;
+  return { ...env, ...extra };
+}
+
+// `<bin> --help` (or `<bin> exec --help`), once per binary and process: which optional flags this version has. Run
+// like a call (no shell, its own process group, a deadline), never synchronously: the proxy's event loop must not stall.
+// One probe per binary is shared by concurrent calls and runs with its own 15 s limit; each caller waits for it no
+// longer than its own deadline (Promise.race), and the probe keeps running for the others. A failed probe is not cached
+// (the next call tries again).
+const HELP_TIMEOUT_MS = 15000;
+const helpCache = new Map();
+async function helpText(bin, helpArgs, { env, platform, timeoutMs = HELP_TIMEOUT_MS }) {
+  // keyed by the file that will run, so a PATH change cannot pair one version's help with another binary
+  const c = resolveCommand(bin, helpArgs, { env, platform });
+  const key = `${c.command}\0${c.args.join('\0')}`;
+  if (!helpCache.has(key)) {
+    const p = (async () => {
+      const r = await runChild({ ...c, stdin: '', cwd: os.tmpdir(), env, timeoutMs: HELP_TIMEOUT_MS, platform });
+      // only a help that ran to its end and exited 0 vouches for the flags
+      const text = r.timedOut || r.tooBig || r.code !== 0 ? '' : `${r.stdout}\n${r.stderr}`;
+      if (!text.trim()) throw backendError(r.timedOut ? 'CLI_TIMEOUT' : 'CLI_SETUP', `${path.basename(bin)}: no help output to check its flags`, r.timedOut ? { timedOut: true } : {});
+      return text;
+    })();
+    helpCache.set(key, p);
+    p.catch(() => helpCache.delete(key));
+  }
+  const shared = helpCache.get(key);
+  let timer;
+  const own = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(backendError('CLI_TIMEOUT', `${path.basename(bin)}: call timed out while its flags were being checked`, { timedOut: true })),
+      Math.max(1, timeoutMs));
+  });
+  try { return await Promise.race([shared, own]); } finally { clearTimeout(timer); }
+}
+// the time left before `deadline`, or a timeout error when there is none
+const remaining = (deadline, name) => {
+  const ms = deadline - Date.now();
+  if (ms <= 0) throw backendError('CLI_TIMEOUT', `${name} call timed out`, { timedOut: true });
+  return ms;
+};
+export const resetHelpCache = () => helpCache.clear();
+const has = (help, flag) => new RegExp(`(^|[\\s,])${flag.replace(/[-]/g, '\\-')}(?=[\\s,=<\\[]|$)`, 'm').test(help);
+// --system-prompt-file is not listed as an option of its own in claude's help (2.1.x names it inside --bare's text as
+// "--system-prompt[-file]")
+const hasSystemFile = (help) => has(help, '--system-prompt-file') || /--system-prompt\[-file\]/.test(help);
+
+// only numbers from a CLI's usage reach the logs and stats
+function numericUsage(u) {
+  const out = {};
+  if (!u || typeof u !== 'object') return out;
+  for (const [k, v] of Object.entries(u)) {
+    if (!/^[a-z_]{1,48}$/.test(k)) continue;
+    if (typeof v === 'number' && Number.isFinite(v)) out[k] = v;
+  }
+  return out;
+}
+const AUTH = /not logged in|please run \/login|\blogin\b.*required|invalid api key|authentication|unauthori[sz]ed|\b401\b/i;
+function failed(name, r) {
+  if (r.timedOut) return backendError('CLI_TIMEOUT', `${name} call timed out`, { timedOut: true });
+  if (r.tooBig) return backendError('CLI_BAD_OUTPUT', `${name} wrote more output than a summary can be`);
+  if (/Unknown feature flag/i.test(r.stderr.slice(-4000))) return backendError('CLI_SETUP', `${name}: this version does not know a feature the isolation turns off (shell_tool, unified_exec); update it`);
+  if (AUTH.test(`${r.stderr}\n${r.stdout}`.slice(-4000))) return backendError('CLI_AUTH', `${name} is not logged in (or its login was refused); log in to the CLI and retry`);
+  return backendError('CLI_EXIT', `${name} exited with ${r.signal ? `signal ${r.signal}` : `code ${r.code}`}`);
+}
+const MODEL_OK = /^[A-Za-z0-9][A-Za-z0-9._:/\-\[\]]{0,99}$/;
+const EFFORT_OK = /^[a-z]{1,12}$/;
+
+async function withScratch(prefix, fn) {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), `proxy-compacter-${prefix}-`));
+  try { return await fn(dir); } finally { await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {}); }
+}
+
+// --- claude-cli --------------------------------------------------------------------------------------------------
+export function claudeCliBackend({ model = DEFAULT_MODEL['claude-cli'], bin = 'claude', contextTokens = DEFAULT_CONTEXT_TOKENS['claude-cli'],
+  effort = null, env = process.env, platform = process.platform } = {}) {
+  if (model != null && !MODEL_OK.test(model)) throw new Error(`claude-cli: model name not accepted: ${String(model).slice(0, 40)}`);
+  if (effort != null && !EFFORT_OK.test(effort)) throw new Error('claude-cli: effort must be a word (low, medium, high, xhigh, max)');
+  const name = 'claude-cli';
+  return {
+    name, model, label: `${name}:${model || 'default'}`, contextTokens, supportsThinking: true,
+    // The argument list, without the prompt (stdin). The flags a version lacks are left out (checked once with --help).
+    // Throws CLI_SETUP when this version lacks a flag the isolation needs (--tools, --setting-sources,
+    // --no-session-persistence, ...).
+    argsFor(systemFile, help) {
+      const missing = ['--tools', '--setting-sources', '--strict-mcp-config', '--output-format', '--no-session-persistence'].filter((f) => !has(help, f));
+      if (missing.length) throw backendError('CLI_SETUP', `${name}: this claude version has no ${missing.join(', ')}; update Claude Code`);
+      const a = ['-p', '--output-format', 'json'];
+      if (model) a.push('--model', model);
+      if (effort) a.push('--effort', effort);
+      if (systemFile && hasSystemFile(help)) a.push('--system-prompt-file', systemFile);
+      // no tools at all: the summary is text only
+      a.push('--tools=');
+      a.push('--strict-mcp-config');
+      // no settings files: their env could route this call back through the proxy, their hooks and plugins would run
+      a.push('--setting-sources=');
+      if (has(help, '--safe-mode')) a.push('--safe-mode');
+      // the conversation text is not kept in the CLI's own session files
+      a.push('--no-session-persistence');
+      if (has(help, '--disable-slash-commands')) a.push('--disable-slash-commands');
+      return a;
+    },
+    async complete({ system = '', messages, timeoutMs = 300000 }) {
+      const deadline = Date.now() + timeoutMs;
+      const cenv = childEnv(env);
+      const help = await helpText(bin, ['--help'], { env: cenv, platform, timeoutMs });
+      const args = this.argsFor(system ? '\0' : null, help);   // refuses before anything is written or sent
+      return withScratch('claude', async (dir) => {
+        const systemFile = path.join(dir, 'system-prompt.txt');
+        await fs.promises.writeFile(systemFile, system, { mode: 0o600 });
+        const fileOk = hasSystemFile(help);
+        const prompt = renderMessages(messages);
+        const stdin = fileOk || !system ? prompt : `${system}\n\n${prompt}`;
+        const c = resolveCommand(bin, args.map((x) => (x === '\0' ? systemFile : x)), { env: cenv, platform });
+        const r = await runChild({ ...c, stdin, cwd: dir, env: cenv, timeoutMs: remaining(deadline, name), platform });
+        if (r.timedOut || r.tooBig) throw failed(name, r);
+        const res = parseClaudeJson(r.stdout);
+        if (!res) throw r.code !== 0 ? failed(name, r) : backendError('CLI_BAD_OUTPUT', `${name} printed no result JSON`);
+        if (res.is_error || (res.subtype && res.subtype !== 'success')) {
+          if (AUTH.test(String(res.result || ''))) throw failed(name, { ...r, stdout: String(res.result || '') });
+          const sub = typeof res.subtype === 'string' && /^[a-z_]{1,40}$/.test(res.subtype) ? res.subtype : 'error';
+          throw backendError('CLI_ERROR', `${name} answered with an error (${sub})`);
+        }
+        // a result is used only from a run that ended well
+        if (r.code !== 0) throw failed(name, r);
+        if (typeof res.result !== 'string') throw backendError('CLI_BAD_OUTPUT', `${name} result has no text`);
+        const stop = typeof res.stop_reason === 'string' && /^[a-z_]{1,32}$/.test(res.stop_reason) ? res.stop_reason : 'end_turn';
+        return { text: res.result, usage: numericUsage(res.usage), stop };
+      });
+    },
+  };
+}
+// `--output-format json` prints one result object; a version that prints lines before it still ends with it
+export function parseClaudeJson(stdout) {
+  const t = String(stdout || '').trim();
+  if (!t) return null;
+  const tryParse = (s) => { try { const v = JSON.parse(s); return v && typeof v === 'object' && !Array.isArray(v) ? v : null; } catch { return null; } };
+  const whole = tryParse(t);
+  if (whole) return whole.type === 'result' || 'result' in whole ? whole : null;
+  const lines = t.split('\n').map((l) => l.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) { const v = tryParse(lines[i]); if (v?.type === 'result') return v; }
+  return null;
+}
+
+// --- codex-cli ---------------------------------------------------------------------------------------------------
+// Codex has no system-prompt flag: the instructions lead the prompt. `--ignore-user-config` (when this version has it)
+// keeps the person's MCP servers and profiles out; COMPACT_CODEX_USER_CONFIG=1 keeps their config (a custom provider).
+export const CODEX_PREFACE = 'You are used here as a text summarizer. Do not run commands, read files or use any tool: everything you need is in this message. Answer with the requested notes only.';
+export function codexCliBackend({ model = DEFAULT_MODEL['codex-cli'], bin = 'codex', contextTokens = DEFAULT_CONTEXT_TOKENS['codex-cli'],
+  effort = null, userConfig = false, env = process.env, platform = process.platform } = {}) {
+  if (model != null && !MODEL_OK.test(model)) throw new Error(`codex-cli: model name not accepted: ${String(model).slice(0, 40)}`);
+  if (effort != null && !EFFORT_OK.test(effort)) throw new Error('codex-cli: effort must be a word (low, medium, high, xhigh)');
+  const name = 'codex-cli';
+  return {
+    name, model, label: `${name}:${model || 'default'}`, contextTokens, supportsThinking: true,
+    // Throws CLI_SETUP when this version lacks a flag the isolation needs (--ephemeral, --disable, and
+    // --ignore-user-config unless userConfig).
+    argsFor(dir, outFile, help) {
+      const need = ['--sandbox', '--skip-git-repo-check', '--json', '--output-last-message', '--ephemeral', '--disable'];
+      const missing = need.filter((f) => !has(help, f));
+      if (missing.length) throw backendError('CLI_SETUP', `${name}: this codex version has no ${missing.join(', ')}; update Codex`);
+      if (!userConfig && !has(help, '--ignore-user-config')) throw backendError('CLI_SETUP', `${name}: this codex version has no --ignore-user-config; update Codex (or set COMPACT_CODEX_USER_CONFIG=1)`);
+      // no command tool (a read-only sandbox still lets a command read files): a version that does not know these
+      // features refuses to start, which fails the call before any text is summarised
+      const a = ['exec', '--sandbox', 'read-only', '--skip-git-repo-check', '--json', '-C', dir, '-o', outFile,
+        '--disable', 'shell_tool', '--disable', 'unified_exec'];
+      // no session saved
+      a.push('--ephemeral');
+      if (!userConfig) a.push('--ignore-user-config');
+      if (has(help, '--color')) a.push('--color', 'never');
+      if (model) a.push('-m', model);
+      if (effort) a.push('-c', `model_reasoning_effort="${effort}"`);
+      a.push('-');
+      return a;
+    },
+    async complete({ system = '', messages, timeoutMs = 300000 }) {
+      const deadline = Date.now() + timeoutMs;
+      const cenv = childEnv(env);
+      const help = await helpText(bin, ['exec', '--help'], { env: cenv, platform, timeoutMs });
+      this.argsFor('-', '-', help);   // refuses before anything is written or sent
+      return withScratch('codex', async (dir) => {
+        const outFile = path.join(dir, 'last-message.txt');
+        const stdin = [CODEX_PREFACE, system, renderMessages(messages)].filter(Boolean).join('\n\n');
+        const c = resolveCommand(bin, this.argsFor(dir, outFile, help), { env: cenv, platform });
+        const r = await runChild({ ...c, stdin, cwd: dir, env: cenv, timeoutMs: remaining(deadline, name), platform });
+        if (r.timedOut || r.tooBig || r.code !== 0) throw failed(name, r);
+        const ev = parseCodexEvents(r.stdout);
+        if (ev.failed) throw backendError('CLI_ERROR', `${name} turn failed`);
+        let text = '';
+        try { text = await fs.promises.readFile(outFile, 'utf8'); } catch { text = ''; }
+        if (!text.trim()) text = ev.lastMessage || '';
+        if (!text.trim()) throw backendError('CLI_BAD_OUTPUT', `${name} wrote no final message`);
+        if (!ev.completed) throw backendError('CLI_BAD_OUTPUT', `${name} printed no turn.completed event`);
+        return { text, ...(ev.thinking ? { thinkingText: ev.thinking } : {}), usage: ev.usage, stop: 'end_turn' };
+      });
+    },
+  };
+}
+// `codex exec --json` events, one JSON object per line: usage from turn.completed, reasoning text, the last agent message
+export function parseCodexEvents(stdout) {
+  const res = { usage: {}, thinking: '', lastMessage: '', completed: false, failed: false };
+  for (const line of String(stdout || '').split('\n')) {
+    const l = line.trim();
+    if (!l.startsWith('{')) continue;
+    let ev;
+    try { ev = JSON.parse(l); } catch { continue; }
+    if (ev?.type === 'turn.completed') {
+      res.completed = true;
+      const u = numericUsage(ev.usage);
+      res.usage = { ...(u.input_tokens != null ? { input_tokens: u.input_tokens } : {}),
+        ...(u.cached_input_tokens != null ? { cache_read_input_tokens: u.cached_input_tokens } : {}),
+        ...(u.output_tokens != null ? { output_tokens: u.output_tokens } : {}),
+        ...(u.reasoning_output_tokens != null ? { output_tokens_details: { reasoning_tokens: u.reasoning_output_tokens } } : {}) };
+    } else if (ev?.type === 'turn.failed' || ev?.type === 'error') res.failed = true;
+    else if (ev?.type === 'item.completed' && ev.item && typeof ev.item.text === 'string') {
+      if (ev.item.type === 'reasoning') res.thinking += (res.thinking ? '\n' : '') + ev.item.text;
+      else if (ev.item.type === 'agent_message') res.lastMessage = ev.item.text;
+    }
+  }
+  return res;
+}
+
+// --- configuration -----------------------------------------------------------------------------------------------
+// "claude-cli", "claude-cli:haiku", "codex-cli:gpt-5.5" -> { name, model }
+export function parseBackendSpec(spec, fallbackModel = null) {
+  const s = String(spec || '').trim();
+  const at = s.indexOf(':');
+  const name = (at < 0 ? s : s.slice(0, at)).toLowerCase();
+  const model = at < 0 ? fallbackModel : s.slice(at + 1) || fallbackModel;
+  if (!BACKEND_NAMES.includes(name)) throw new Error(`COMPACT_BACKEND: unknown backend "${name.slice(0, 40)}" (one of ${BACKEND_NAMES.join(', ')})`);
+  return { name, model };
+}
+const posInt = (v) => (/^\d{1,9}$/.test(String(v ?? '').trim()) && Number(v) > 0 ? Number(v) : null);
+// One CLI backend from the environment: COMPACT_BACKEND_CONTEXT_TOKENS, COMPACT_BACKEND_EFFORT, COMPACT_CLAUDE_BIN,
+// COMPACT_CODEX_BIN, COMPACT_CODEX_USER_CONFIG
+export function cliBackendFromEnv(name, model, env = process.env) {
+  const ctx = posInt(env.COMPACT_BACKEND_CONTEXT_TOKENS) ?? DEFAULT_CONTEXT_TOKENS[name];
+  const effort = (env.COMPACT_BACKEND_EFFORT || '').trim() || null;
+  if (name === 'claude-cli') return claudeCliBackend({ model: model ?? DEFAULT_MODEL[name], bin: env.COMPACT_CLAUDE_BIN || 'claude', contextTokens: ctx, effort, env });
+  if (name === 'codex-cli') return codexCliBackend({ model: model ?? DEFAULT_MODEL[name], bin: env.COMPACT_CODEX_BIN || 'codex', contextTokens: ctx, effort,
+    userConfig: env.COMPACT_CODEX_USER_CONFIG === '1', env });
+  throw new Error(`not a CLI backend: ${name}`);
+}

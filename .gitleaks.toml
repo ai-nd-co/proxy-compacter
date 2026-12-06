@@ -1,0 +1,29 @@
+# gitleaks configuration: the default rules, plus allowlists for the invented credentials that the redaction and
+# secret-skip tests feed to the code. Each allowlist names its rule, the test files and the exact fixture values
+# (all three must match), so any other value, or a fixture value anywhere else, still fails the scan. A path list
+# without `targetRules` would make gitleaks skip those files entirely.
+title = "proxy-compacter"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Invented API keys and passwords in test fixtures"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^test/[^/]+\.test\.mjs$''']
+regexes = [
+  '''^abcd1234efgh5678$''',
+  '''^hunter2abc9xyz$''',
+  '''^sk-SECRETKEY123$''',
+  '''^0123456789abcdef$''',
+  '''^abcdef123456\.ghijkl789012$''',
+]
+
+[[allowlists]]
+description = "Invented GitLab token shape in a test fixture"
+targetRules = ["gitlab-pat"]
+condition = "AND"
+paths = ['''^test/reads\.test\.mjs$''']
+regexes = ['''^glpat-abcdefghijklmnopqrst$''']
+

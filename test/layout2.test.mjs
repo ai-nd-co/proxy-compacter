@@ -1,0 +1,204 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { compact, classify, planNative, nativeExcerpt, frameExcerpt, renderStack, validateBlocks, recompactOldest,
+  NATIVE_CHUNK_TOKENS } from '../src/compactor.mjs';
+
+const msg = (role, content) => ({ role, content });
+const CHANNEL = '<channel source="watch" watch="hub" ts="2026-10-06T20:00:00Z">\n[hub] coordinator → me: check the path /srv/queue-box\n</channel>';
+
+// A GLM stub for the native path: records requests, answers with notes (or whatever `answer` returns).
+function nativeGlm(answer = () => `Task: keep the hub running.\n- NATIVE-NOTES ${'detail '.repeat(40)}`) {
+  const calls = [];
+  const glm = {
+    baseUrl: 'https://stub.invalid', apiKey: 'k', model: 'glm-5.3', attempts: 4,
+    async fetch(url, init) {
+      const body = JSON.parse(init.body);
+      calls.push(body);
+      const text = answer(body, calls.length);
+      return { ok: true, status: 200, async json() {
+        return { content: [{ type: 'text', text }], stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 3 } };
+      } };
+    },
+  };
+  return { glm, calls };
+}
+
+// One tool round with a big result, so a stretch is long enough to be summarized rather than quoted.
+const round = (id, out = 'x'.repeat(3000)) => [
+  msg('assistant', [{ type: 'thinking', thinking: 'secret', signature: 'SIG' }, { type: 'text', text: `running ${id}` },
+    { type: 'tool_use', id, name: 'Bash', input: { command: `ls /srv/${id}` } }]),
+  msg('user', [{ type: 'tool_result', tool_use_id: id, content: out }]),
+];
+
+const conversation = () => [
+  msg('user', 'opening request: keep the hub running'),
+  msg('assistant', [{ type: 'text', text: 'on it' }]),
+  msg('user', [{ type: 'text', text: 'please check the hub' }]),
+  ...round('toolu_a'),
+  msg('user', [{ type: 'text', text: CHANNEL }]),
+  ...round('toolu_b'),
+  msg('user', [{ type: 'text', text: 'thanks, now the releases dir' }]),
+  ...round('toolu_c'),
+  msg('assistant', [{ type: 'text', text: 'done' }]),
+];
+
+test('planNative: chunks cover the span contiguously and start only at assistant messages', () => {
+  const ms = conversation();
+  const items = classify(ms, 2, ms.length);
+  const chunks = planNative(ms, items, 2, ms.length, { chunkTokens: 900 });
+  assert.ok(chunks.length > 1, 'small chunk size splits the span');
+  assert.equal(chunks[0].from, 2);
+  assert.equal(chunks.at(-1).to, ms.length);
+  for (let i = 1; i < chunks.length; i++) {
+    assert.equal(chunks[i].from, chunks[i - 1].to);
+    assert.equal(ms[chunks[i].from].role, 'assistant');
+  }
+});
+
+test('nativeExcerpt: thinking dropped, tool rounds native, preserved items marked once, unpaired calls as text', () => {
+  const ms = conversation();
+  const items = classify(ms, 2, ms.length);
+  const numbered = new Map();
+  let n = 0;
+  for (const it of items) if (it.kind !== 'other') { n++; for (const p of it.poss) numbered.set(p, { n, kind: it.kind }); }
+  assert.equal(n, 3);
+  // start mid-round: the first message is a tool_result whose call is outside; end mid-round too
+  const from = 4, to = ms.length - 2;
+  const ex = nativeExcerpt(ms, from, to, numbered);
+  const all = ex.messages.flatMap((m) => m.content);
+  assert.ok(!JSON.stringify(ex.messages).includes('SIG') && !all.some((b) => b.type === 'thinking'), 'no thinking');
+  assert.match(all[0].text, /^\[output of a call made outside this excerpt\]/);
+  assert.ok(all.some((b) => b.type === 'tool_use' && b.id === 'toolu_b'), 'answered call stays native');
+  assert.ok(all.some((b) => b.type === 'tool_result' && b.tool_use_id === 'toolu_b'));
+  assert.ok(all.some((b) => b.type === 'text' && /^\[this agent ran Bash\]/.test(b.text)), 'unanswered call becomes text');
+  assert.ok(!all.some((b) => b.type === 'tool_use' && b.id === 'toolu_c'));
+  const marks = all.filter((b) => b.type === 'text').flatMap((b) => [...b.text.matchAll(/^\[#(\d+): /gm)].map((x) => +x[1]));
+  assert.deepEqual(marks, [2, 3]);
+  assert.deepEqual(ex.tools.map((t) => t.name), ['Bash']);
+  const framed = frameExcerpt(ex.messages, 'CTX', 'INS');
+  assert.equal(framed[0].role, 'user');
+  assert.equal(framed[0].content[0].text, 'CTX');
+  assert.equal(framed.at(-1).content.at(-1).text, 'INS');
+  for (let i = 1; i < framed.length; i++) assert.notEqual(framed[i].role, framed[i - 1].role);
+});
+
+test('compact layout 2: preserved messages first and byte-identical, work placed by number, GLM gets native blocks', async () => {
+  const ms = conversation();
+  const { glm, calls } = nativeGlm();
+  const r = await compact({ messages: ms, keepHead: 2, cut: ms.length, glm, layout: 2, nativeChunkTokens: 1200, concurrency: 1 });
+  const s = r.summary;
+  const pre = s.indexOf('<preserved-messages>');
+  const firstWork = s.search(/<work-(summary|detail)/);
+  assert.ok(pre > 0 && firstWork > pre, 'preserved section comes before the work');
+  assert.ok(s.includes('<user-message n=1>\nplease check the hub\n</user-message>'));
+  assert.ok(s.includes(`<channel-notification n=2>\n${CHANNEL}\n</channel-notification>`));
+  assert.ok(s.includes('<user-message n=3>\nthanks, now the releases dir\n</user-message>'));
+  assert.match(s, /<work-summary during="#1-#3">/);
+  assert.match(s, /<work-summary after="#3">/);
+  assert.equal(renderStack(r.blocks), s);
+  validateBlocks(r.blocks);
+  assert.ok(calls.length >= 2);
+  for (const body of calls) {
+    assert.deepEqual(body.tool_choice, { type: 'none' });
+    assert.ok(body.tools.some((t) => t.name === 'Bash'));
+    assert.match(body.system, /The material is given to you as the conversation itself/);
+    assert.doesNotMatch(body.system, /Only blocks labelled/);
+    assert.ok(body.messages.flatMap((m) => m.content).some((b) => b.type === 'tool_use'));
+    assert.match(body.messages.at(-1).content.at(-1).text, /^END OF EXCERPT/);
+  }
+  assert.equal(r.stats.layout, 2);
+  assert.equal(r.stats.items.notification, 1);
+});
+
+test('compact layout 2: a near-miss identifier is published as written, in one call, and logged (checks are log only)', async () => {
+  const ms = conversation();
+  const { glm, calls } = nativeGlm(() => `Task: x\n- listed /srv/toolu_bb ${'detail '.repeat(40)}`);
+  const logs = [];
+  const r = await compact({ messages: ms, keepHead: 2, cut: 9, glm, layout: 2, nativeChunkTokens: 100000, log: (l) => logs.push(l) });
+  assert.equal(calls.length, 1);
+  assert.ok(!JSON.stringify(calls).includes('CORRECTION'));
+  assert.ok(r.summary.includes('/srv/toolu_bb '));
+  assert.ok(logs.some((l) => /checks \(log only, notes kept as written\): identifiers 1 \(1 path; would flag "\/srv\/toolu_bb", nearest "\/srv\/toolu_[ab]"\)/.test(l)), logs.join('\n'));
+});
+
+test('compact layout 2: a short stretch is quoted, not summarized', async () => {
+  const ms = [msg('user', 'opening'), msg('assistant', [{ type: 'text', text: 'ok' }]), msg('user', 'hi'),
+    msg('assistant', [{ type: 'text', text: 'short work' }])];
+  const { glm, calls } = nativeGlm();
+  const r = await compact({ messages: ms, keepHead: 2, cut: 4, glm, layout: 2 });
+  assert.equal(calls.length, 0);
+  assert.match(r.summary, /<work-detail during="#1">\n\[this agent wrote\]\nshort work\n<\/work-detail>/);
+});
+
+test('layout 2 blocks survive re-compaction with their layout and placement', async () => {
+  const ms = conversation();
+  const { glm } = nativeGlm();
+  const a = await compact({ messages: ms, keepHead: 2, cut: ms.length, glm, layout: 2, nativeChunkTokens: 1200, concurrency: 1 });
+  const b = await compact({ messages: ms, keepHead: 2, cut: ms.length, glm, layout: 2, nativeChunkTokens: 1200, concurrency: 1 });
+  const recGlm = {
+    baseUrl: 'https://stub.invalid', apiKey: 'k', model: 'glm-5.3', attempts: 2,
+    async fetch(url, init) {
+      const body = JSON.parse(init.body);
+      const segs = [...body.messages[0].content.matchAll(/^=== SEGMENT (\d+)\b/gm)].map((x) => +x[1]);
+      const text = segs.map((n) => `=== NOTES ${n} ===\nTask: x\n- short ${'d '.repeat(70)}`).join('\n');
+      return { ok: true, status: 200, async json() { return { content: [{ type: 'text', text }], stop_reason: 'end_turn', usage: {} }; } };
+    },
+  };
+  const blocks = [...a.blocks, ...b.blocks];
+  const out = await recompactOldest({ blocks, budgetTokens: 10, glm: recGlm });
+  assert.equal(out.blocks[0].layout, 2);
+  const s = renderStack([out.blocks[0]]);
+  assert.match(s, /<work-summary during="#1-#3">/);
+  assert.ok(s.includes(`<channel-notification n=2>\n${CHANNEL}\n</channel-notification>`));
+});
+
+test('NATIVE_CHUNK_TOKENS is a sane default', () => {
+  assert.ok(NATIVE_CHUNK_TOKENS >= 5000 && NATIVE_CHUNK_TOKENS <= 60000);
+});
+
+test('nativeExcerpt: tool input strings reach the corpus unescaped', () => {
+  const ms = [msg('assistant', [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'git commit -m "x\nClaude-Session: abc"' } }]),
+    msg('user', [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }])];
+  const ex = nativeExcerpt(ms, 0, 2, new Map());
+  assert.match(ex.corpus, /^Claude-Session: abc"$/m);
+});
+
+test('compact layout 2: an earlier compacted block inside the span is carried through', async () => {
+  const ms = [msg('user', 'opening'), msg('assistant', [{ type: 'text', text: 'ok' }]),
+    msg('user', [{ type: 'text', text: '<compacted-history>KEEP THIS HISTORY</compacted-history>' }]),
+    msg('assistant', [{ type: 'text', text: 'done' }])];
+  const { glm } = nativeGlm();
+  const r = await compact({ messages: ms, keepHead: 2, cut: 4, glm, layout: 2 });
+  assert.ok(r.summary.includes('KEEP THIS HISTORY'));
+  assert.equal(renderStack(r.blocks), r.summary);
+});
+
+test('nativeExcerpt: a recurring tool id is paired per message, and an unanswered repeat becomes text', () => {
+  const use = (id) => msg('assistant', [{ type: 'tool_use', id, name: 'Bash', input: { command: 'ls' } }]);
+  const res = (id) => msg('user', [{ type: 'tool_result', tool_use_id: id, content: 'ok' }]);
+  const ex = nativeExcerpt([use('x'), res('x'), use('x')], 0, 3, new Map());
+  const kinds = ex.messages.map((m) => m.content.map((b) => b.type).join(','));
+  assert.deepEqual(kinds, ['tool_use', 'tool_result', 'text']);
+  const dupRes = nativeExcerpt([use('y'), msg('user', [{ type: 'tool_result', tool_use_id: 'y', content: 'a' }, { type: 'tool_result', tool_use_id: 'y', content: 'b' }])], 0, 2, new Map());
+  assert.ok(!dupRes.messages.flatMap((m) => m.content).some((b) => b.type === 'tool_use' || b.type === 'tool_result'), 'a duplicated result pairs nothing');
+});
+
+test('nativeExcerpt: a huge tool input is capped as a whole, like layout 1', () => {
+  const edits = Array.from({ length: 300 }, (_, i) => ({ old_string: `a${i}`, new_string: 'z'.repeat(4000) }));
+  const ms = [msg('assistant', [{ type: 'tool_use', id: 't', name: 'MultiEdit', input: { file_path: '/x', edits } }]),
+    msg('user', [{ type: 'tool_result', tool_use_id: 't', content: 'ok' }])];
+  const ex = nativeExcerpt(ms, 0, 2, new Map());
+  assert.ok(JSON.stringify(ex.messages).length < 20000, `excerpt ${JSON.stringify(ex.messages).length} chars`);
+  assert.ok(ex.messages[0].content[0].input.truncated_input);
+});
+
+test('nativeExcerpt: raw input strings stay in the corpus when the call becomes text or is capped', () => {
+  const unanswered = nativeExcerpt([msg('assistant', [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'git commit -m "x\nClaude-Session: abc"' } }])], 0, 1, new Map());
+  assert.equal(unanswered.messages[0].content[0].type, 'text');
+  assert.match(unanswered.corpus, /^Claude-Session: abc"$/m);
+  const edits = Array.from({ length: 300 }, (_, i) => ({ old_string: `a${i}`, new_string: `line\nMarker-${i} ${'z'.repeat(100)}` }));
+  const capped = nativeExcerpt([msg('assistant', [{ type: 'tool_use', id: 't', name: 'MultiEdit', input: { edits } }]),
+    msg('user', [{ type: 'tool_result', tool_use_id: 't', content: 'ok' }])], 0, 2, new Map());
+  assert.ok(capped.messages[0].content[0].input.truncated_input);
+  assert.match(capped.corpus, /^Marker-0 z/m);
+});

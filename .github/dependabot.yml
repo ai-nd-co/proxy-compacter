@@ -1,0 +1,24 @@
+# Dependency updates, grouped weekly: one PR for npm security updates, one for npm version updates, one for actions.
+# Also turn on "Dependabot alerts" and "Dependabot security updates" in the repository settings.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      npm-security:
+        applies-to: security-updates
+        patterns: ["*"]
+      npm-updates:
+        applies-to: version-updates
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+    groups:
+      actions:
+        patterns: ["*"]

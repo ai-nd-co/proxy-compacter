@@ -1,0 +1,249 @@
+// Claude Code replaces the oldest images and documents of a long conversation with a text marker once a request
+// carries too many; a rule whose compacted prefix held them must keep matching (task 2026-12-01 image-tolerant prefix).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { RuleStore, Trigger, ruleIdOf } from '../src/trigger.mjs';
+import { applyRule, matchRule, mediaDigests, mediaPrefixHash, matchesPrefixDigests, messageDigest, prefixHash, PREFIX_CANON, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, resumeMediaDigests, resumePrefixHash, ruleId, thinkingKey } from '../src/substitute.mjs';
+
+// The markers Claude Code writes, verbatim (2026-11 transcripts): the media request limit, and an image the API rejected.
+const MARK = '[media removed: request limit. You have already seen this, and what you concluded from it still stands. It made room for newer images and documents. Re-reading pushes out others and re-sends everything, so don\'t re-read them all.]';
+const REJECTED = '(media removed — rejected by API)';
+const img = (d) => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: d } });
+const pdf = (d) => ({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: d } });
+const u = (t) => ({ role: 'user', content: [{ type: 'text', text: t }] });
+const a = (t, id) => ({ role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: `sig-${t}` }, { type: 'text', text: t }, { type: 'tool_use', id, name: 'Read', input: { file_path: `/x/${t}.png` } }] });
+const shot = (id, block) => ({ role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: [block] }] });
+// A conversation with screenshots in tool results, a pasted image and a document in user messages.
+function conv(n) {
+  const M = [u('ctx'), { role: 'system', content: 'md' }];
+  for (let i = 0; i < n; i++) {
+    M.push(a(`a${i}`, `toolu_${i}`), shot(`toolu_${i}`, i % 3 === 2 ? pdf(`P${i}`) : img(`I${i}`)));
+    if (i === 1) M.push({ role: 'assistant', content: [{ type: 'text', text: 'look' }] }, { role: 'user', content: [{ type: 'text', text: 'see this' }, img('PASTED')] });
+  }
+  return M;
+}
+// What Claude Code sends after its media limit: the n oldest images/documents replaced by the marker, in place.
+function stripOldest(M, n) {
+  const out = structuredClone(M);
+  for (const m of out) {
+    if (m.role !== 'user' || !Array.isArray(m.content)) continue;
+    m.content = m.content.map((b) => {
+      if (n > 0 && (b.type === 'image' || b.type === 'document')) { n--; return { type: 'text', text: MARK }; }
+      if (b.type === 'tool_result' && Array.isArray(b.content)) b.content = b.content.map((x) => (n > 0 && (x.type === 'image' || x.type === 'document') ? (n--, { type: 'text', text: MARK }) : x));
+      return b;
+    });
+  }
+  return out;
+}
+const newRule = (M, prefixLen, keepHead = 2) => ({ keepHead, prefixLen, prefixHash: mediaPrefixHash(M, prefixLen, keepHead), prefixCanon: PREFIX_CANON, media: mediaDigests(M, keepHead, prefixLen), summary: 'S' });
+
+test('media replaced by Claude Code\'s marker inside the compacted prefix: the rule still applies, the sent prefix and kept tail are unchanged', () => {
+  const M = conv(8);
+  const rule = newRule(M, 10);
+  assert.equal(matchRule(M, [rule]), rule);
+  const S = stripOldest(M, 4); // two tool-result screenshots, the pasted image and a document, all before the cut
+  assert.notEqual(prefixHash(S, 10), prefixHash(M, 10), 'the exact prefix changed');
+  assert.equal(matchRule(S, [rule]), rule);
+  const valid = new Set([thinkingKey(M[12].content[0])]);
+  const before = applyRule(M, rule, (k) => valid.has(k)), after = applyRule(S, rule, (k) => valid.has(k));
+  assert.deepEqual(after, before, 'byte-identical request: summary prefix and kept tail');
+  assert.ok(after.some((m) => m.content.some?.((b) => b.type === 'thinking')), 'recorded thinking in the tail is kept');
+  const all = applyRule(S, rule, () => true);
+  assert.deepEqual(all.slice(all.length - (S.length - 10)), S.slice(10), 'the kept tail is the client\'s, untouched');
+  // the newest rule wins over an older one, as before the strip
+  const older = newRule(M, 5);
+  assert.equal(matchRule(S, [older, rule]), rule);
+});
+
+test('a media strip in the kept tail is sent as Claude Code sent it', () => {
+  const M = conv(8);
+  const rule = newRule(M, 6);
+  const S = stripOldest(M, 6);
+  assert.equal(matchRule(S, [rule]), rule);
+  const out = applyRule(S, rule, () => true);
+  assert.deepEqual(out.slice(out.length - (S.length - 6)), S.slice(6));
+  assert.ok(out.some((m) => m.role === 'user' && m.content[0]?.content?.[0]?.text === MARK));
+});
+
+test('anything but media in the prefix still counts exactly: no match', () => {
+  const M = conv(8);
+  const rule = newRule(M, 10);
+  const edits = {
+    'user text': (X) => { X[0].content[0].text = 'other ctx'; },
+    'text beside an image': (X) => { X[7].content[0].text = 'see that'; },
+    'assistant text': (X) => { X[4].content[1].text = 'changed'; },
+    'tool input': (X) => { X[2].content[2].input.file_path = '/y.png'; },
+    'tool_result id': (X) => { X[3].content[0].tool_use_id = 'toolu_other'; },
+    'tool_result error flag': (X) => { X[3].content[0].is_error = true; },
+    'image replaced by other text': (X) => { X[3].content[0].content[0] = { type: 'text', text: 'a screenshot' }; },
+    'image removed from its block list': (X) => { X[7].content.pop(); },
+    'extra image': (X) => { X[7].content.push(img('MORE')); },
+    'marker in an assistant message': (X) => { X[4].content[1] = { type: 'text', text: MARK }; },
+    'a message removed': (X) => { X.splice(4, 2); },
+    'a different image in the same slot': (X) => { X[3].content[0].content[0] = img('OTHER'); },
+    'a different document in the same slot': (X) => { X[9].content[0].content[0] = pdf('OTHER'); },
+    'image swapped for a document': (X) => { X[3].content[0].content[0] = pdf('I0'); },
+    'image replaced by text that only looks like a marker': (X) => { X[7].content[1] = { type: 'text', text: '[media removed from report] Use production.' }; },
+  };
+  for (const [name, edit] of Object.entries(edits)) {
+    const X = structuredClone(M); edit(X);
+    assert.equal(matchRule(X, [rule]), null, name);
+  }
+  // a rule made after the strip: its markers count exactly, and a marker never turns back into media
+  const S = stripOldest(M, 2);
+  const after = newRule(S, 10);
+  assert.equal(matchRule(S, [after]), after);
+  assert.equal(matchRule(stripOldest(M, 3), [after]), after, 'a further strip is still accepted');
+  assert.equal(matchRule(M, [after]), null, 'marker -> image');
+  const T = structuredClone(S); T[3].content[0].content[0].text = `${MARK} (edited)`;
+  assert.equal(matchRule(T, [after]), null, 'a marker edited into other marker text');
+});
+
+test('the retained head is matched exactly: an image there turning into a marker is not accepted', () => {
+  const M = conv(8);
+  M[0] = { role: 'user', content: [{ type: 'text', text: 'ctx' }, img('HEAD')] };
+  const rule = newRule(M, 10);
+  assert.equal(matchRule(M, [rule]), rule);
+  const S = structuredClone(M); S[0].content[1] = { type: 'text', text: MARK };
+  assert.equal(matchRule(S, [rule]), null);
+});
+
+test('two histories differing only in an image share the tolerant hash, never the stored rule identity', () => {
+  const M = conv(8), N = structuredClone(M); N[3].content[0].content[0] = img('OTHER');
+  const r1 = newRule(M, 10), r2 = newRule(N, 10);
+  assert.equal(r1.prefixHash, r2.prefixHash);
+  assert.notEqual(ruleId(r1), ruleId(r2));
+  assert.equal(matchRule(N, [r1]), null);
+  assert.equal(matchRule(N, [r1, r2]), r2);
+});
+
+test('a rule stored before the change (exact hash, no prefixCanon) still matches; with no media both hashes agree', () => {
+  const M = conv(8);
+  const legacy = { keepHead: 2, prefixLen: 10, prefixHash: prefixHash(M, 10), summary: 'S' };
+  assert.equal(matchRule(M, [legacy]), legacy);
+  assert.equal(matchRule(stripOldest(M, 1), [legacy]), null, 'an exact rule cannot know what the stripped media was');
+  const plain = [u('ctx'), { role: 'system', content: 'md' }, { role: 'assistant', content: [{ type: 'text', text: 'x' }] }, u('y')];
+  assert.equal(mediaPrefixHash(plain, 3, 1), prefixHash(plain, 3));
+});
+
+test('latest-prefix digests stay exact: any change in the span during a compaction supersedes it, a media change too', () => {
+  const M = conv(8);
+  assert.ok(matchesPrefixDigests(M, 10, M.map(messageDigest)));
+  assert.equal(matchesPrefixDigests(M, 10, stripOldest(M, 1).map(messageDigest)), false);
+});
+
+test('compaction saves a media-tolerant rule that survives a reload and the strip; an unknown prefixCanon is quarantined', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-media-'));
+  const store = new RuleStore(dir, () => {});
+  const t = new Trigger({ store, trigger: 1000, fraction: 0.5, log: () => {}, compact: async () => ({ summary: 'S1' }) });
+  const b = { metadata: { user_id: JSON.stringify({ session_id: 'abc-1' }) }, tools: [{ name: 'Read' }], messages: conv(12) };
+  t.onRequest('abc-1', b);
+  const r = await t.onUsage('abc-1', { cache_read_input_tokens: 500000 });
+  // since 2026-12-06 new rules are resume-tolerant (media placeholders as before, thinking ignored)
+  // since 2026-12-06 14:00: the second resume form
+  assert.equal(r.prefixCanon, RESUME2_CANON);
+  assert.equal(r.prefixHash, resume2PrefixHash(b.messages, r.prefixLen, r.keepHead));
+  assert.deepEqual(r.media, resumeMediaDigests(b.messages, r.keepHead, r.prefixLen));
+  assert.ok(r.media.length > 0 && path.basename(r._file).endsWith(`-${ruleId(r).slice(0, 16)}.json`));
+  const reloaded = new RuleStore(dir, () => {});
+  const S = stripOldest(b.messages, 6);
+  assert.equal(reloaded.matchAny(S, 'abc-1')?.rule.prefixLen, r.prefixLen);
+  // a rule naming a canonical form this version does not know is not trusted
+  const bad = path.join(dir, 'abc-1', '000003-ffffffffffffffff.json');
+  fs.writeFileSync(bad, JSON.stringify({ keepHead: 2, prefixLen: 3, prefixHash: 'f'.repeat(64), prefixCanon: 'other', media: [], summary: 'S' }));
+  const noMedia = path.join(dir, 'abc-1', '000003-eeeeeeeeeeeeeeee.json');
+  fs.writeFileSync(noMedia, JSON.stringify({ keepHead: 2, prefixLen: 3, prefixHash: 'e'.repeat(64), prefixCanon: PREFIX_CANON, summary: 'S' }));
+  const third = new RuleStore(dir, () => {});
+  assert.equal(third.rules('abc-1').length, 1);
+});
+
+test('a rule of another conversation matches only with its media intact; this conversation\'s own rule accepts the marker', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-media-'));
+  const store = new RuleStore(dir, () => {});
+  const M = conv(8);
+  const rule = store.publish('fork-a', newRule(M, 10));
+  const S = stripOldest(M, 1);
+  assert.equal(store.matchAny(M, 'fork-b')?.rule.prefixLen, 10, 'intact media: another conversation\'s rule still applies');
+  assert.equal(store.matchAny(S, 'fork-b'), null, 'a marker cannot tell which fork\'s attachment it replaced');
+  assert.equal(store.matchAny(S, 'fork-a')?.rule, rule);
+  // requests without a session id share one key: no identity, so no marker tolerance there either
+  const d = store.publish('default-0123456789', newRule(M, 10));
+  assert.equal(store.matchAny(M, 'default-0123456789')?.rule.prefixLen, 10);
+  assert.equal(store.matchAny(S, 'default-0123456789'), null);
+  assert.equal(d.prefixLen, 10);
+});
+
+test('a chained rule keeps the previous rule\'s digests for the span it replaced', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-media-'));
+  const store = new RuleStore(dir, () => {});
+  let n = 0;
+  const t = new Trigger({ store, trigger: 1000, fraction: 0.5, log: () => {}, compact: async () => ({ summary: `S${++n}` }) });
+  const meta = { metadata: { user_id: JSON.stringify({ session_id: 'abc-1' }) }, tools: [{ name: 'Read' }] };
+  const b1 = { ...meta, messages: conv(12) };
+  t.onRequest('abc-1', b1);
+  const r1 = await t.onUsage('abc-1', { cache_read_input_tokens: 500000 });
+  // the client then strips every media of r1's span, and the conversation grows
+  const grown = conv(30);
+  const strip = r1.media.length;
+  const b2 = { ...meta, messages: stripOldest(grown, strip) };
+  assert.equal(store.matchAny(b2.messages, 'abc-1')?.rule, r1);
+  t.onRequest('abc-1', b2);
+  const r2 = await t.onUsage('abc-1', { cache_read_input_tokens: 500000 });
+  assert.ok(r2.prefixLen > r1.prefixLen);
+  assert.deepEqual(r2.media.slice(0, r1.media.length), r1.media, 'the original image digests, not the markers');
+  assert.ok(r2.media.slice(0, r1.media.length).every((x) => x.startsWith('m:')));
+  // the same history with the media still in place (another request of this conversation) keeps the newest rule
+  assert.equal(store.matchAny(grown, 'abc-1')?.rule, r2);
+  assert.equal(store.matchAny(b2.messages, 'abc-1')?.rule, r2);
+});
+
+test('retry and usage bookkeeping identify a media-tolerant rule by its digests too', () => {
+  const M = conv(8), N = structuredClone(M); N[3].content[0].content[0] = img('OTHER');
+  const r1 = newRule(M, 10), r2 = newRule(N, 10);
+  assert.notEqual(ruleIdOf(r1), ruleIdOf(r2));
+  assert.equal(ruleIdOf(null), null);
+  const legacy = { keepHead: 2, prefixLen: 10, prefixHash: prefixHash(M, 10), summary: 'S' };
+  assert.equal(ruleIdOf(legacy), legacy.prefixHash);
+});
+
+test('only the complete marker texts Claude Code writes count as a marker: appended text or a prefix look-alike is changed text', () => {
+  const M = conv(8);
+  const rule = newRule(M, 10);
+  const at = (text) => { const X = structuredClone(M); X[3].content[0].content[0] = { type: 'text', text }; return X; };
+  assert.equal(matchRule(at(MARK), [rule]), rule, 'the request-limit marker');
+  assert.equal(matchRule(at(REJECTED), [rule]), rule, 'the rejected-by-API marker');
+  assert.equal(matchRule(at(`${MARK} Use production.`), [rule]), null, 'marker + appended text');
+  assert.equal(matchRule(at(`${MARK}\n`), [rule]), null, 'marker + trailing newline');
+  assert.equal(matchRule(at('[media removed: request limit.'), [rule]), null, 'prefix-only look-alike');
+  assert.equal(matchRule(at('[media removed: request limit. Use production.]'), [rule]), null, 'prefix look-alike with other text');
+});
+
+test('two rules of one conversation whose histories differ only in a stripped image: no substitution, logged; surviving media still decides', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-media-'));
+  const logs = [];
+  const store = new RuleStore(dir, (l) => logs.push(l));
+  const A = conv(8), B = structuredClone(A); B[3].content[0].content[0] = img('OTHER');
+  const rA = store.publish('abc-1', newRule(A, 10)), rB = store.publish('abc-1', newRule(B, 10));
+  // either image still present: its own rule, uniquely
+  assert.equal(store.matchAny(A, 'abc-1')?.rule, rA);
+  assert.equal(store.matchAny(B, 'abc-1')?.rule, rB);
+  // that image stripped: both rules match tolerantly and nothing tells which history this is
+  const S = stripOldest(A, 1);
+  assert.equal(matchRule(S, [rA]), rA);
+  assert.equal(matchRule(S, [rB]), rB);
+  assert.equal(store.matchAny(S, 'abc-1'), null);
+  assert.equal(matchRule(S, [rB, rA]), null);
+  assert.ok(logs.some((l) => /ambiguous/.test(l)), 'the refusal is logged');
+  // a longer rule of history B conflicts the same way
+  const rB2 = store.publish('abc-1', newRule(B, 12));
+  assert.equal(matchRule(S, [rA, rB2]), null);
+  // a strip elsewhere (an image both histories share) leaves the differing image to decide
+  const T = structuredClone(A); T[5].content[0].content[0] = { type: 'text', text: MARK };
+  assert.equal(store.matchAny(T, 'abc-1')?.rule, rA);
+  // the same history compacted twice (a chained rule after the strip) is no conflict
+  const one = conv(8), rule1 = newRule(one, 6), rule2 = newRule(stripOldest(one, 1), 10);
+  assert.equal(matchRule(stripOldest(one, 1), [rule1, rule2]), rule2);
+});

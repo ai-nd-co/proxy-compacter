@@ -1,0 +1,633 @@
+// Pure substitution logic: rules replace messages[keepHead..prefixLen) with a stored summary.
+import crypto from 'node:crypto';
+
+export const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
+
+// Canonical bytes of one message for prefix matching: Claude Code moves cache_control breakpoints between turns,
+// so they are excluded from the match (never from what is sent) — only where the protocol puts them: on content
+// blocks and on blocks nested in a tool_result. Tool inputs and every other payload are hashed in full.
+// Claude Code also rewrites old user messages once a request carries too many images or documents: it replaces the
+// oldest with a text marker ("[media removed: request limit. …]"), inside a prefix a rule already replaces (live
+// 2026-11-29 and 2026-12-01: the newest rule stopped matching and an older one re-compacted its span). Rules written
+// since (`prefixCanon: PREFIX_CANON`) are matched in two parts: `mediaCanon` turns every image, document and marker in a
+// user message into one placeholder at its position (text, tool blocks and every other payload count exactly), and
+// `rule.media` holds a digest per placeholder, so the only change accepted is an image or document becoming a marker.
+// The marker says nothing about what it replaced: when two rules of one conversation stored different media at the
+// same position and the request has a marker there, neither is applied (`matchRule`).
+// `canon` stays exact: older rules (no `prefixCanon`) keep matching by it.
+const MEDIA = { type: 'media' };
+// The complete texts Claude Code puts in place of a media block, verbatim (2026-11 transcripts; no variable part): the
+// request limit, and an image the API rejected. Anything else, a marker with text appended included, is ordinary text.
+export const MEDIA_MARKERS = new Set([
+  '[media removed: request limit. You have already seen this, and what you concluded from it still stands. It made room for newer images and documents. Re-reading pushes out others and re-sends everything, so don\'t re-read them all.]',
+  '(media removed — rejected by API)',
+]);
+const isMarker = (b) => b.type === 'text' && MEDIA_MARKERS.has(b.text);
+const isMedia = (b) => b.type === 'image' || b.type === 'document' || isMarker(b);
+const stripCC = (b, media = false) => {
+  if (!b || typeof b !== 'object' || Array.isArray(b)) return b;
+  if (media && isMedia(b)) return MEDIA;
+  const { cache_control, ...rest } = b;
+  if (rest.type === 'tool_result' && Array.isArray(rest.content)) rest.content = rest.content.map((x) => stripCC(x, media));
+  return rest;
+};
+export const canon = (msg) => JSON.stringify(Array.isArray(msg.content) ? { ...msg, content: msg.content.map((b) => stripCC(b)) } : msg);
+export const mediaCanon = (msg) => JSON.stringify(Array.isArray(msg.content) ? { ...msg, content: msg.content.map((b) => stripCC(b, msg.role === 'user')) } : msg);
+// One entry per placeholder of mediaCanon, in order: 'm:' + digest of an image or document, 'x:' + digest of a marker.
+// Computed only for a rule whose media-tolerant hash already matched.
+function messageMedia(msg) {
+  if (msg.role !== 'user' || !Array.isArray(msg.content)) return [];
+  const out = [];
+  const visit = (b) => {
+    if (!b || typeof b !== 'object' || Array.isArray(b)) return;
+    if (isMedia(b)) { out.push(`${isMarker(b) ? 'x' : 'm'}:${sha(JSON.stringify(stripCC(b))).slice(0, 16)}`); return; }
+    if (b.type === 'tool_result' && Array.isArray(b.content)) b.content.forEach(visit);
+  };
+  msg.content.forEach(visit);
+  return out;
+}
+export const mediaDigests = (messages, from, to) => messages.slice(from, to).flatMap(messageMedia);
+// A stored entry is matched by the same entry, or (unless `exact`) an image or document by a marker.
+const mediaCompatible = (stored, now, exact) => stored.length === now.length && stored.every((s, i) => s === now[i] || (!exact && s.startsWith('m:') && now[i].startsWith('x:')));
+
+// The environment a thinking block was signed under: the system prompt and the tool set (name-sorted). A resume or
+// any rebuild of either invalidates every earlier thinking block, so provenance is recorded per environment.
+export function envKey(body) {
+  const tools = Array.isArray(body.tools) ? [...body.tools].sort((a, b) => String(a.name).localeCompare(String(b.name))) : [];
+  const noCC = (o) => (o && typeof o === 'object' && !Array.isArray(o) ? (({ cache_control, ...rest }) => rest)(o) : o);
+  const system = Array.isArray(body.system) ? body.system.map(noCC) : body.system ?? null;
+  return sha(JSON.stringify([system, tools.map(noCC)])).slice(0, 16);
+}
+
+// per message object, as the resume forms are (a request's messages are never changed in place)
+const canonCache = new WeakMap();
+const cachedCanon = (m) => {
+  if (!m || typeof m !== 'object') return canon(m);
+  if (!canonCache.has(m)) canonCache.set(m, canon(m));
+  return canonCache.get(m);
+};
+export const prefixHash = (messages, len) => sha(messages.slice(0, len).map(cachedCanon).join('\n'));
+// What new rules store (with `prefixCanon: PREFIX_CANON` and `media`). The retained head is sent verbatim, so it is
+// hashed exactly; only the span the summary replaces is media-tolerant. Over a prefix with no media it equals prefixHash.
+export const PREFIX_CANON = 'media';
+export const mediaPrefixHash = (messages, len, keepHead) => sha(messages.slice(0, len).map((m, i) => (i < keepHead ? canon(m) : mediaCanon(m))).join('\n'));
+// A resumed Claude Code session re-sends its history rebuilt from the transcript, and when the model changed it strips
+// every thinking block an assistant message got from another model (Claude Code 2.1.322: per message, by
+// `message.model`; measured 2026-12-06, after sessions were resumed on another model: 1367 of a rule's 15057 prefix messages lost
+// their thinking, two lost a trailing "Tool loaded." text after a ToolSearch result, nothing else changed). No rule
+// matched and whole histories of 6M tokens were forwarded. Rules written since (`prefixCanon: RESUME_CANON`) hash the
+// span the summary replaces in a form without what a resume can drop there: thinking and redacted_thinking blocks,
+// that "Tool loaded." text right after a tool_result holding a tool_reference (a ToolSearch result), and key order
+// (serialized with sorted keys). Media are placeholders with digests, as in the media-tolerant form, but digested with
+// sorted keys too (`resumeMediaDigests`). Text, tool calls and results, roles and the order of messages and blocks count
+// exactly; the retained head is hashed exactly (it is sent verbatim).
+export const RESUME_CANON = 'resume';
+export const TOOL_LOADED_TEXT = 'Tool loaded.';
+function sortedJSON(v, out) {
+  if (v === null || typeof v !== 'object') { out.push(JSON.stringify(v) ?? 'null'); return; }
+  if (Array.isArray(v)) { out.push('['); v.forEach((x, i) => { if (i) out.push(','); sortedJSON(x, out); }); out.push(']'); return; }
+  out.push('{');
+  let first = true;
+  for (const k of Object.keys(v).sort()) {
+    if (v[k] === undefined) continue;
+    if (!first) out.push(',');
+    first = false;
+    out.push(JSON.stringify(k), ':');
+    sortedJSON(v[k], out);
+  }
+  out.push('}');
+}
+const sortedString = (v) => { const out = []; sortedJSON(v, out); return out.join(''); };
+const isToolSearchResult = (b) => b?.type === 'tool_result' && Array.isArray(b.content) && b.content.some((x) => x?.type === 'tool_reference');
+const isToolLoaded = (content, j) => content[j]?.type === 'text' && content[j].text === TOOL_LOADED_TEXT && j > 0 && isToolSearchResult(content[j - 1]);
+const resumeCache = new WeakMap();
+export function resumeCanon(msg) {
+  if (msg && typeof msg === 'object' && resumeCache.has(msg)) return resumeCache.get(msg);
+  let content = typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : msg.content;
+  if (Array.isArray(content)) {
+    if (msg.role === 'assistant') content = content.filter((b) => !(b && isThinking(b)));
+    if (msg.role === 'user') {
+      content = content.filter((_, j, all) => !isToolLoaded(all, j)).map((b) => stripCC(b, true));
+    } else content = content.map((b) => stripCC(b));
+  }
+  const s = sortedString({ ...msg, content });
+  if (msg && typeof msg === 'object') resumeCache.set(msg, s);
+  return s;
+}
+// mediaDigests with sorted keys: a resume may rebuild an image's source object in another key order.
+function resumeMessageMedia(msg) {
+  if (msg.role !== 'user') return [];
+  // string content is one text block, as resumeCanon reads it (a marker sent as the whole string is a placeholder there)
+  const content = typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : msg.content;
+  if (!Array.isArray(content)) return [];
+  const out = [];
+  const visit = (b) => {
+    if (!b || typeof b !== 'object' || Array.isArray(b)) return;
+    if (isMedia(b)) { out.push(`${isMarker(b) ? 'x' : 'm'}:${sha(sortedString(stripCC(b))).slice(0, 16)}`); return; }
+    if (b.type === 'tool_result' && Array.isArray(b.content)) b.content.forEach(visit);
+  };
+  content.forEach(visit);
+  return out;
+}
+export const resumeMediaDigests = (messages, from, to) => messages.slice(from, to).flatMap(resumeMessageMedia);
+export const resumePrefixHash = (messages, len, keepHead) => sha(messages.slice(0, len).map((m, i) => (i < keepHead ? canon(m) : resumeCanon(m))).join('\n'));
+
+// The second resume form (`prefixCanon: RESUME2_CANON`, measured 2026-12-06, sessions resumed on the first model again): Claude
+// Code puts "Tool loaded." after ALL the tool results of a user message that carries a ToolSearch result (after a
+// parallel Bash result too, not only right after the ToolSearch result), and sends it on one model but not the other.
+// The first form dropped it only right after the ToolSearch result, so one live rule (made on another model) missed the
+// opus request at message 292: [tool_result(tool_reference), tool_result, tool_result, text "Tool loaded."]. This form
+// drops every such text that follows only tool results (and other such texts) in a user message holding a ToolSearch
+// result; everything else is as in the first form.
+export const RESUME2_CANON = 'resume2';
+const isToolLoadedText = (b) => b?.type === 'text' && b.text === TOOL_LOADED_TEXT;
+// whether block j is a trailing "Tool loaded." text (only such texts after it) that only tool results (and such texts)
+// precede, in a message holding a ToolSearch result; or, as in the first form, one right after the ToolSearch result
+const isTrailingToolLoaded = (content, j) => isToolLoaded(content, j) || (isToolLoadedText(content[j]) && j > 0 && content.some(isToolSearchResult)
+  && content.slice(0, j).every((b) => b?.type === 'tool_result' || isToolLoadedText(b)) && content.slice(j + 1).every(isToolLoadedText));
+const resume2Cache = new WeakMap();
+export function resume2Canon(msg) {
+  if (msg && typeof msg === 'object' && resume2Cache.has(msg)) return resume2Cache.get(msg);
+  let content = typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : msg.content;
+  if (Array.isArray(content)) {
+    if (msg.role === 'assistant') content = content.filter((b) => !(b && isThinking(b)));
+    if (msg.role === 'user') content = content.filter((_, j, all) => !isTrailingToolLoaded(all, j)).map((b) => stripCC(b, true));
+    else content = content.map((b) => stripCC(b));
+  }
+  const s = sortedString({ ...msg, content });
+  if (msg && typeof msg === 'object') resume2Cache.set(msg, s);
+  return s;
+}
+const resume2Line = (m, i, keepHead) => (i < keepHead ? canon(m) : resume2Canon(m));
+export const resume2PrefixHash = (messages, len, keepHead) => sha(messages.slice(0, len).map((m, i) => resume2Line(m, i, keepHead)).join('\n'));
+// Per message of a prefix, 8 hex digits of its line in the second resume form: stored with a rule (and a fingerprint) so
+// a miss can name the first message that differs even after a restart (log only; never used to match).
+export const prefixDigestsOf = (messages, len, keepHead) => messages.slice(0, len).map((m, i) => sha(resume2Line(m, i, keepHead)).slice(0, 8)).join('');
+
+// Hashes in the first resume form (rules with `prefixCanon: RESUME_CANON`, fingerprints in `<rule>.resume`) were taken on
+// one model, with or without the trailing "Tool loaded." texts the request in hand may have the other way. They are
+// checked against the request as it is, and with those texts dropped from, or added to, every user message holding a
+// ToolSearch result made of tool results and, at most, trailing such texts (none in between), whose last tool result is
+// not the ToolSearch result (the first form drops a text right after that one anyway). Measured on three sessions'
+// request records (2026-12-06): on opus every such message ends with the text, on fable none does; a mixture was never
+// seen, so the two variants are all and none. A miss is remembered per hash, retained head and request prefix.
+const v1Misses = new Map();
+// the exact prefix hash, once per request array and length (every candidate rule of a scan shares it)
+const exactKeys = new WeakMap();
+function exactKey(messages, len) {
+  let m = exactKeys.get(messages);
+  if (!m) exactKeys.set(messages, (m = new Map()));
+  if (!m.has(len)) m.set(len, prefixHash(messages, len));
+  return m.get(len);
+}
+function v1Matches(messages, rule, hash, keepHead = rule.keepHead) {
+  const len = rule.prefixLen;
+  const sent = resumePrefixHash(messages, len, keepHead);
+  if (sent === hash) return true;
+  // keyed by the exact bytes: two requests a form makes equal (a text right after the ToolSearch result, dropped) can
+  // still differ in what may be toggled
+  const key = `${hash}:${keepHead}:${exactKey(messages, len)}`;
+  if (v1Misses.has(key)) return false;
+  const spots = [];
+  for (let i = keepHead; i < len; i++) {
+    const m = messages[i];
+    if (m?.role !== 'user' || !Array.isArray(m.content) || !m.content.some(isToolSearchResult)) continue;
+    const n = m.content.findIndex((b) => b?.type !== 'tool_result');
+    const base = n < 0 ? m.content : m.content.slice(0, n);
+    if (!base.length || !m.content.slice(base.length).every(isToolLoadedText) || isToolSearchResult(base[base.length - 1])) continue;
+    spots.push({ i, without: { ...m, content: base }, with: { ...m, content: [...base, { type: 'text', text: TOOL_LOADED_TEXT }] } });
+  }
+  for (const all of spots.length ? [false, true] : []) {
+    const variant = messages.slice(0, len);
+    for (const sp of spots) variant[sp.i] = all ? sp.with : sp.without;
+    if (resumePrefixHash(variant, len, keepHead) === hash) return true;
+  }
+  v1Misses.set(key, true);
+  if (v1Misses.size > 10000) v1Misses.delete(v1Misses.keys().next().value);
+  return false;
+}
+const resumeMatches = (messages, rule, hash, media, exactMedia) => v1Matches(messages, rule, hash)
+  && mediaCompatible(media, resumeMediaDigests(messages, rule.keepHead, rule.prefixLen), exactMedia);
+const resume2Matches = (messages, rule, hash, media, exactMedia) => resume2PrefixHash(messages, rule.prefixLen, rule.keepHead) === hash
+  && mediaCompatible(media, resumeMediaDigests(messages, rule.keepHead, rule.prefixLen), exactMedia);
+// Rules written before RESUME_CANON keep their own hash. While one still matches by it, the store records the tolerant
+// fingerprint of that same verified prefix next to it (`rule.resume` = { hash, media }, `resumeFingerprint`), so the
+// rule keeps matching after a later resume on another model. A rule that never matched again before such a resume
+// cannot be recovered: its stored hash covers the thinking the resumed request no longer carries.
+// It is taken only from a request that holds every image and document the rule stored (no marker in place of one):
+// the fingerprint's digests are then all the request's own, in one form. A media-tolerant rule whose images already
+// became markers is not fingerprinted (`canFingerprint`); it keeps matching by its own hash as before.
+// Fingerprints are taken in the second resume form (`rule.resume2`, `<rule>.resume2`), with the per-message digests
+// for the miss diagnostic; one in the first form (`rule.resume`) is still read and matched.
+export const resumeFingerprint = (messages, rule) => ({
+  v: 2,
+  hash: resume2PrefixHash(messages, rule.prefixLen, rule.keepHead),
+  media: resumeMediaDigests(messages, rule.keepHead, rule.prefixLen),
+  digests: prefixDigestsOf(messages, rule.prefixLen, rule.keepHead),
+});
+// Only from a request holding every image and document the rule stored, in the form it stored them.
+export function canFingerprint(messages, rule) {
+  if (rule.prefixCanon === PREFIX_CANON) return mediaCompatible(rule.media, mediaDigests(messages, rule.keepHead, rule.prefixLen), true);
+  const list = rule.prefixCanon === RESUME_CANON || rule.prefixCanon === RESUME2_CANON ? rule.media : rule.resume?.media;
+  return !list || mediaCompatible(list, resumeMediaDigests(messages, rule.keepHead, rule.prefixLen), true);
+}
+export const needsResumeFingerprint = (rule) => rule.prefixCanon !== RESUME2_CANON && !rule.resume2;
+// The resume-form media digests of a rule (null: an older rule not yet fingerprinted): what a new rule carries on. Both
+// resume forms digest media alike.
+export const ruleMediaList = (rule) => (rule.prefixCanon === RESUME2_CANON || rule.prefixCanon === RESUME_CANON ? rule.media
+  : rule.resume2?.media ?? rule.resume?.media ?? null);
+// Whether a rule's prefix matches these messages: the oldest rules by the exact hash, media-tolerant ones by that hash and
+// their media digests, current ones by the resume-tolerant hash; an older rule also by its recorded fingerprint.
+// `exactMedia`: no media may have become a marker (a rule of another conversation: a marker cannot tell which of two
+// forks' attachments it replaced).
+// An older rule's match by its own stored hash (and media digests), not by a fingerprint.
+// For a first-form resume rule: its hash on the request as it is.
+export const ownPrefixMatches = (messages, rule, exactMedia = false) => (rule.prefixCanon === RESUME_CANON
+  ? resumePrefixHash(messages, rule.prefixLen, rule.keepHead) === rule.prefixHash
+    && mediaCompatible(rule.media, resumeMediaDigests(messages, rule.keepHead, rule.prefixLen), exactMedia)
+  : rule.prefixCanon !== PREFIX_CANON
+    ? prefixHash(messages, rule.prefixLen) === rule.prefixHash
+    : mediaPrefixHash(messages, rule.prefixLen, rule.keepHead) === rule.prefixHash
+      && mediaCompatible(rule.media, mediaDigests(messages, rule.keepHead, rule.prefixLen), exactMedia));
+export function rulePrefixMatches(messages, rule, exactMedia = false) {
+  if (rule.prefixCanon === RESUME2_CANON) return resume2Matches(messages, rule, rule.prefixHash, rule.media, exactMedia);
+  if (rule.resume2 && resume2Matches(messages, rule, rule.resume2.hash, rule.resume2.media, exactMedia)) return true;
+  if (rule.prefixCanon === RESUME_CANON) return resumeMatches(messages, rule, rule.prefixHash, rule.media, exactMedia);
+  return ownPrefixMatches(messages, rule, exactMedia) || (!!rule.resume && resumeMatches(messages, rule, rule.resume.hash, rule.resume.media, exactMedia));
+}
+// The identity a rule is stored under: its prefix hash, with its media digests for a media-tolerant rule (two histories
+// that differ only in an image share the tolerant hash, never the digests). A recorded fingerprint never changes it.
+// The form is part of a resume rule's identity, so it can never collide with an older rule's.
+export const ruleId = (rule) => (rule.prefixCanon === RESUME2_CANON || rule.prefixCanon === RESUME_CANON ? sha(`${rule.prefixCanon}\n${rule.prefixHash}\n${JSON.stringify(rule.media)}`)
+  : rule.prefixCanon === PREFIX_CANON ? sha(`${rule.prefixHash}\n${JSON.stringify(rule.media)}`) : rule.prefixHash);
+
+// Keep only message digests for the newest client request. A candidate cut can be checked at any prefix length.
+// 52 bits each, as plain numbers (an array of them is stored unboxed): they are kept per conversation for the life of
+// the process, and a hex substring would keep its whole parent string alive.
+export const messageDigest = (message) => Number.parseInt(sha(canon(message)).slice(0, 13), 16);
+export function matchesPrefixDigests(messages, len, digests) {
+  if (digests.length <= len) return false;
+  for (let i = 0; i < len; i++) {
+    if (messageDigest(messages[i]) !== digests[i]) return false;
+  }
+  return true;
+}
+
+const isThinking = (b) => b.type === 'thinking' || b.type === 'redacted_thinking';
+
+// Two media-tolerant rules that both match one request can disagree only where the request has a marker (elsewhere
+// both equal the request's own media); an image or document stored there by both means two different histories unless
+// it is the same one. A rule's entries are in the resume form (a resume rule, or a fingerprint) or in the older form
+// (a media-tolerant rule not fingerprinted), and the older form has no entry for a marker sent as a whole string
+// message, so its positions are mapped through the request (`mediaSlots`). The same form compares by digest; two forms
+// cannot be compared, and an image stored in each counts as a conflict.
+function mediaSlots(messages, from, to) {
+  const slots = [];
+  let old = 0;
+  for (const m of messages.slice(from, to)) {
+    const counted = m.role === 'user' && Array.isArray(m.content);
+    for (const d of resumeMessageMedia(m)) slots.push({ marker: d.startsWith('x:'), old: counted ? old++ : null });
+  }
+  return slots;
+}
+// Per position, a rule may hold the image in the resume form (a resume rule, a fingerprint) and in the older form (a
+// media-tolerant rule, where the position has an older-form entry). The same image in any form both rules hold means no
+// conflict; different images in the forms they share, or images in no shared form, mean one.
+// The older form lines up with the request only for a media-tolerant rule that matches it by its own hash and digests
+// (same placeholder layout, entry for entry); a rule that matched through its fingerprint may have held, as an image
+// block, what the request sends as a string marker. Decided once per rule and request (`aligned`).
+const imagesAt = (r, slot, p, aligned) => {
+  const list = ruleMediaList(r);
+  const nu = list?.[p]?.startsWith('m:') ? list[p] : null;
+  const old = aligned && slot.old !== null && r.media[slot.old]?.startsWith('m:') ? r.media[slot.old] : null;
+  return { nu, old, any: !!(nu || old) };
+};
+const mediaConflict = (aligned, a, b, slots) => a.keepHead === b.keepHead && slots.some((slot, p) => {
+  if (!slot.marker) return false;
+  const x = imagesAt(a, slot, p, aligned(a)), y = imagesAt(b, slot, p, aligned(b));
+  if (!x.any || !y.any) return false;
+  if ((x.nu && x.nu === y.nu) || (x.old && x.old === y.old)) return false;
+  return true;
+});
+
+// Longest rule whose prefix matches this request's messages. With media tolerance, a matching rule from a different
+// history (`mediaConflict`) leaves the choice to iteration order: no rule is returned and `onAmbiguous(best, rival)` is
+// called. A rule whose media no longer match never conflicts (it does not match), so surviving media still decide.
+export function matchRule(messages, rules, { exactMedia = false, onAmbiguous = null } = {}) {
+  let best = null;
+  const hits = [];
+  for (const r of rules) {
+    if (messages.length <= r.prefixLen) continue;
+    // exact media: two matches cannot conflict, so shorter rules need no check
+    if (exactMedia && best && best.prefixLen >= r.prefixLen) continue;
+    if (!rulePrefixMatches(messages, r, exactMedia)) continue;
+    hits.push(r);
+    if (!best || r.prefixLen > best.prefixLen) best = r;
+  }
+  if (best && !exactMedia && hits.length > 1) {
+    const slots = mediaSlots(messages, best.keepHead, best.prefixLen);
+    const memo = new Map();
+    const aligned = (r) => {
+      if (!memo.has(r)) memo.set(r, r.prefixCanon === PREFIX_CANON && ownPrefixMatches(messages, r, false));
+      return memo.get(r);
+    };
+    const rival = slots.some((x) => x.marker) ? hits.find((r) => r !== best && mediaConflict(aligned, r, best, slots)) : null;
+    if (rival) { onAmbiguous?.(best, rival); return null; }
+  }
+  return best;
+}
+
+export const hasThinking = (m) => Array.isArray(m.content) && m.content.some(isThinking);
+// Remove the thinking blocks `drop` selects from assistant messages; an assistant message keeps at least one block.
+export const stripThinkingWhere = (messages, drop) => messages.map((m) => {
+  if (m.role !== 'assistant' || !hasThinking(m) || !m.content.some((b) => isThinking(b) && drop(b))) return m;
+  const content = m.content.filter((b) => !(isThinking(b) && drop(b)));
+  return { ...m, content: content.length ? content : [{ type: 'text', text: '(reasoning omitted)' }] };
+});
+export const stripAllThinking = (messages) => stripThinkingWhere(messages, () => true);
+
+// Identity of a thinking block: its signature (or the opaque payload of a redacted block).
+export const thinkingKey = (b) => sha(String(b.signature ?? b.data ?? '')).slice(0, 32);
+
+// Apply a matched rule. Preserved thinking binds each thinking block to the exact history it was produced
+// under. After the cut, a thinking block may stay only if it was produced by a request this rule was applied to:
+// `isValid(key)` answers that from the signatures the proxy recorded while streaming those responses back.
+// Every other thinking block after the cut (produced before the swap, under an earlier rule, or on another
+// branch) is stripped. A block's validity never changes once recorded, so the substituted prefix is byte-stable.
+// Tools the agent loaded through tool search live in `tool_reference` blocks inside ToolSearch results. When those
+// results are summarized away, the loaded definitions would disappear, so the rule carries the referenced tool names
+// and the proxy replays them as ONE synthetic ToolSearch call + result right after the head (deterministic).
+export const TOOL_REFS_USE_ID = 'toolu_proxycompacter_refs';
+export function toolRefsPair(names, toolName) {
+  return [
+    { role: 'assistant', content: [{ type: 'tool_use', id: TOOL_REFS_USE_ID, name: toolName, input: { query: `select:${names.join(',')}`, max_results: names.length } }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: TOOL_REFS_USE_ID, content: names.map((n) => ({ type: 'tool_reference', tool_name: n })) }] },
+  ];
+}
+
+// Index of files the compacted span changed: paths only, carried as one text block after the summary.
+export function renderChangedFiles(paths) {
+  return ['<changed-files>',
+    'Files changed (edited or written) during the compacted part above, most recent first. Their contents are not included',
+    'here and some may have changed again since: if you need one, read it yourself, only the parts you need.',
+    ...paths, '</changed-files>'].join('\n');
+}
+
+// Files the agent used most recently in the compacted span, re-read at compaction time and replayed right where the
+// span was, as ONE batch of Read calls and their results (design decision). Each stored read holds the
+// Read input and the result text exactly as they are replayed, so the replayed bytes never change.
+export const READS_USE_ID = 'toolu_proxycompacter_read_';
+export const READS_NOTE = 'The earlier part of this conversation was compacted (the summary is at the top). '
+  + 'Re-reading the files I was using most recently, as they were when the summary was made: '
+  + 'some changes that appear after this point may already be in them.';
+export function readsPair(reads, readName) {
+  return [
+    { role: 'assistant', content: [{ type: 'text', text: READS_NOTE },
+      ...reads.map((r, i) => ({ type: 'tool_use', id: `${READS_USE_ID}${i + 1}`, name: readName, input: r.input }))] },
+    { role: 'user', content: reads.map((r, i) => ({ type: 'tool_result', tool_use_id: `${READS_USE_ID}${i + 1}`, content: r.text })) },
+  ];
+}
+
+// Skills kept by the compacted blocks (latest copy of each, design decision), replayed as real Skill calls
+// and their results right after the head, so the model sees an ordinary skill load and not a summary. Each
+// stored skill holds the exact text Claude Code delivered; the bytes never change, so the cache stays warm.
+export const SKILLS_USE_ID = 'toolu_proxycompacter_skill_';
+export const SKILLS_NOTE = 'The earlier part of this conversation was compacted (the summary is at the top). '
+  + 'Loading again the skills I had loaded there, so I keep following them in full.';
+export function skillsPair(skills, skillName) {
+  skills = skills.filter((k) => k.name);
+  if (!skills.length) return [];
+  return [
+    { role: 'assistant', content: [{ type: 'text', text: SKILLS_NOTE },
+      ...skills.map((k, i) => ({ type: 'tool_use', id: `${SKILLS_USE_ID}${i + 1}`, name: skillName, input: { skill: k.name } }))] },
+    { role: 'user', content: [
+      ...skills.map((k, i) => ({ type: 'tool_result', tool_use_id: `${SKILLS_USE_ID}${i + 1}`, content: `Launching skill: ${k.name}` })),
+      ...skills.map((k) => ({ type: 'text', text: k.text }))] },
+  ];
+}
+// Without a Skill tool in the request the skills still reach the model, as text after the summary.
+export function renderSkillsText(skills) {
+  return ['Skills loaded in the compacted part above, each in full as it was loaded (latest copy of each); follow them',
+    'as if just loaded. A copy of the same skill loaded again later in this conversation wins.',
+    ...skills.map((k) => `\n${k.text}`)].join('\n');
+}
+
+// Mid-conversation tool changes (betas inline-tools-2026-09-15 / mid-conversation-tool-changes-2026-07-01): Claude Code
+// announces tools inside role `system` messages as `tool_addition` blocks, either an inline definition
+// ({tool: {type: 'tool_definition', definition}}) or a reference to a tool by name ({tool: {type: 'tool_reference',
+// name}}), and withdraws them with `tool_removal` ({tool: {type: 'tool_reference', name}}). A later addition, removal or
+// use refers to the tool state at that point, so a compacted span must hand that state on: the API refuses a removal of
+// a tool it never saw (live 2026-11-21: 400 tool_reference_unresolved).
+// The state of a stretch, as the blocks that recreate it, in the order of each tool's last change:
+//   - a tool defined inline and active: its LAST definition block (exact bytes);
+//   - a tool active by reference only (a top-level deferred tool): its last reference addition;
+//   - a tool defined inline but removed: its last definition followed by its removal, so a later re-addition by
+//     reference still finds the definition (accepted by the API, 2026-11-21);
+//   - a tool removed that was never defined inline (a top-level tool): its removal, replayed only while the request's
+//     own tool list still declares that tool (a removal of a tool the request does not know is refused: measured).
+const toolName = (b) => (typeof b?.tool?.definition?.name === 'string' ? b.tool.definition.name : (typeof b?.tool?.name === 'string' ? b.tool.name : ''));
+export const isToolDefinition = (b) => b?.type === 'tool_addition' && b.tool?.type === 'tool_definition' && toolName(b).length > 0;
+const isRefAddition = (b) => b?.type === 'tool_addition' && b.tool?.type === 'tool_reference' && toolName(b).length > 0;
+const isRemoval = (b) => b?.type === 'tool_removal' && b.tool?.type === 'tool_reference' && toolName(b).length > 0;
+export const isToolChange = (b) => isToolDefinition(b) || isRefAddition(b) || isRemoval(b);
+export function netToolAdds(carried, messages) {
+  const defs = new Map();     // name -> last definition block
+  const state = new Map();    // name -> last activating block, or null once removed; insertion order = last change
+  const apply = (b) => {
+    const n = toolName(b);
+    if (isToolDefinition(b)) defs.set(n, b);
+    if (!isToolChange(b)) return;
+    state.delete(n);
+    state.set(n, isRemoval(b) ? null : b);
+  };
+  for (const b of carried || []) apply(b);
+  for (const m of messages) {
+    if (m?.role !== 'system' || !Array.isArray(m.content)) continue;   // the API permits these blocks only there
+    for (const b of m.content) apply(b);
+  }
+  const out = [];
+  for (const [n, on] of state) {
+    if (on) out.push(defs.get(n) ?? on);
+    else out.push(...(defs.has(n) ? [defs.get(n)] : []), { type: 'tool_removal', tool: { type: 'tool_reference', name: n } });
+  }
+  return out;
+}
+// The part of a state this request can take: definitions always; a reference addition or removal only for a tool
+// defined earlier in the state or declared in the request's own tool list (anything else is refused as unknown).
+export function replayableToolAdds(adds, toolNames) {
+  const defined = new Set(toolNames);
+  return adds.filter((b) => {
+    if (isToolDefinition(b)) { defined.add(toolName(b)); return true; }
+    return defined.has(toolName(b));
+  });
+}
+// Tools whose last change in the state is a removal: a synthetic ToolSearch replay must not bring them back.
+export const removedTools = (adds) => new Set(adds.filter(isRemoval).map(toolName));
+// The tool changes the retained head makes (its system messages stay verbatim, so they stand), in order.
+const headToolBlocks = (messages, keepHead) => messages.slice(0, keepHead)
+  .flatMap((m) => (m?.role === 'system' && Array.isArray(m.content) ? m.content.filter(isToolChange) : []));
+export const headDefinedTools = (messages, keepHead) => new Set(headToolBlocks(messages, keepHead).filter(isToolDefinition).map(toolName));
+// Everything that decides the replay after the head, for one request: the tool state it can take and whether its betas
+// allow it, then the synthetic calls (ToolSearch, Read, Skill) chosen from the tools that are available AFTER that
+// state (a call to a tool the replayed state withdrew would be refused, or shows the model a call it could not make).
+// `betas` null = unknown (estimates): counted as if replayed.
+export function replayPlan(rule, messages, tools, betas = null) {
+  const declared = new Set((tools || []).map((t) => t?.name));
+  const state = ruleToolAdds(rule, messages);
+  const known = new Set([...declared, ...headDefinedTools(messages, rule.keepHead)]);
+  const toolAdds = replayableToolAdds(state, known);
+  const toolChanges = toolAdds.length > 0 && (betas === null || toolChangesAllowed(toolAdds, betas));
+  const withdrawn = removedTools(state);
+  // availability after the retained head's own changes and then the replayed state (when it is replayed)
+  const off = removedTools(netToolAdds([...headToolBlocks(messages, rule.keepHead), ...(toolChanges ? toolAdds : [])], []));
+  const usable = (n) => declared.has(n) && !off.has(n);
+  const toolRefsAll = ruleToolRefs(rule, messages).filter((n) => !withdrawn.has(n));
+  return { toolAdds, toolChanges, toolRefsAll, toolRefs: toolRefsAll.filter((n) => declared.has(n)),
+    toolSearchName: usable('ToolSearch') ? 'ToolSearch' : null, readName: usable('Read') ? 'Read' : null, skillName: usable('Skill') ? 'Skill' : null };
+}
+// The state a rule carries: its own, or (rules written before it was stored) derived from the compacted prefix of the
+// matched request, which is fingerprint-identical to the original.
+export const ruleToolAdds = (rule, messages) => rule.toolAdds ?? netToolAdds([], messages.slice(rule.keepHead, rule.prefixLen));
+// Which betas the request carries for these blocks: an inline definition needs inline-tools; references and removals
+// work with either (measured 2026-11-21: mid-conversation-tool-changes alone refuses a tool_definition).
+export function toolChangesAllowed(adds, betas) {
+  const inline = betas.some((x) => x.startsWith('inline-tools-')), mid = betas.some((x) => x.startsWith('mid-conversation-tool-changes-'));
+  return adds.some(isToolDefinition) ? inline : (inline || mid);
+}
+// Replayed as ONE system message right after the head (proven against the API 2026-11-21: a system message there is
+// accepted after a user or a system message and before an assistant turn; the blocks are refused inside a user message).
+// It is followed by the replay pairs or the kept part, both of which start with an assistant message.
+export const TOOL_ADDS_NOTE = 'Tools that were added earlier in this conversation (in the part summarized above) and are still available.';
+export const toolAddsMessage = (adds) => ({ role: 'system', content: [{ type: 'text', text: TOOL_ADDS_NOTE }, ...adds] });
+
+export function applyRule(messages, rule, isValid = () => false, { toolSearchName = null, readName = null, skillName = null, toolChanges = false } = {}) {
+  const kept = messages.slice(rule.prefixLen).map((m) => {
+    if (m.role !== 'assistant' || !Array.isArray(m.content) || !m.content.some(isThinking)) return m;
+    const content = m.content.filter((b) => !isThinking(b) || isValid(thinkingKey(b)));
+    if (content.length === m.content.length) return m;
+    // an assistant message must keep at least one block
+    return { ...m, content: content.length ? content : [{ type: 'text', text: '(reasoning omitted)' }] };
+  });
+  // The summary is folded into messages[0] (Claude Code's context message) as a trailing text block: a
+  // mid-conversation system message at messages[1] must stay followed by an assistant turn.
+  const m0 = messages[0];
+  const m0content = typeof m0.content === 'string' ? [{ type: 'text', text: m0.content }] : m0.content;
+  // User attachments (images, documents) from the summarized span follow the summary, verbatim.
+  // Each carried attachment is preceded by a label matching the summary's numbered placeholder.
+  const atts = (rule.attachments || []).flatMap((a, i) => [{ type: 'text', text: `attachment ${i + 1} (${a.type}, from the user's message):` }, a]);
+  const changed = rule.changedFiles?.length ? [{ type: 'text', text: renderChangedFiles(rule.changedFiles) }] : [];
+  // skills without a replayable name, or all of them when the request has no Skill tool, go as text after the summary
+  const asText = (rule.skills || []).filter((k) => !skillName || !k.name);
+  const skillText = asText.length ? [{ type: 'text', text: renderSkillsText(asText) }] : [];
+  const head = [{ ...m0, content: [...m0content, { type: 'text', text: rule.summary }, ...changed, ...skillText, ...atts] }, ...messages.slice(1, rule.keepHead)];
+  const refs = rule.toolRefs?.length && toolSearchName ? toolRefsPair(rule.toolRefs, toolSearchName) : [];
+  // The kept part always starts with an assistant message (every cut is one), so the pair keeps the roles alternating.
+  const skills = rule.skills?.length && skillName ? skillsPair(rule.skills, skillName) : [];
+  const reads = rule.reads?.length && readName ? readsPair(rule.reads, readName) : [];
+  // only when the request uses the mid-conversation tool changes beta: without it these blocks are refused
+  const tools = rule.toolAdds?.length && toolChanges ? [toolAddsMessage(rule.toolAdds)] : [];
+  const out = [...head, ...tools, ...refs, ...skills, ...reads, ...kept];
+  // assertion: no thinking block without provenance under this rule survives
+  if (out.slice(head.length + tools.length + refs.length + skills.length + reads.length).some((m) => Array.isArray(m.content) && m.content.some((b) => isThinking(b) && !isValid(thinkingKey(b)))))
+    throw new Error('thinking without provenance survived the strip');
+  return out;
+}
+
+// Names of tools loaded through tool search inside a span (tool_reference blocks in tool_result content).
+export function spanToolRefs(messages) {
+  const names = [];
+  for (const m of messages) {
+    if (m.role !== 'user' || !Array.isArray(m.content)) continue;
+    for (const b of m.content) {
+      if (b.type !== 'tool_result' || !Array.isArray(b.content)) continue;
+      for (const x of b.content) if (x.type === 'tool_reference' && typeof x.tool_name === 'string') names.push(x.tool_name);
+    }
+  }
+  return names;
+}
+
+// Tool references a rule stands for: stored ones, or — for rules written before they were carried — derived from
+// the fingerprint-matched span the rule replaces (identical bytes every time, so the result is deterministic).
+export function ruleToolRefs(rule, messages) {
+  return rule.toolRefs ?? [...new Set(spanToolRefs(messages.slice(rule.keepHead, rule.prefixLen)))];
+}
+
+// Token estimate for message content, walking typed blocks (never reinterpreting tool inputs). Thinking is billed
+// as its thinking tokens, not its signature bytes (measured): estimated from the signature's size beyond its fixed
+// part. Base64 images count ~1600 tokens; base64 documents by their decoded size.
+const SIG_BASE = 600, SIG_BYTES_PER_TOKEN = 12;
+export function estTokensOf(value) {
+  if (Array.isArray(value)) return value.reduce((n, v) => n + estTokensOf(v), 0);
+  if (typeof value === 'string') return Math.ceil(value.length / 3.5);
+  if (!value || typeof value !== 'object') return 1;
+  if (value.role && 'content' in value) return 4 + estTokensOf(value.content);
+  switch (value.type) {
+    case 'thinking': return Math.ceil((value.thinking || '').length / 3.5) + Math.max(0, Math.ceil(((value.signature || '').length - SIG_BASE) / SIG_BYTES_PER_TOKEN));
+    case 'redacted_thinking': return Math.max(0, Math.ceil(((value.data || '').length - SIG_BASE) / SIG_BYTES_PER_TOKEN));
+    case 'image': return value.source?.type === 'base64' ? 1600 : 100;
+    case 'document': return value.source?.type === 'base64' ? Math.ceil((value.source.data || '').length * 0.75 / 4) : estTokensOf(value.source?.content ?? value.source?.data ?? '');
+    case 'tool_result': return 8 + estTokensOf(value.content ?? '');
+    case 'tool_use': return 8 + Math.ceil(JSON.stringify(value.input ?? {}).length / 3.5);
+    case 'text': return Math.ceil((value.text || '').length / 3.5);
+    default: return Math.ceil(JSON.stringify(value).length / 3.5);
+  }
+}
+export const estTokens = (m) => estTokensOf(m.content);
+
+const textOf = (m) => (typeof m.content === 'string' ? m.content
+  : m.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n'));
+
+// A turn starts with a human message or a channel event: a user message carrying text (not only tool_results),
+// or a mid-conversation system message carrying a <channel> event. Cutting right after one keeps every tool loop
+// together with the request that started it, and channel events become boundaries, never split.
+const isReminder = (t) => t.trimStart().startsWith('<system-reminder>');
+export const startsTurn = (m) => {
+  if (m.role === 'system') return textOf(m).includes('<channel source=');
+  if (m.role !== 'user') return false;
+  if (typeof m.content === 'string') return !isReminder(m.content);
+  const texts = m.content.filter((b) => b.type === 'text').map((b) => b.text);
+  if (texts.some((t) => t.includes('<channel source='))) return true;
+  // reminders appended to a tool_result message do not start a turn
+  return !m.content.some((b) => b.type === 'tool_result') && texts.some((t) => !isReminder(t));
+};
+
+// Choose the next cut. `prev` is the rule currently applied (or null). The span to summarize starts where the
+// previous summary ends; the target is `fraction` of the estimated tokens from there to the end.
+// Design decision (2026-10-06): cut at the tool-call boundary NEAREST the target, even inside one long turn —
+// a turn that is a single message followed by dozens of calls, or a run of channel events, must not drag the cut
+// far past (or swallow) the target. A turn boundary (right after a human message or channel event) is preferred
+// only when it lies within `turnSlack` of the total after the target. Every candidate is an assistant message, so
+// a tool_use always stays with its tool_result. At least the last two messages stay verbatim.
+export function chooseCut(messages, prev, fraction, { turnSlack = 0.1 } = {}) {
+  const keepHead = prev ? prev.keepHead : messages.findIndex((m) => m.role === 'assistant');
+  if (keepHead < 1) return null;
+  const base = prev ? prev.prefixLen : keepHead;
+  const sizes = messages.map(estTokens);
+  const total = sizes.slice(base).reduce((a, b) => a + b, 0);
+  const target = fraction * total;
+  // A cut at i is unsafe if any tool_result at index >= i answers a tool_use at index < i (e.g. a parallel round
+  // spread across consecutive assistant messages). Mark those cut positions with a difference array.
+  const useAt = new Map();
+  messages.forEach((m, idx) => { if (m.role === 'assistant' && Array.isArray(m.content)) for (const b of m.content) if (b.type === 'tool_use') useAt.set(b.id, idx); });
+  const diff = new Array(messages.length + 1).fill(0);
+  messages.forEach((m, idx) => {
+    if (m.role !== 'user' || !Array.isArray(m.content)) return;
+    for (const b of m.content) {
+      const u = b.type === 'tool_result' ? useAt.get(b.tool_use_id) : undefined;
+      if (u !== undefined && u < idx) { diff[u + 1]++; diff[idx + 1]--; } // cuts in (u, idx] would orphan the result
+    }
+  });
+  let open = 0;
+  const unsafe = diff.map((d) => (open += d) > 0);
+  let cum = 0, nearest = null, turn = null;
+  for (let i = base; i < messages.length - 2; i++) {
+    if (i > base && messages[i].role === 'assistant' && !unsafe[i]) {
+      const cand = { keepHead, base, cut: i, spanTokens: cum, tailTokens: total - cum };
+      if (!nearest || Math.abs(cum - target) < Math.abs(nearest.spanTokens - target)) nearest = cand;
+      if (!turn && cum >= target && cum <= target + turnSlack * total && startsTurn(messages[i - 1])) turn = cand;
+    }
+    cum += sizes[i];
+  }
+  if (turn) return { ...turn, boundary: 'turn' };
+  return nearest ? { ...nearest, boundary: startsTurn(messages[nearest.cut - 1]) ? 'turn' : 'between-calls' } : null;
+}

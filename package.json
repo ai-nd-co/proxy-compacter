@@ -1,0 +1,35 @@
+{
+  "name": "@ai-nd-co/proxy-compacter",
+  "version": "1.0.0-rc.1",
+  "description": "A local proxy for Claude Code that replaces old parts of a long conversation with a stored summary, keeping the prompt cache warm.",
+  "license": "MIT",
+  "author": "AI-ND-CO",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ai-nd-co/proxy-compacter.git"
+  },
+  "homepage": "https://github.com/ai-nd-co/proxy-compacter#readme",
+  "bugs": {
+    "url": "https://github.com/ai-nd-co/proxy-compacter/issues"
+  },
+  "keywords": ["claude-code", "proxy", "compaction", "anthropic", "context"],
+  "engines": { "node": ">=22" },
+  "bin": { "proxy-compacter": "bin/proxy-compacter.mjs" },
+  "files": [
+    "src/",
+    "bin/",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "scripts": {
+    "start": "node src/proxy.mjs",
+    "test": "node --test test/*.test.mjs",
+    "scan": "bash scripts/prepublish-scan.sh",
+    "check-pack": "node scripts/check-pack.mjs"
+  }
+}

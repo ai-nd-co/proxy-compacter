@@ -1,0 +1,27 @@
+# A hand-written systemd --user unit for the compaction proxy, run from a checkout of this repository. Most people
+# want `proxy-compacter install` instead, which writes its own unit. Install by hand:
+#   mkdir -p ~/.config/proxy-compacter ~/.config/systemd/user
+#   install -m 600 deploy/env.example ~/.config/proxy-compacter/env
+#     then edit it: GLM_API_KEY (for the glm backend), and STORE_DIR / USAGE_LOG as absolute paths
+#   cp deploy/proxy-compacter.service ~/.config/systemd/user/
+#     then edit WorkingDirectory (your checkout) and ExecStart (your node 22+) below
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now proxy-compacter
+# Sessions opt in one at a time by being launched with ANTHROPIC_BASE_URL=http://127.0.0.1:8790 —
+# never through ~/.claude/settings.json.
+[Unit]
+Description=Claude Code compaction proxy (proxy-compacter)
+After=network-online.target
+
+[Service]
+Type=simple
+# the checkout of this repository
+WorkingDirectory=%h/proxy-compacter
+EnvironmentFile=%h/.config/proxy-compacter/env
+# node 22 or later; give its absolute path when it is not on the service's PATH (e.g. an nvm install)
+ExecStart=/usr/bin/env node src/proxy.mjs
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
