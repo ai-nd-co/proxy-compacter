@@ -1026,6 +1026,30 @@ export function holdsHistoryOf(messages, ref, n = 3) {
   return false;
 }
 
+// Log text only: where `messages` part from the prefix `ref` was made on, in the tolerant form of its stored digests.
+// Names the first message that differs (its shape: role, block types, size), how many of the prefix differ, and where
+// the prefix's last messages sit in the request now (a shift says messages were added or removed before them).
+export function historyDiff(messages, ref, n = 3) {
+  const digests = typeof ref?.prefixDigests === 'string' ? ref.prefixDigests : ref?.resume2?.digests;
+  if (!Array.isArray(messages) || typeof digests !== 'string' || digests.length !== ref.prefixLen * 8) return 'no stored digests to compare';
+  const have = prefixDigestsOf(messages, messages.length, ref.keepHead);
+  let first = -1, differ = 0;
+  for (let i = 0; i < ref.prefixLen; i++) {
+    if (have.slice(i * 8, i * 8 + 8) === digests.slice(i * 8, i * 8 + 8)) continue;
+    differ++;
+    if (first < 0) first = i;
+  }
+  const shape = (m) => `${m?.role}, blocks ${Array.isArray(m?.content) ? m.content.map((b) => b?.type ?? typeof b).join(',') : typeof m?.content}, ${JSON.stringify(m?.content ?? '').length} chars`;
+  const want = digests.slice(Math.max(ref.keepHead, ref.prefixLen - n) * 8, ref.prefixLen * 8);
+  const tail = Math.max(ref.keepHead, ref.prefixLen - n);
+  const found = [];
+  const flat = prefixDigestsOf(messages, messages.length, 1);
+  for (let at = flat.indexOf(want, 8); at >= 0 && found.length < 3; at = flat.indexOf(want, at + 1)) if (at % 8 === 0) found.push(at / 8 - tail);
+  const shift = found.length ? `its last ${ref.prefixLen - tail} message(s) found shifted by ${found.join(', ')}` : `its last ${ref.prefixLen - tail} message(s) not found`;
+  return first < 0 ? `every prefix message equals the stored digests; ${shift}`
+    : `first difference at message ${first} (${shape(messages[first])}; stored ${digests.slice(first * 8, first * 8 + 8)}, now ${have.slice(first * 8, first * 8 + 8) || 'none'}); ${differ} of ${ref.prefixLen} differ; ${shift}`;
+}
+
 // Claude Code marks a main thread's cache breakpoints with the 1-hour TTL; its subagents use the default 5 minutes
 // (measured 2026-12-06: 98.9% of proxied main-thread cache writes are 1h, 0% of subagent writes). An idle-wake
 // compaction is for a conversation whose 1-hour cache has expired, so only a request that asks for it qualifies.
@@ -1778,7 +1802,7 @@ export class Trigger {
         if (!late) s.appliedAt = Math.max(s.appliedAt ?? 0, requestAt);
         if (!(this.notedHeld ??= new Set()).has(`${session}:${appliedHash}`)) {
           this.notedHeld.add(`${session}:${appliedHash}`);
-          this.log(`[compact] ${session}: answered under a rule (hash=${appliedHash.slice(0, 12)}) that does not carry the stack it was forwarded under before (prefixLen=${old.prefixLen} hash=${old.prefixHash.slice(0, 12)}); that stack stays the one to carry`);
+          this.log(`[compact] ${session}: answered under a rule (hash=${appliedHash.slice(0, 12)}) that does not carry the stack it was forwarded under before (prefixLen=${old.prefixLen} hash=${old.prefixHash.slice(0, 12)}); that stack stays the one to carry; ${historyDiff(body?.messages, old)}`);
         }
       }
     }
@@ -2026,7 +2050,7 @@ export class Trigger {
       }
     }
     if (ref && !carriesStack(prev, ref, byId) && holdsHistoryOf(M, ref)) {
-      this.log(`ALARM [compact] ${session}: not compacting: the stack this conversation was forwarded under (prefixLen=${ref.prefixLen} hash=${ref.prefixHash.slice(0, 12)}, ${ref.blocks?.length ?? 0} block(s)) ${prev ? `is not carried by the rule that matches now (prefixLen=${prev.prefixLen} hash=${prev.prefixHash.slice(0, 12)})` : 'matches no longer, and no rule matches'}, while the request still holds its history; a new rule would drop it`);
+      this.log(`ALARM [compact] ${session}: not compacting: the stack this conversation was forwarded under (prefixLen=${ref.prefixLen} hash=${ref.prefixHash.slice(0, 12)}, ${ref.blocks?.length ?? 0} block(s)) ${prev ? `is not carried by the rule that matches now (prefixLen=${prev.prefixLen} hash=${prev.prefixHash.slice(0, 12)})` : 'matches no longer, and no rule matches'}, while the request still holds its history; a new rule would drop it; ${historyDiff(M, ref)}`);
       this.st(session).nextTryAt = Date.now() + this.retryMs;
       return null;
     }

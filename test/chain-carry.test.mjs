@@ -13,7 +13,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { compact, dropSuperseded, renderStack, validateBlocks, OPEN_HEADING } from '../src/compactor.mjs';
 import { alignedEnv, alignedMatch, applyRule, headControlsOf, resumeMediaDigests, isControlMessage, matchRule, prefixDigestsOf, resume2PrefixHash, RESUME2_CANON, sha, canon } from '../src/substitute.mjs';
-import { CALIBRATION_FILE, RuleStore, Trigger, carriesStack, holdsHistoryOf, ruleIdOf, sessionKey } from '../src/trigger.mjs';
+import { CALIBRATION_FILE, RuleStore, Trigger, carriesStack, historyDiff, holdsHistoryOf, ruleIdOf, sessionKey } from '../src/trigger.mjs';
 
 const msg = (role, content) => ({ role, content });
 const NOTES = `Task: fix the test.\n- ran npm test; it passed ${'and passed again '.repeat(50)}\n${OPEN_HEADING}\nClosed: none\n- none`;
@@ -320,6 +320,18 @@ test('holdsHistoryOf wants the last prefix messages in their order, at any posit
   const apart = [...m.slice(0, 17), msg('user', [{ type: 'text', text: 'x' }]), ...m.slice(17, 18), msg('user', [{ type: 'text', text: 'y' }]), ...m.slice(18)];
   assert.ok(!holdsHistoryOf(apart, ref));
   assert.ok(holdsHistoryOf(m, { keepHead: 2, prefixLen: 20 }), 'no digests: cannot tell, held');
+});
+
+test('historyDiff names the first differing message and the shift of the prefix end', () => {
+  const m = conversation(20);
+  const ref = { keepHead: 2, prefixLen: 20, prefixDigests: prefixDigestsOf(m, 20, 2) };
+  assert.match(historyDiff(m, ref), /^every prefix message equals the stored digests; its last 3 message\(s\) found shifted by 0$/);
+  // one message added at 10: messages 10.. move up one, the prefix end is found one later
+  const added = [...m.slice(0, 10), msg('user', [{ type: 'text', text: 'inserted' }]), ...m.slice(10)];
+  const d = historyDiff(added, ref);
+  assert.match(d, /^first difference at message 10 \(user, blocks text, \d+ chars; stored [0-9a-f]{8}, now [0-9a-f]{8}\); \d+ of 20 differ; its last 3 message\(s\) found shifted by 1$/, d);
+  assert.match(historyDiff(m.slice(0, 15), ref), /its last 3 message\(s\) not found$/);
+  assert.equal(historyDiff(m, { keepHead: 2, prefixLen: 20 }), 'no stored digests to compare');
 });
 
 test('thinking is tagged by the retained head a lined-up rule was sent with', () => {
