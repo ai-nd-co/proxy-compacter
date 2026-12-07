@@ -278,6 +278,9 @@ test('answers arriving out of order: the newest answer under the stack sets its 
   at(36, m5, r1);
   at(34, m1, r1);                      // sent before that one: late
   assert.equal(p.t.st(p.key).applied, ruleIdOf(r2));
+  at(38, m5, r1);                      // the same answer again, from the remembered decision: it moves the time too
+  at(37, m1, r1);
+  assert.equal(p.t.st(p.key).applied, ruleIdOf(r2));
   // the same short body sent again later (a real rewind): decided again, not from a remembered late answer
   at(40, m1, r1);
   assert.equal(p.t.st(p.key).applied, ruleIdOf(r1));

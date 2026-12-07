@@ -1649,8 +1649,9 @@ export class Trigger {
     const n = Array.isArray(body?.messages) ? body.messages.length : -1;
     // the newest request answered under the stack to carry, so an older request's late answer is told apart
     if (total > 0 && typeof appliedHash === 'string' && appliedHash === s.applied) s.appliedAt = Math.max(s.appliedAt ?? 0, requestAt);
-    if (total > 0 && typeof appliedHash === 'string' && appliedHash !== s.applied
-      && !(s.held?.id === appliedHash && s.held.from === s.applied && s.held.n === n && Date.now() - s.held.at < HELD_RECHECK_MS)) {
+    const heldHit = !!s.held && typeof appliedHash === 'string' && s.held.id === appliedHash && s.held.from === s.applied && s.held.n === n && Date.now() - s.held.at < HELD_RECHECK_MS;
+    if (total > 0 && heldHit && !(requestAt < (s.appliedAt ?? 0))) s.appliedAt = requestAt;
+    if (total > 0 && typeof appliedHash === 'string' && appliedHash !== s.applied && !heldHit) {
       const old = s.applied ? this.appliedRule(session) : null;
       const now = old ? this.ruleById(session, appliedHash) : null;
       const carries = !old || (now && carriesStack(now, old, (id) => this.ruleById(session, id)));
@@ -1659,7 +1660,7 @@ export class Trigger {
         s.applied = appliedHash; s.appliedAt = Math.max(requestAt, carries ? (s.appliedAt ?? 0) : 0); s.held = null;
       } else {
         // only a decision on the history is remembered; a late answer is decided by its time every time
-        s.held = late ? null : { id: appliedHash, from: s.applied, n, at: Date.now() };
+        if (!late) s.held = { id: appliedHash, from: s.applied, n, at: Date.now() };
         // a newer request that still holds the stack's history counts as answered under it
         if (!late) s.appliedAt = Math.max(s.appliedAt ?? 0, requestAt);
         if (!(this.notedHeld ??= new Set()).has(`${session}:${appliedHash}`)) {
