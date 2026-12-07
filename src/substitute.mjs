@@ -416,7 +416,7 @@ export function matchRule(messages, rules, { exactMedia = false, onAmbiguous = n
     if (messages.length <= r.prefixLen && !align) continue;
     // exact media: two matches cannot conflict, so shorter rules need no check
     // (a lined-up rule can cut later than stored, by as many messages as the request's head has more)
-    if (exactMedia && best && best.prefixLen >= r.prefixLen + (align ? Math.max(0, first - r.keepHead) : 0)) continue;
+    if (exactMedia && best && !best.aligned && best.prefixLen >= r.prefixLen + (align ? Math.max(0, first - r.keepHead) : 0)) continue;
     if (messages.length <= r.prefixLen || !rulePrefixMatches(messages, r, exactMedia)) {
       r = align ? alignedMatch(messages, r0, exactMedia) : null;
       if (!r) continue;

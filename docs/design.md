@@ -463,7 +463,10 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    changes, otherwise at most once a minute). When that rule matches no longer, or only an older rule of the stack does,
    while the request still holds the messages just before that rule's cut (in their order), nothing is compacted and
    `ALARM [compact] … not compacting …` is logged. An answer under a rule that does not carry that stack does not
-   replace it while the request still holds its history. A conversation rewound to before that cut compacts as usual.
+   replace it while the request still holds its history, nor does a late answer to an older request. When another
+   conversation's longer rule won the match, the compaction starts from this conversation's own rule that carries the
+   stack. The check runs again right before a new rule is published. A conversation rewound to before that cut
+   compacts as usual.
 
 ## Safety
 

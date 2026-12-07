@@ -1647,15 +1647,19 @@ export class Trigger {
     // in any order. A held decision is checked again at most once a minute for a request of the same length (each check
     // reads the request).
     const n = Array.isArray(body?.messages) ? body.messages.length : -1;
+    // the newest request answered under the stack to carry, so an older request's late answer is told apart
+    if (total > 0 && typeof appliedHash === 'string' && appliedHash === s.applied) s.appliedAt = Math.max(s.appliedAt ?? 0, requestAt);
     if (total > 0 && typeof appliedHash === 'string' && appliedHash !== s.applied
       && !(s.held?.id === appliedHash && s.held.from === s.applied && s.held.n === n && Date.now() - s.held.at < HELD_RECHECK_MS)) {
       const old = s.applied ? this.appliedRule(session) : null;
       const now = old ? this.ruleById(session, appliedHash) : null;
       const carries = !old || (now && carriesStack(now, old, (id) => this.ruleById(session, id)));
-      if (carries || (!(requestAt < (s.appliedAt ?? 0)) && (n < 0 || !holdsHistoryOf(body.messages, old)))) {
-        s.applied = appliedHash; s.appliedAt = requestAt; s.held = null;
+      const late = requestAt < (s.appliedAt ?? 0);
+      if (carries || (!late && (n < 0 || !holdsHistoryOf(body.messages, old)))) {
+        s.applied = appliedHash; s.appliedAt = Math.max(requestAt, carries ? (s.appliedAt ?? 0) : 0); s.held = null;
       } else {
-        s.held = { id: appliedHash, from: s.applied, n, at: Date.now() };
+        // only a decision on the history is remembered; a late answer is decided by its time every time
+        s.held = late ? null : { id: appliedHash, from: s.applied, n, at: Date.now() };
         if (!(this.notedHeld ??= new Set()).has(`${session}:${appliedHash}`)) {
           this.notedHeld.add(`${session}:${appliedHash}`);
           this.log(`[compact] ${session}: answered under a rule (hash=${appliedHash.slice(0, 12)}) that does not carry the stack it was forwarded under before (prefixLen=${old.prefixLen} hash=${old.prefixHash.slice(0, 12)}); that stack stays the one to carry`);
@@ -1863,20 +1867,29 @@ export class Trigger {
 
   async runOnce(session, body, total, blocking, deadline, claim) {
     const M = body.messages;
-    const prev = this.store.matchAny(M, session)?.rule || null;
-    const c = chooseCut(M, prev, this.fraction);
-    if (!c) { this.log(`[compact] ${session}: no valid cut yet (${M.length} messages); retrying on the next response`); return null; }
+    let prev = this.store.matchAny(M, session)?.rule || null;
     // A new rule never drops the stack this conversation was last forwarded under while the request still holds the
     // history that stack replaced: when that rule no longer matches (a request changed in a way no form tolerates)
     // or only an older one does, compacting now would start the stack over from the matched point (live 2026-12-07:
     // 19 blocks replaced by 1). The previous rule is kept and nothing is compacted; a conversation rewound to before
     // that rule's cut compacts as usual.
     const ref = this.appliedRule(session);
-    if (ref && !carriesStack(prev, ref, (id) => this.ruleById(session, id)) && holdsHistoryOf(M, ref)) {
+    const byId = (id) => this.ruleById(session, id);
+    if (ref && !carriesStack(prev, ref, byId) && !session.startsWith('default-')) {
+      // a longer rule of another conversation won the match, while one of this conversation's own carries the stack
+      const own = matchRule(M, this.store.rules(session), { align: true });
+      if (own && carriesStack(own, ref, byId)) {
+        this.log(`[compact] ${session}: compacting from this conversation's own rule prefixLen=${own.prefixLen}, which carries its stack, not the longer match of another conversation (prefixLen=${prev?.prefixLen})`);
+        prev = own;
+      }
+    }
+    if (ref && !carriesStack(prev, ref, byId) && holdsHistoryOf(M, ref)) {
       this.log(`ALARM [compact] ${session}: not compacting: the stack this conversation was forwarded under (prefixLen=${ref.prefixLen} hash=${ref.prefixHash.slice(0, 12)}, ${ref.blocks?.length ?? 0} block(s)) ${prev ? `is not carried by the rule that matches now (prefixLen=${prev.prefixLen} hash=${prev.prefixHash.slice(0, 12)})` : 'matches no longer, and no rule matches'}, while the request still holds its history; a new rule would drop it`);
       this.st(session).nextTryAt = Date.now() + this.retryMs;
       return null;
     }
+    const c = chooseCut(M, prev, this.fraction);
+    if (!c) { this.log(`[compact] ${session}: no valid cut yet (${M.length} messages); retrying on the next response`); return null; }
     // Once the stacked summaries are most of the conversation, what is left to compact is small and each round frees
     // little: the size is back over the trigger within minutes and the next round takes the recent work too (live,
     // 2026-10-13: five rounds, the last two freeing 12% and 6%). Below `minSpan` estimated tokens the background

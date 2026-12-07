@@ -12,7 +12,7 @@ import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { compact, dropSuperseded, renderStack, validateBlocks, OPEN_HEADING } from '../src/compactor.mjs';
-import { alignedEnv, alignedMatch, applyRule, headControlsOf, isControlMessage, matchRule, prefixDigestsOf, resume2PrefixHash, RESUME2_CANON, sha, canon } from '../src/substitute.mjs';
+import { alignedEnv, alignedMatch, applyRule, headControlsOf, resumeMediaDigests, isControlMessage, matchRule, prefixDigestsOf, resume2PrefixHash, RESUME2_CANON, sha, canon } from '../src/substitute.mjs';
 import { CALIBRATION_FILE, RuleStore, Trigger, carriesStack, holdsHistoryOf, ruleIdOf, sessionKey } from '../src/trigger.mjs';
 
 const msg = (role, content) => ({ role, content });
@@ -256,6 +256,49 @@ test('a compaction does not publish when the stack to carry moved on while it ra
   assert.equal(await running, null);
   assert.match(p.logs.find((l) => l.startsWith('ALARM [compact]')), /not publishing: the stack this conversation was forwarded under moved on during the compaction/);
   assert.equal(p.store.rules(p.key).length, 2, 'nothing published');
+});
+
+test('answers arriving out of order: the newest answer under the stack sets its time; a late one is decided by time only', async () => {
+  const dir = tmp();
+  const p = proxy(dir);
+  const m1 = conversation(20);
+  const r1 = await p.compactNow(m1);
+  p.answered(m1);
+  const m2 = conversation(40);
+  const r2 = await p.compactNow(m2);
+  const t0 = Date.now();
+  const at = (dt, m, r) => p.t.onUsage(p.key, { input_tokens: 1500 }, body(m), 1000, ruleIdOf(r), { requestAt: t0 + dt });
+  at(0, m2, r2);                       // sent at t1, sets r2
+  at(30, conversation(41), r2);        // sent at t3, answered first: the stack's newest request
+  at(20, m1, r1);                      // sent at t2, a short request under r1: late, not a rewind
+  assert.equal(p.t.st(p.key).applied, ruleIdOf(r2));
+  // the same short body sent again later (a real rewind): decided again, not from a remembered late answer
+  at(40, m1, r1);
+  assert.equal(p.t.st(p.key).applied, ruleIdOf(r1));
+});
+
+test('a longer match of another conversation does not stop a compaction that this conversation\'s own rule can carry', async () => {
+  const dir = tmp();
+  const p = proxy(dir);
+  const m1 = conversation(20);
+  await p.compactNow(m1);
+  p.answered(m1);
+  const r2 = await p.compactNow(conversation(40));
+  p.answered(conversation(40));
+  // an independently compacted fork (another session id) with a longer rule over the same messages
+  const m = conversation(80);
+  const L = r2.prefixLen + 10;
+  const forkKey = '44444444-5555-4666-8777-888888888888-0123456789';
+  const forkRule = { keepHead: 2, prefixLen: L, prefixCanon: RESUME2_CANON, prefixHash: resume2PrefixHash(m, L, 2), media: resumeMediaDigests(m, 2, L),
+    summary: 'an unrelated stack', prefixDigests: prefixDigestsOf(m, L, 2), compactedAt: ['2026-12-01T00:00:00Z'] };
+  fs.mkdirSync(path.join(dir, 'store', forkKey), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'store', forkKey, `${String(L).padStart(6, '0')}-f.json`), JSON.stringify(forkRule));
+  assert.equal(p.matched(m)?.prefixLen, L, 'the fork\'s rule is the longest match');
+  const r3 = await p.compactNow(m);
+  assert.ok(r3, p.logs.join('\n'));
+  assert.ok(carriesStack(r3, r2));
+  assert.equal(r3.blocks.length, 3);
+  assert.ok(p.logs.some((l) => /compacting from this conversation's own rule prefixLen=\d+, which carries its stack/.test(l)));
 });
 
 test('holdsHistoryOf wants the last prefix messages in their order, at any position', () => {
