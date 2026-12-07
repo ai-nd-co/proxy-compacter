@@ -2229,22 +2229,30 @@ export class Trigger {
     // the hub role last: the carried cap evicts the oldest entries, never it
     if (this.pin && !pinned.some(isRoleFile)) pinned = collapsePins([...pinned, ...roleByHubName(body, { roleDir: this.roleDir, pin: this.pin, log: logPin, readRoots: this.readRoots })], { ...collapse, limit: PIN_PATHS });
     const plan = this.pin ? expandPinned(pinned, { pin: this.pin, roots: this.roots, exclude: collapse.dropped, log: logPin, readRoots: this.readRoots }) : { files: pinned, roles: pinned, skills: [] };
-    // after the role files: the files the replayed skills say to read first (their own budget)
-    const sk = this.pin ? expandSkillReadFirst(skills, { pin: this.pin, roots: this.roots, files: plan.files, exclude: [...collapse.dropped, ...(plan.twins || [])], log: logPin, readRoots: this.readRoots,
-      workspaces: plan.roles.map(workspaceOf).filter(Boolean) }) : null;
-    const pinFiles = sk ? [...plan.files, ...sk.files] : plan.files;
-    const pinSkipped = [];
-    const pinReads = capturePinned(pinFiles, { skipped: pinSkipped, first: plan.roles, bases: plan.bases, readFirst: plan.readFirst, max: PIN_MAX, skills: sk ? [...plan.skills, ...sk.skills] : plan.skills, readRoots: this.readRoots, ...(sk ? { skillReadFirst: sk.files } : {}) });
-    for (const p of sk?.files || []) {
-      const r = pinReads.find((x) => x.path === p);
-      const why = r ? null : (pinSkipped.find((e) => e.startsWith(`${p} (`)) || '').slice(p.length + 2, -1);
-      logPin(r ? `skill read-first: ${sk.from.get(p)} -> ${p} (${r.text.length} chars)`
-        : `skill read-first ${/ cap(?: of|$)/.test(why) ? 'over cap' : 'not replayed'}: ${sk.from.get(p)} -> ${p} (${why})`);
-    }
-    if (pinReads.length < pinFiles.length) this.log(`[compact] ${session}: ${pinFiles.length - pinReads.length} pinned file(s) not replayed (unreadable, credential-like, too large or a duplicate): ${pinSkipped.join('; ')}`);
-    // a pinned file, or a copy collapsed into one, is replayed whole or not at all: never as an ordinary (possibly cut)
-    // re-read
-    const reads = [...pinReads, ...(this.reads > 0 ? captureReads(M.slice(c.base, c.cut), { max: this.reads, picks, exclude: [...pinFiles, ...(collapse?.dropped || []), ...(plan.twins || [])], readRoots: this.readRoots }) : [])];
+    // after the role files: the files the replayed skills say to read first (their own budget). A function of the
+    // skills, so a graft deferred below can capture again for the skills that stay (`quiet`: no second set of lines).
+    let pinnedCount = 0;
+    const replayReads = (list, quiet = false) => {
+      const sk = this.pin ? expandSkillReadFirst(list, { pin: this.pin, roots: this.roots, files: plan.files, exclude: [...collapse.dropped, ...(plan.twins || [])], log: quiet ? () => {} : logPin, readRoots: this.readRoots,
+        workspaces: plan.roles.map(workspaceOf).filter(Boolean) }) : null;
+      const pinFiles = sk ? [...plan.files, ...sk.files] : plan.files;
+      const pinSkipped = [];
+      const pinReads = capturePinned(pinFiles, { skipped: pinSkipped, first: plan.roles, bases: plan.bases, readFirst: plan.readFirst, max: PIN_MAX, skills: sk ? [...plan.skills, ...sk.skills] : plan.skills, readRoots: this.readRoots, ...(sk ? { skillReadFirst: sk.files } : {}) });
+      if (!quiet) {
+        for (const p of sk?.files || []) {
+          const r = pinReads.find((x) => x.path === p);
+          const why = r ? null : (pinSkipped.find((e) => e.startsWith(`${p} (`)) || '').slice(p.length + 2, -1);
+          logPin(r ? `skill read-first: ${sk.from.get(p)} -> ${p} (${r.text.length} chars)`
+            : `skill read-first ${/ cap(?: of|$)/.test(why) ? 'over cap' : 'not replayed'}: ${sk.from.get(p)} -> ${p} (${why})`);
+        }
+        if (pinReads.length < pinFiles.length) this.log(`[compact] ${session}: ${pinFiles.length - pinReads.length} pinned file(s) not replayed (unreadable, credential-like, too large or a duplicate): ${pinSkipped.join('; ')}`);
+      }
+      // a pinned file, or a copy collapsed into one, is replayed whole or not at all: never as an ordinary (possibly cut)
+      // re-read
+      pinnedCount = pinReads.length;
+      return [...pinReads, ...(this.reads > 0 ? captureReads(M.slice(c.base, c.cut), { max: this.reads, picks, exclude: [...pinFiles, ...(collapse?.dropped || []), ...(plan.twins || [])], readRoots: this.readRoots }) : [])];
+    };
+    const reads = replayReads(skills);
     // the whole state or no compaction: dropping one tool would bring back the very 400 this replay prevents
     const toolAdds = netToolAdds(prev ? ruleToolAdds(prev, M) : [], M.slice(c.base, c.cut));
     // the effort messages of the retained head, so the rule still matches a request without them (alignedMatch)
@@ -2296,18 +2304,16 @@ export class Trigger {
       ({ blocks, ageOut } = preGraft);
       await shape();
       Object.assign(rule, { summary: full, header: headerNow(), blocks });
-      // the skills the graft brought (and the files they named to read first) go with it, unless the stack has them too
+      // the skills the graft brought go with it (unless the stack has them too), and the replayed files are captured
+      // again for the skills that stay: a file of theirs may have been skipped as a copy of, or for room taken by, the
+      // graft's
       const kept = mergeSkills([...(prev?.skills || []), ...blocks.flatMap((b) => (b?.items || []).filter((it) => it?.kind === 'skill')
         .map((it) => ({ name: validSkillName(it.name) ? it.name : null, text: it.text })))]);
       const keptDirs = new Set(kept.map((k) => skillDir(k.text)));
-      const gone = new Set(skills.filter((k) => graftSkillDirs.has(skillDir(k.text)) && !keptDirs.has(skillDir(k.text))).map((k) => k.name));
-      if (kept.length) rule.skills = kept; else delete rule.skills;
-      if (gone.size && sk && Array.isArray(rule.reads)) {
-        // what the kept skills alone name to read first (a file both kinds name stays)
-        const still = new Set(expandSkillReadFirst(kept, { pin: this.pin, roots: this.roots, files: plan.files, exclude: [...collapse.dropped, ...(plan.twins || [])], log: () => {}, readRoots: this.readRoots,
-          workspaces: plan.roles.map(workspaceOf).filter(Boolean) }).files);
-        const left = rule.reads.filter((r) => !sk.files.includes(r.path) || still.has(r.path));
-        if (left.length) rule.reads = left; else delete rule.reads;
+      if (skills.some((k) => graftSkillDirs.has(skillDir(k.text)) && !keptDirs.has(skillDir(k.text)))) {
+        if (kept.length) rule.skills = kept; else delete rule.skills;
+        const again = replayReads(kept, true);
+        if (again.length) rule.reads = again; else delete rule.reads;
       }
       now = estTokensOf(projected(body, rule));
     }
@@ -2394,7 +2400,7 @@ export class Trigger {
       this.log(`graft: ${graft.sid.slice(0, 8)} grafted ${graft.parts} part(s) from ${graft.file} (${graft.chars} chars, ~${Math.ceil(graft.chars / 3.5)} est tokens); stack before fold ${graft.stackBefore} chars (~${Math.ceil(graft.stackBefore / 3.5)} est tokens), after fold ${full.length} chars (~${Math.ceil(full.length / 3.5)} est tokens); open items +${graft.added} carried`);
       this.logGraftPending();
     }
-    this.log(`[compact] ${session}: rule saved prefixLen=${rule.prefixLen} hash=${rule.prefixHash.slice(0, 12)} summary=${rule.summary.length} chars, ${rule.attachments.length} attachments, ${changed.length} changed files, ${reads.length} re-read files (${pinReads.length} pinned), ${skills.length} skills, in ${rule.made.ms} ms${Array.isArray(result.stats?.models) && result.stats.models.length ? `, GLM ${result.stats.models.join(' and ')}` : ''}`);
+    this.log(`[compact] ${session}: rule saved prefixLen=${rule.prefixLen} hash=${rule.prefixHash.slice(0, 12)} summary=${rule.summary.length} chars, ${rule.attachments.length} attachments, ${changed.length} changed files, ${rule.reads?.length ?? 0} re-read files (${pinnedCount} pinned), ${rule.skills?.length ?? 0} skills, in ${rule.made.ms} ms${Array.isArray(result.stats?.models) && result.stats.models.length ? `, GLM ${result.stats.models.join(' and ')}` : ''}`);
     return rule;
   }
 }
