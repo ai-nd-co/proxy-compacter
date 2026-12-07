@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { appendPrivate, readArchiveFile, writeFileAtomic } from './safefs.mjs';
 import { agedOutNote, agedOutOf, renderAgedSection, renderArchive } from './archive.mjs';
-import { applyRule, canon, chooseCut, estTokens, estTokensOf, hasThinking, isToolChange, matchesPrefixDigests, matchRule, mediaDigests, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking } from './substitute.mjs';
+import { applyRule, canon, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isToolChange, matchesPrefixDigests, matchRule, mediaDigests, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking } from './substitute.mjs';
 
 // Conversation key: Claude Code's session id plus a hash of the client's first message. Subagents share the
 // parent's session id but start from a different first message, so each conversation gets its own state/rules.
@@ -885,6 +885,43 @@ export const GRAFT_DONE_FILE = 'graft-done.json';
 export const IDLE_SEEN_FILE = 'idle-seen.json';
 const IDLE_SEEN_WRITE_MS = 60_000;          // a key's persisted time is refreshed at most once a minute
 const IDLE_SEEN_KEEP_MS = 30 * 86_400_000;  // entries older than this are dropped when the file is written
+// Per conversation key, what a restart must not forget: the usage calibration of the estimate (`scale`) and the rule
+// its last answered request was forwarded under (`applied`, ruleIdOf; the stack a new rule has to carry on).
+// { <key>: { scale, applied, at } }.
+export const CALIBRATION_FILE = 'calibration.json';
+const CALIBRATION_WRITE_MS = 60_000;          // written at most once a minute, unless the applied rule changed
+const CALIBRATION_KEEP_MS = 30 * 86_400_000;  // entries older than this are dropped when the file is written
+const HELD_RECHECK_MS = 60_000;               // an answer under a rule that does not carry the stack: rechecked after
+// The rules of one stack share their compaction times: each new rule's `compactedAt` is its predecessor's plus its
+// own, and it records its predecessor (`made.from`, ruleId). So `rule` carries the stack of `ref` when it is `ref`, its
+// list of times starts with all of `ref`'s, or `ref` is among its predecessors (`byId` looks a stored rule up by id).
+const lineage = (r) => (Array.isArray(r?.compactedAt) && r.compactedAt.length ? r.compactedAt : (r?.made?.at ? [r.made.at] : []));
+export function carriesStack(rule, ref, byId = () => null) {
+  if (!rule || !ref) return false;
+  const id = ruleId(ref);
+  const b = lineage(ref);
+  const seen = new Set();
+  for (let r = rule; r && seen.size < 256; r = typeof r.made?.from === 'string' ? byId(r.made.from) : null) {
+    const rid = ruleId(r);
+    if (seen.has(rid)) break;
+    seen.add(rid);
+    if (rid === id || r.made?.from === id) return true;
+    const a = lineage(r);
+    if (b.length > 0 && a.length > b.length && b.every((t, i) => a[i] === t)) return true;
+  }
+  return false;
+}
+// Whether `messages` still hold the history `ref` replaced: its last few prefix messages (by the per-message digests it
+// stored) follow one another in the request, at any position after messages[0] (the head may have moved). A request
+// rewound to before `ref`'s cut does not hold them. Without digests this cannot be told, and the answer is yes.
+export function holdsHistoryOf(messages, ref, n = 3) {
+  const digests = typeof ref.prefixDigests === 'string' ? ref.prefixDigests : ref.resume2?.digests;
+  if (typeof digests !== 'string' || digests.length !== ref.prefixLen * 8) return true;
+  const want = digests.slice(Math.max(ref.keepHead, ref.prefixLen - n) * 8, ref.prefixLen * 8);
+  const have = prefixDigestsOf(messages, messages.length, 1);
+  for (let at = have.indexOf(want, 8); at >= 0; at = have.indexOf(want, at + 1)) if (at % 8 === 0) return true;
+  return false;
+}
 
 // Claude Code marks a main thread's cache breakpoints with the 1-hour TTL; its subagents use the default 5 minutes
 // (measured 2026-12-06: 98.9% of proxied main-thread cache writes are 1h, 0% of subagent writes). An idle-wake
@@ -1005,7 +1042,8 @@ const validRule = (r) => Number.isInteger(r.keepHead) && r.keepHead >= 1 && Numb
   // up to PIN_MAX pinned files (role files, shared bases, read-first files) come first, then up to 10 ordinary re-reads
   && (r.reads === undefined || (Array.isArray(r.reads) && r.reads.length <= 10 + PIN_MAX && r.reads.every(validRead)))
   && (r.pinned === undefined || (Array.isArray(r.pinned) && r.pinned.length <= PIN_MAX && r.pinned.every((p) => listablePath(p) && path.isAbsolute(p))))
-  && (r.skills === undefined || (Array.isArray(r.skills) && r.skills.every(validSkill)));
+  && (r.skills === undefined || (Array.isArray(r.skills) && r.skills.every(validSkill)))
+  && (r.headControls === undefined || validHeadControls(r.headControls, r.keepHead));
 
 export class RuleStore {
   constructor(dir, log = console.error) {
@@ -1087,8 +1125,16 @@ export class RuleStore {
     const sessions = [session, ...others];
     let best = null;
     for (const s of sessions) {
-      const r = matchRule(messages, this.rules(s), { exactMedia: s !== session || s.startsWith('default-'), onAmbiguous: (a, b) => this.noteAmbiguous(s, a, b) });
+      // lined up in every conversation (a fork borrows another's rule), never under the shared `default-` key
+      const r = matchRule(messages, this.rules(s), { exactMedia: s !== session || s.startsWith('default-'), onAmbiguous: (a, b) => this.noteAmbiguous(s, a, b),
+        align: !s.startsWith('default-') && !session.startsWith('default-') });
+      // longest wins; on a tie this conversation's own key (scanned first), which holds its own stack
       if (r && (!best || r.prefixLen > best.rule.prefixLen)) best = { session: s, rule: r };
+    }
+    if (best?.rule.aligned && !(this.notedAligned ??= new WeakSet()).has(best.rule)) {
+      this.notedAligned.add(best.rule);
+      const d = best.rule.aligned;
+      this.log(`[compact] rule store: ${session}: rule prefixLen=${best.rule.alignedFrom.prefixLen} hash=${best.rule.prefixHash.slice(0, 12)} matched with its head lined up (the request has ${Math.abs(d)} effort message(s) ${d > 0 ? 'more' : 'fewer'} before the first answer); applied at prefixLen=${best.rule.prefixLen}`);
     }
     const fresh = best && needsResumeFingerprint(best.rule) && this.recordResume(best.rule, messages);
     // Once per process for each selected older rule, from a request holding its images: the shorter older rules of that
@@ -1407,8 +1453,66 @@ export class Trigger {
     return { sid, file, blocks: r.blocks };
   }
   st(session) {
-    if (!this.state.has(session)) this.state.set(session, { session, lock: null, lastBody: null, nextTryAt: 0, scale: 1 });
+    if (!this.state.has(session)) {
+      // a restart keeps the calibration and the stack to carry on (CALIBRATION_FILE)
+      const saved = this.calibration().get(session);
+      this.state.set(session, { session, lock: null, lastBody: null, nextTryAt: 0, scale: saved?.scale ?? 1, applied: saved?.applied ?? null });
+    }
     return this.state.get(session);
+  }
+
+  // --- calibration and applied rule across restarts (CALIBRATION_FILE) ---
+  calibrationFile() { return path.join(this.store.dir, CALIBRATION_FILE); }
+  calibration() {
+    if (this.calib) return this.calib;
+    this.calib = new Map();
+    if (!this.store?.dir) return this.calib;
+    const file = this.calibrationFile();
+    try {
+      const o = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!o || typeof o !== 'object' || Array.isArray(o)) throw new Error('not an object');
+      for (const [k, v] of Object.entries(o)) {
+        if (k === '__proto__' || !v || typeof v !== 'object') continue;
+        const scale = Number.isFinite(v.scale) && v.scale >= 1 && v.scale <= 4 ? v.scale : 1;
+        const applied = typeof v.applied === 'string' && /^[0-9a-f]{64}$/.test(v.applied) ? v.applied : null;
+        this.calib.set(k, { scale, applied, at: Number.isFinite(v.at) ? v.at : 0 });
+      }
+    } catch (e) {
+      if (e.code !== 'ENOENT') this.log(`ALARM calibration: ${file} unreadable (${e.message}); estimates start unscaled and no applied rule is known`);
+    }
+    return this.calib;
+  }
+  // Records a conversation's calibration and applied rule; written at once when the applied rule changed, otherwise at
+  // most once a minute.
+  saveCalibration(session, { scale, applied }, at = Date.now()) {
+    const m = this.calibration(), old = m.get(session);
+    m.set(session, { scale, applied, at });
+    // a failed write is tried again on the next answer
+    const urgent = (old?.applied ?? null) !== applied || this.calibFailed;
+    if (!urgent && at - (this.calibWrittenAt ?? 0) < CALIBRATION_WRITE_MS) return;
+    this.calibWrittenAt = at;
+    if (!this.store?.dir) return;
+    for (const [k, v] of m) if (at - v.at > CALIBRATION_KEEP_MS) m.delete(k);
+    const file = this.calibrationFile();
+    try {
+      fs.mkdirSync(this.store.dir, { recursive: true, mode: 0o700 });
+      writeFileAtomic(file, JSON.stringify(Object.fromEntries(m)));
+      this.calibFailed = false;
+    } catch (e) { this.calibFailed = true; this.log(`calibration: ${file} not written (${e.message}); tried again on the next answer`); }
+  }
+  // The rule this conversation's last answered request was forwarded under, as stored, or null.
+  appliedRule(session) {
+    const id = this.st(session).applied;
+    return id ? this.ruleById(session, id) : null;
+  }
+  // A stored rule by its id: this conversation's own key first, then the keys of its Claude session, then any other
+  // (a fork borrows another conversation's rule).
+  ruleById(session, id) {
+    const sid = session.replace(/-[0-9a-f]{10}$/, '');
+    const others = fs.existsSync(this.store.dir) ? fs.readdirSync(this.store.dir, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name !== session).map((e) => e.name) : [];
+    const keys = [session, ...others.filter((x) => x.replace(/-[0-9a-f]{10}$/, '') === sid), ...others.filter((x) => x.replace(/-[0-9a-f]{10}$/, '') !== sid)];
+    for (const k of keys) for (const r of this.store.rules(k)) if (ruleId(r) === id) return r;
+    return null;
   }
 
   // Observe requests in arrival order. The proxy supplies the body again with its usage, so keep only digests.
@@ -1537,6 +1641,36 @@ export class Trigger {
     const prior = s.usageSample;
     // A late answer to an older request must not overwrite the calibration from a newer one.
     if (fwdEst > 0 && total > 0 && (!prior || requestAt >= prior.at)) s.scale = Math.min(4, Math.max(1, total / fwdEst));
+    // the stack to carry on: a request forwarded under no rule (a miss) does not clear it, and one answered under a rule
+    // that does not carry it (an older rule of the stack) replaces it only once the request no longer holds its history,
+    // and only from a request sent after the one that set it. A late answer under a newer rule of the stack advances it
+    // in any order. A held decision is checked again at most once a minute for a request of the same length (each check
+    // reads the request).
+    const n = Array.isArray(body?.messages) ? body.messages.length : -1;
+    // the newest request answered under the stack to carry, so an older request's late answer is told apart
+    if (total > 0 && typeof appliedHash === 'string' && appliedHash === s.applied) s.appliedAt = Math.max(s.appliedAt ?? 0, requestAt);
+    const heldHit = !!s.held && typeof appliedHash === 'string' && s.held.id === appliedHash && s.held.from === s.applied && s.held.n === n && Date.now() - s.held.at < HELD_RECHECK_MS;
+    if (total > 0 && heldHit && !(requestAt < (s.appliedAt ?? 0))) s.appliedAt = requestAt;
+    if (total > 0 && typeof appliedHash === 'string' && appliedHash !== s.applied && !heldHit) {
+      const old = s.applied ? this.appliedRule(session) : null;
+      const now = old ? this.ruleById(session, appliedHash) : null;
+      const carries = !old || (now && carriesStack(now, old, (id) => this.ruleById(session, id)));
+      const late = requestAt < (s.appliedAt ?? 0);
+      if (carries || (!late && (n < 0 || !holdsHistoryOf(body.messages, old)))) {
+        s.applied = appliedHash; s.appliedAt = Math.max(requestAt, carries ? (s.appliedAt ?? 0) : 0); s.held = null;
+      } else {
+        // only a decision on the history is remembered; a late answer is decided by its time every time
+        if (!late) s.held = { id: appliedHash, from: s.applied, n, at: Date.now() };
+        // a newer request that still holds the stack's history counts as answered under it
+        if (!late) s.appliedAt = Math.max(s.appliedAt ?? 0, requestAt);
+        if (!(this.notedHeld ??= new Set()).has(`${session}:${appliedHash}`)) {
+          this.notedHeld.add(`${session}:${appliedHash}`);
+          this.log(`[compact] ${session}: answered under a rule (hash=${appliedHash.slice(0, 12)}) that does not carry the stack it was forwarded under before (prefixLen=${old.prefixLen} hash=${old.prefixHash.slice(0, 12)}); that stack stays the one to carry`);
+        }
+      }
+    }
+    // only for a conversation forwarded under a rule: one that never was is small, and needs no state across restarts
+    if (total > 0 && s.applied) this.saveCalibration(session, { scale: s.scale, applied: s.applied });
     let growth = 0;
     if (total > 0 && (!prior || requestAt > prior.at)) {
       if (prior && prior.appliedHash === appliedHash) growth = Math.max(0, (total - prior.total) / (requestAt - prior.at));
@@ -1736,7 +1870,28 @@ export class Trigger {
 
   async runOnce(session, body, total, blocking, deadline, claim) {
     const M = body.messages;
-    const prev = this.store.matchAny(M, session)?.rule || null;
+    let prev = this.store.matchAny(M, session)?.rule || null;
+    const matched = prev;
+    // A new rule never drops the stack this conversation was last forwarded under while the request still holds the
+    // history that stack replaced: when that rule no longer matches (a request changed in a way no form tolerates)
+    // or only an older one does, compacting now would start the stack over from the matched point (live 2026-12-07:
+    // 19 blocks replaced by 1). The previous rule is kept and nothing is compacted; a conversation rewound to before
+    // that rule's cut compacts as usual.
+    const ref = this.appliedRule(session);
+    const byId = (id) => this.ruleById(session, id);
+    if (ref && !carriesStack(prev, ref, byId) && !session.startsWith('default-')) {
+      // a longer rule of another conversation won the match, while one of this conversation's own carries the stack
+      const own = matchRule(M, this.store.rules(session), { align: true });
+      if (own && carriesStack(own, ref, byId)) {
+        this.log(`[compact] ${session}: compacting from this conversation's own rule prefixLen=${own.prefixLen}, which carries its stack, not the longer match of another conversation (prefixLen=${prev?.prefixLen})`);
+        prev = own;
+      }
+    }
+    if (ref && !carriesStack(prev, ref, byId) && holdsHistoryOf(M, ref)) {
+      this.log(`ALARM [compact] ${session}: not compacting: the stack this conversation was forwarded under (prefixLen=${ref.prefixLen} hash=${ref.prefixHash.slice(0, 12)}, ${ref.blocks?.length ?? 0} block(s)) ${prev ? `is not carried by the rule that matches now (prefixLen=${prev.prefixLen} hash=${prev.prefixHash.slice(0, 12)})` : 'matches no longer, and no rule matches'}, while the request still holds its history; a new rule would drop it`);
+      this.st(session).nextTryAt = Date.now() + this.retryMs;
+      return null;
+    }
     const c = chooseCut(M, prev, this.fraction);
     if (!c) { this.log(`[compact] ${session}: no valid cut yet (${M.length} messages); retrying on the next response`); return null; }
     // Once the stacked summaries are most of the conversation, what is left to compact is small and each round frees
@@ -1898,9 +2053,12 @@ export class Trigger {
       .map((it) => ({ name: validSkillName(it.name) ? it.name : null, text: it.text })))]);
     // the whole state or no compaction: dropping one tool would bring back the very 400 this replay prevents
     const toolAdds = netToolAdds(prev ? ruleToolAdds(prev, M) : [], M.slice(c.base, c.cut));
+    // the effort messages of the retained head, so the rule still matches a request without them (alignedMatch)
+    const headControls = headControlsOf(M, c.keepHead);
     if (toolAdds.length > MAX_TOOL_ADDS) throw new Error(`${toolAdds.length} mid-conversation tool blocks to replay, over ${MAX_TOOL_ADDS}; not compacting`);
     const rule = {
       keepHead: c.keepHead, prefixLen: c.cut, ...rulePrefix(M, prev, c),
+      ...(headControls.length ? { headControls } : {}),
       summary: full,
       header: headerNow(),
       compactedAt: times,
@@ -1915,13 +2073,14 @@ export class Trigger {
       ...(reads.length ? { reads } : {}),
       ...(pinned.length ? { pinned } : {}),
       ...(skills.length ? { skills } : {}),
-      made: { at, atTokens: total, messages: M.length, base: c.base, spanTokensEst: c.spanTokens, boundary: c.boundary, ms: Date.now() - t0 },
+      made: { at, atTokens: total, messages: M.length, base: c.base, ...(prev ? { from: ruleId(prev) } : {}), spanTokensEst: c.spanTokens, boundary: c.boundary, ms: Date.now() - t0 },
     };
     // A replacement that makes the request larger is not published: a span of mostly preserved messages
     // plus wrappers can come out larger than what it replaces, and a larger request can be the one the API refuses.
     // Both sides as they would be sent, thinking left out of both: a new rule starts with none of the kept tail's
     // thinking recorded, so counting it only on the old side would let any rule look like a saving.
-    const was = estTokensOf(projected(body, prev));
+    // the request as it would be sent now: under the rule that won the match, also when compacting from another
+    const was = matched && matched !== prev ? Math.min(estTokensOf(projected(body, prev)), estTokensOf(projected(body, matched))) : estTokensOf(projected(body, prev));
     let now = estTokensOf(projected(body, rule));
     const limit = was * 1.02 + 200;
     // A graft that would make the request grow is left out this round, and the rule is built as it would have been
@@ -1965,6 +2124,13 @@ export class Trigger {
     const refuseGrowth = () => { if (now > limit) throw new Error(`compaction would grow the request (~${was} -> ~${now} est); rule not saved`); };
     refuseGrowth();
     const state = this.st(session);
+    // the stack to carry may have moved on while the summariser ran (an answer under a newer rule came in): checked again
+    const refNow = this.appliedRule(session);
+    if (refNow && refNow !== ref && !carriesStack(prev, refNow, (id) => this.ruleById(session, id)) && holdsHistoryOf(M, refNow)) {
+      this.log(`ALARM [compact] ${session}: not publishing: the stack this conversation was forwarded under moved on during the compaction (prefixLen=${refNow.prefixLen} hash=${refNow.prefixHash.slice(0, 12)}) and this rule would drop it`);
+      state.nextTryAt = Date.now() + this.retryMs;
+      return null;
+    }
     if (state.latestPrefix && !matchesPrefixDigests(M, c.cut, state.latestPrefix)) {
       this.log(`[compact] ${session}: prefix superseded during compaction prefixLen=${rule.prefixLen} hash=${rule.prefixHash.slice(0, 12)}`);
       return null;

@@ -310,19 +310,120 @@ const mediaConflict = (aligned, a, b, slots) => a.keepHead === b.keepHead && slo
   return true;
 });
 
+// Claude Code's effort setting: a system message with no content and an `output_config`, sent right after messages[0]
+// only to models that take it. A refusal fallback to another model drops it, and going back brings it back (live
+// 2026-12-07: messages[1] went missing and every later message moved up one). A rule's retained head is matched
+// exactly, so the conversation's rule stopped matching and the next compaction started a new stack without the old
+// one. `alignedView` lines a rule up with a request whose head holds more or fewer of these messages.
+export const isControlMessage = (m) => m?.role === 'system' && Array.isArray(m.content) && m.content.length === 0
+  && !!m.output_config && typeof m.output_config === 'object' && !Array.isArray(m.output_config) && typeof m.output_config.effort === 'string';
+// The control messages of a retained head, by position (stored with a rule, so the rule can be lined up with a
+// request that lacks them).
+export const headControlsOf = (messages, keepHead) => messages.slice(1, keepHead).flatMap((m, i) => (isControlMessage(m) ? [{ at: i + 1, message: m }] : []));
+export const validHeadControls = (list, keepHead) => Array.isArray(list) && list.every((x, i) => x && Number.isInteger(x.at) && x.at >= 1 && x.at < keepHead
+  && (i === 0 || x.at > list[i - 1].at) && isControlMessage(x.message));
+// For a rule stored before its head controls were recorded: the effort messages Claude Code sends, tried only where the
+// rule's stored per-message digest says the message there is one of them.
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const effortMessage = (effort) => ({ role: 'system', content: [], output_config: { effort } });
+const lineDigest = (m) => sha(canon(m)).slice(0, 8);
+// The request as the rule saw it, or null: `messages` with the rule's missing head controls put back, or with the
+// controls the rule did not have taken out. `d`: how many more head messages the request has than the rule.
+function alignedMessages(messages, rule) {
+  const a = messages.findIndex((m) => m?.role === 'assistant');
+  if (a < 1 || a === rule.keepHead) return null;
+  // another first message: not this rule's conversation (checked by its stored digest before any hashing)
+  const digests0 = typeof rule.prefixDigests === 'string' ? rule.prefixDigests : null;
+  if (digests0 && digests0.slice(0, 8) !== lineDigest(messages[0])) return null;
+  const d = a - rule.keepHead;
+  const head = messages.slice(1, a);
+  if (d > 0) {
+    // the request has controls the rule did not: all of them come out, and exactly `d` must
+    if (head.filter(isControlMessage).length !== d) return null;
+    return { d, views: [[messages[0], ...head.filter((m) => !isControlMessage(m)), ...messages.slice(a)]] };
+  }
+  const slots = rule.keepHead - 1;
+  const build = (controls) => {
+    if (controls.length !== -d) return null;
+    const out = [messages[0]];
+    let j = 0;
+    for (let p = 1; p <= slots; p++) {
+      const c = controls.find((x) => x.at === p);
+      out.push(c ? c.message : head[j++]);
+    }
+    return j === head.length ? [...out, ...messages.slice(a)] : null;
+  };
+  if (rule.headControls) {
+    const v = build(rule.headControls);
+    return v ? { d, views: [v] } : null;
+  }
+  // a rule from before head controls were stored: one missing effort message, where its digest says it was
+  const digests = typeof rule.prefixDigests === 'string' ? rule.prefixDigests : rule.resume2?.digests;
+  if (d !== -1 || typeof digests !== 'string' || digests.length < rule.keepHead * 8) return null;
+  const views = [];
+  for (let p = 1; p <= slots; p++) {
+    for (const e of EFFORTS) {
+      const m = effortMessage(e);
+      if (lineDigest(m) !== digests.slice(p * 8, p * 8 + 8)) continue;
+      const v = build([{ at: p, message: m }]);
+      if (v) views.push(v);
+    }
+  }
+  return views.length ? { d, views } : null;
+}
+// A matched rule in the request's own positions. Built once per rule and shift, so it keeps one identity across
+// requests; the signature journal and its frozen flag stay the stored rule's own.
+const views = new WeakMap();
+function viewOf(rule, d) {
+  let m = views.get(rule);
+  if (!m) views.set(rule, (m = new Map()));
+  if (!m.has(d)) {
+    const { prefixDigests: _digests, headControls: _controls, ...rest } = rule;
+    const v = { ...rest, keepHead: rule.keepHead + d, prefixLen: rule.prefixLen + d, aligned: d };
+    Object.defineProperty(v, '_journalBroken', { get: () => rule._journalBroken, set: (x) => { rule._journalBroken = x; }, enumerable: true });
+    Object.defineProperty(v, 'alignedFrom', { value: rule });
+    m.set(d, v);
+  }
+  return m.get(d);
+}
+// The environment tag thinking signatures are recorded and checked under. A rule matched with its head lined up sends
+// the request's own retained head, not the rule's: its tag names that head, so thinking signed under one head is never
+// taken as signed under another (the same shift can come with another effort level).
+export const alignedEnv = (env, rule, messages) => (rule.aligned
+  ? sha(`${env}:aligned:${rule.aligned}:${sha(messages.slice(1, rule.keepHead).map(canon).join('\n'))}`).slice(0, 16) : env);
+// Whether `rule` matches the request lined up as the rule saw it (only rules in the current form: nothing is recorded
+// from a lined-up request, and an older form's media comparison needs the request as the rule saw it). Returns the view
+// in the request's positions, or null.
+export function alignedMatch(messages, rule, exactMedia = false) {
+  if (rule.prefixCanon !== RESUME2_CANON) return null;
+  const al = alignedMessages(messages, rule);
+  if (!al) return null;
+  for (const v of al.views) if (v.length > rule.prefixLen && rulePrefixMatches(v, rule, exactMedia)) return viewOf(rule, al.d);
+  return null;
+}
+
 // Longest rule whose prefix matches this request's messages. With media tolerance, a matching rule from a different
 // history (`mediaConflict`) leaves the choice to iteration order: no rule is returned and `onAmbiguous(best, rival)` is
 // called. A rule whose media no longer match never conflicts (it does not match), so surviving media still decide.
-export function matchRule(messages, rules, { exactMedia = false, onAmbiguous = null } = {}) {
+// `align`: a rule that misses only because the request's head holds more or fewer effort messages matches through
+// its view in the request's positions (`alignedMatch`); never under the shared `default-` key.
+export function matchRule(messages, rules, { exactMedia = false, onAmbiguous = null, align = false } = {}) {
   let best = null;
   const hits = [];
-  for (const r of rules) {
-    if (messages.length <= r.prefixLen) continue;
+  const first = align ? messages.findIndex((m) => m?.role === 'assistant') : -1;
+  for (const r0 of rules) {
+    let r = r0;
+    if (messages.length <= r.prefixLen && !align) continue;
     // exact media: two matches cannot conflict, so shorter rules need no check
-    if (exactMedia && best && best.prefixLen >= r.prefixLen) continue;
-    if (!rulePrefixMatches(messages, r, exactMedia)) continue;
+    // (a lined-up rule can cut later than stored, by as many messages as the request's head has more)
+    if (exactMedia && best && !best.aligned && best.prefixLen >= r.prefixLen + (align ? Math.max(0, first - r.keepHead) : 0)) continue;
+    if (messages.length <= r.prefixLen || !rulePrefixMatches(messages, r, exactMedia)) {
+      r = align ? alignedMatch(messages, r0, exactMedia) : null;
+      if (!r) continue;
+    }
     hits.push(r);
-    if (!best || r.prefixLen > best.prefixLen) best = r;
+    // at the same cut a rule matched as it is wins over one lined up
+    if (!best || r.prefixLen > best.prefixLen || (r.prefixLen === best.prefixLen && best.aligned && !r.aligned)) best = r;
   }
   if (best && !exactMedia && hits.length > 1) {
     const slots = mediaSlots(messages, best.keepHead, best.prefixLen);

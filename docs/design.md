@@ -451,6 +451,22 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    their order count exactly, the retained head exactly. Older rules record that fingerprint next to them
    (`<rule>.resume`) on their next exact match. A conversation with rules that matches none logs where it differs
    from its previous request (`note #N no rule matches …`: message index, role, block types, thinking counts; no content).
+6. Line up the retained head when only Claude Code's effort message moved: a system message with no content and an
+   `output_config`, sent after `messages[0]` only to models that take it. A fallback to another model drops it and every
+   later message moves up one; going back brings it back. A rule in the current form (under any key but the shared
+   `default-` one, with the same first message) then matches through a view in the request's positions (the request's
+   own head is sent, the cut moves with it; logged once as `matched with its head lined up`). Rules store the effort messages of their head (`headControls`); an older rule
+   is lined up only where its stored per-message digest names one of the known effort levels. At the same cut a rule
+   of the conversation's own key wins, and within a key a rule matched as it is. Thinking signed under a lined-up head is recorded under a tag of that head.
+7. A compaction never drops the stack the conversation was last answered under (`<store>/calibration.json` keeps that
+   rule's id and the estimate's usage calibration per conversation key across restarts; written at once when the rule
+   changes, otherwise at most once a minute). When that rule matches no longer, or only an older rule of the stack does,
+   while the request still holds the messages just before that rule's cut (in their order), nothing is compacted and
+   `ALARM [compact] … not compacting …` is logged. An answer under a rule that does not carry that stack does not
+   replace it while the request still holds its history, nor does a late answer to an older request. When another
+   conversation's longer rule won the match, the compaction starts from this conversation's own rule that carries the
+   stack. The check runs again right before a new rule is published. A conversation rewound to before that cut
+   compacts as usual.
 
 ## Safety
 
