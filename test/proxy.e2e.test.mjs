@@ -250,8 +250,8 @@ test('replay: head, refs pair, one Skill batch with the exact texts, reads with 
   assert.match(log, /rule saved .* 2 re-read files \(1 pinned\), 2 skills/, log);
   assert.equal(glmCalls.length, 1, 'one GLM call: ' + log);
   const out = seen.at(-1).messages;
-  const rule = JSON.parse(fs.readFileSync(path.join(dir, 'store', fs.readdirSync(path.join(dir, 'store'))[0],
-    fs.readdirSync(path.join(dir, 'store', fs.readdirSync(path.join(dir, 'store'))[0])).find((f) => f.endsWith('.json'))), 'utf8'));
+  const rule = JSON.parse(fs.readFileSync(path.join(dir, 'store', fs.readdirSync(path.join(dir, 'store')).filter((x) => !x.endsWith('.json'))[0],
+    fs.readdirSync(path.join(dir, 'store', fs.readdirSync(path.join(dir, 'store')).filter((x) => !x.endsWith('.json'))[0])).find((f) => f.endsWith('.json'))), 'utf8'));
   const k = rule.keepHead;
   assert.ok(out[0].content.some((b) => b.type === 'text' && b.text.includes('keep the track going')), 'summary in messages[0]');
   assert.ok(!JSON.stringify(out[0]).includes('TG-END-MARK'), 'skills not as text when the Skill tool is there');
@@ -331,7 +331,7 @@ test('tool additions from the compacted span are replayed after the head, only w
 
   assert.equal(await send('claude-code-20250219,mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15'), 200);
   await until(() => seen.length === 1);
-  const rule = JSON.parse(fs.readFileSync(path.join(store, fs.readdirSync(store)[0], fs.readdirSync(path.join(store, fs.readdirSync(store)[0])).find((f) => f.endsWith('.json'))), 'utf8'));
+  const rule = JSON.parse(fs.readFileSync(path.join(store, fs.readdirSync(store).filter((x) => !x.endsWith('.json'))[0], fs.readdirSync(path.join(store, fs.readdirSync(store).filter((x) => !x.endsWith('.json'))[0])).find((f) => f.endsWith('.json'))), 'utf8'));
   assert.ok(rule.prefixLen > 5, 'the addition is inside the compacted span');
   assert.deepEqual(rule.toolAdds, [addition]);
   const out = seen[0].messages;
@@ -594,7 +594,7 @@ test('open items: a promise, a question with its owner and a merge gate reach th
     ...round('toolu_p', PROMISE), ...round('toolu_q', QUESTION), ...round('toolu_g', GATE)];
   for (let i = 0; i < 14; i++) messages.push(m('assistant', [{ type: 'text', text: `step ${i} ${'y'.repeat(1500)}` }]), m('user', [{ type: 'text', text: `next ${i}` }]));
   const body = () => JSON.stringify({ model: 'm', metadata: { user_id: JSON.stringify({ session_id: 'e2e-open' }) }, tools: [{ name: 'Bash' }], messages, stream: false });
-  const rules = () => { const d = path.join(dir, 'store', fs.readdirSync(path.join(dir, 'store'))[0]);
+  const rules = () => { const d = path.join(dir, 'store', fs.readdirSync(path.join(dir, 'store')).filter((x) => !x.endsWith('.json'))[0]);
     return fs.readdirSync(d).filter((f) => f.endsWith('.json')).sort().map((f) => JSON.parse(fs.readFileSync(path.join(d, f), 'utf8'))); };
   const listOf = (rule) => rule.blocks.flatMap((b) => b.items.filter((it) => it.kind === 'work-summary' && Array.isArray(it.open)));
 

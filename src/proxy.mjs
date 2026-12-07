@@ -216,7 +216,10 @@ function substitute(raw, parsed, session, betas, rule) {
   const backfilled = rule.toolAdds === undefined && toolChanges;
   if (backfilled) console.error(`note ${session}: tool state derived from the matched prefix for a rule that predates it; thinking recorded before it is not kept`);
   const env = envKey(body);
-  const sigEnv = toolChanges ? sha(`${env}:toolstate:${sha(JSON.stringify(toolAdds))}`).slice(0, 16) : env;
+  const plainEnv = toolChanges ? sha(`${env}:toolstate:${sha(JSON.stringify(toolAdds))}`).slice(0, 16) : env;
+  // A rule matched with its head lined up (alignedMatch) sends another retained head than the rule itself: thinking
+  // signed under one is never taken as signed under the other.
+  const sigEnv = rule.aligned ? sha(`${plainEnv}:aligned:${rule.aligned}`).slice(0, 16) : plainEnv;
   body.messages = applyRule(body.messages, { ...rule, toolRefs: refs, toolAdds }, (k) => rule._sigs.has(`${k}:${sigEnv}`), { toolSearchName, readName, skillName, toolChanges });
   // Safety net: if any kept thinking block is invalid anyway (an edit the proxy cannot see), the API drops it and
   // reports it instead of rejecting the request. The ALARM on reported drops still fires.
