@@ -892,24 +892,26 @@ export const CALIBRATION_FILE = 'calibration.json';
 const CALIBRATION_WRITE_MS = 60_000;          // written at most once a minute, unless the applied rule changed
 const CALIBRATION_KEEP_MS = 30 * 86_400_000;  // entries older than this are dropped when the file is written
 // The rules of one stack share their compaction times: each new rule's `compactedAt` is its predecessor's plus its
-// own. So `rule` carries the stack of `ref` when it is `ref` or its list starts with all of `ref`'s.
+// own, and it records its predecessor (`made.from`, ruleId). So `rule` carries the stack of `ref` when it is `ref`, was
+// made from it, or its list of times starts with all of `ref`'s.
 const lineage = (r) => (Array.isArray(r?.compactedAt) && r.compactedAt.length ? r.compactedAt : (r?.made?.at ? [r.made.at] : []));
 export function carriesStack(rule, ref) {
   if (!rule || !ref) return false;
-  if (ruleId(rule) === ruleId(ref)) return true;
+  const id = ruleId(ref);
+  if (ruleId(rule) === id || rule.made?.from === id) return true;
   const a = lineage(rule), b = lineage(ref);
   return b.length > 0 && a.length > b.length && b.every((t, i) => a[i] === t);
 }
 // Whether `messages` still hold the history `ref` replaced: its last few prefix messages (by the per-message digests it
-// stored) are all in the request, anywhere after messages[0]. A request rewound to before `ref`'s cut does not hold
-// them. Without digests this cannot be told, and the answer is yes.
+// stored) follow one another in the request, at any position after messages[0] (the head may have moved). A request
+// rewound to before `ref`'s cut does not hold them. Without digests this cannot be told, and the answer is yes.
 export function holdsHistoryOf(messages, ref, n = 3) {
   const digests = typeof ref.prefixDigests === 'string' ? ref.prefixDigests : ref.resume2?.digests;
   if (typeof digests !== 'string' || digests.length !== ref.prefixLen * 8) return true;
-  const want = [];
-  for (let i = Math.max(ref.keepHead, ref.prefixLen - n); i < ref.prefixLen; i++) want.push(digests.slice(i * 8, i * 8 + 8));
-  const have = new Set(prefixDigestsOf(messages, messages.length, 1).match(/.{8}/g) || []);
-  return want.every((x) => have.has(x));
+  const want = digests.slice(Math.max(ref.keepHead, ref.prefixLen - n) * 8, ref.prefixLen * 8);
+  const have = prefixDigestsOf(messages, messages.length, 1);
+  for (let at = have.indexOf(want, 8); at >= 0; at = have.indexOf(want, at + 1)) if (at % 8 === 0) return true;
+  return false;
 }
 
 // Claude Code marks a main thread's cache breakpoints with the 1-hour TTL; its subagents use the default 5 minutes
@@ -1474,7 +1476,8 @@ export class Trigger {
   saveCalibration(session, { scale, applied }, at = Date.now()) {
     const m = this.calibration(), old = m.get(session);
     m.set(session, { scale, applied, at });
-    const urgent = (old?.applied ?? null) !== applied;
+    // a failed write is tried again on the next answer
+    const urgent = (old?.applied ?? null) !== applied || this.calibFailed;
     if (!urgent && at - (this.calibWrittenAt ?? 0) < CALIBRATION_WRITE_MS) return;
     this.calibWrittenAt = at;
     if (!this.store?.dir) return;
@@ -1483,16 +1486,20 @@ export class Trigger {
     try {
       fs.mkdirSync(this.store.dir, { recursive: true, mode: 0o700 });
       writeFileAtomic(file, JSON.stringify(Object.fromEntries(m)));
-    } catch (e) { this.log(`calibration: ${file} not written (${e.message})`); }
+      this.calibFailed = false;
+    } catch (e) { this.calibFailed = true; this.log(`calibration: ${file} not written (${e.message}); tried again on the next answer`); }
   }
-  // The rule this conversation's last answered request was forwarded under, as stored (its own key first, then the
-  // other keys of its Claude session), or null.
+  // The rule this conversation's last answered request was forwarded under, as stored, or null.
   appliedRule(session) {
     const id = this.st(session).applied;
-    if (!id) return null;
+    return id ? this.ruleById(session, id) : null;
+  }
+  // A stored rule by its id: this conversation's own key first, then the keys of its Claude session, then any other
+  // (a fork borrows another conversation's rule).
+  ruleById(session, id) {
     const sid = session.replace(/-[0-9a-f]{10}$/, '');
-    const keys = [session, ...(sid !== session && sid !== 'default' && fs.existsSync(this.store.dir)
-      ? fs.readdirSync(this.store.dir).filter((x) => x !== session && x.replace(/-[0-9a-f]{10}$/, '') === sid) : [])];
+    const others = fs.existsSync(this.store.dir) ? fs.readdirSync(this.store.dir, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name !== session).map((e) => e.name) : [];
+    const keys = [session, ...others.filter((x) => x.replace(/-[0-9a-f]{10}$/, '') === sid), ...others.filter((x) => x.replace(/-[0-9a-f]{10}$/, '') !== sid)];
     for (const k of keys) for (const r of this.store.rules(k)) if (ruleId(r) === id) return r;
     return null;
   }
@@ -1623,8 +1630,17 @@ export class Trigger {
     const prior = s.usageSample;
     // A late answer to an older request must not overwrite the calibration from a newer one.
     if (fwdEst > 0 && total > 0 && (!prior || requestAt >= prior.at)) s.scale = Math.min(4, Math.max(1, total / fwdEst));
-    // the stack to carry on: a request forwarded under no rule (a miss) does not clear it
-    if (total > 0 && typeof appliedHash === 'string' && (!prior || requestAt >= prior.at)) s.applied = appliedHash;
+    // the stack to carry on: a request forwarded under no rule (a miss) does not clear it, and one answered under a rule
+    // that does not carry it (an older rule of the stack) replaces it only once the request no longer holds its history
+    if (total > 0 && typeof appliedHash === 'string' && (!prior || requestAt >= prior.at) && appliedHash !== s.applied) {
+      const old = s.applied ? this.appliedRule(session) : null;
+      const now = old ? this.ruleById(session, appliedHash) : null;
+      if (!old || (now && carriesStack(now, old)) || !Array.isArray(body?.messages) || !holdsHistoryOf(body.messages, old)) s.applied = appliedHash;
+      else if (!(this.notedHeld ??= new Set()).has(`${session}:${appliedHash}`)) {
+        this.notedHeld.add(`${session}:${appliedHash}`);
+        this.log(`[compact] ${session}: answered under a rule (hash=${appliedHash.slice(0, 12)}) that does not carry the stack it was forwarded under before (prefixLen=${old.prefixLen} hash=${old.prefixHash.slice(0, 12)}); that stack stays the one to carry`);
+      }
+    }
     // only for a conversation forwarded under a rule: one that never was is small, and needs no state across restarts
     if (total > 0 && s.applied) this.saveCalibration(session, { scale: s.scale, applied: s.applied });
     let growth = 0;
@@ -2019,7 +2035,7 @@ export class Trigger {
       ...(reads.length ? { reads } : {}),
       ...(pinned.length ? { pinned } : {}),
       ...(skills.length ? { skills } : {}),
-      made: { at, atTokens: total, messages: M.length, base: c.base, spanTokensEst: c.spanTokens, boundary: c.boundary, ms: Date.now() - t0 },
+      made: { at, atTokens: total, messages: M.length, base: c.base, ...(prev ? { from: ruleId(prev) } : {}), spanTokensEst: c.spanTokens, boundary: c.boundary, ms: Date.now() - t0 },
     };
     // A replacement that makes the request larger is not published: a span of mostly preserved messages
     // plus wrappers can come out larger than what it replaces, and a larger request can be the one the API refuses.

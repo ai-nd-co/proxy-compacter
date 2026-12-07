@@ -316,7 +316,7 @@ const mediaConflict = (aligned, a, b, slots) => a.keepHead === b.keepHead && slo
 // exactly, so the conversation's rule stopped matching and the next compaction started a new stack without the old
 // one. `alignedView` lines a rule up with a request whose head holds more or fewer of these messages.
 export const isControlMessage = (m) => m?.role === 'system' && Array.isArray(m.content) && m.content.length === 0
-  && !!m.output_config && typeof m.output_config === 'object' && !Array.isArray(m.output_config);
+  && !!m.output_config && typeof m.output_config === 'object' && !Array.isArray(m.output_config) && typeof m.output_config.effort === 'string';
 // The control messages of a retained head, by position (stored with a rule, so the rule can be lined up with a
 // request that lacks them).
 export const headControlsOf = (messages, keepHead) => messages.slice(1, keepHead).flatMap((m, i) => (isControlMessage(m) ? [{ at: i + 1, message: m }] : []));
@@ -383,10 +383,16 @@ function viewOf(rule, d) {
   }
   return m.get(d);
 }
-// Whether `rule` matches the request lined up as the rule saw it (only the rules in the current form, or fingerprinted
-// in it: nothing is recorded from a lined-up request). Returns the view in the request's positions, or null.
+// The environment tag thinking signatures are recorded and checked under. A rule matched with its head lined up sends
+// the request's own retained head, not the rule's: its tag names that head, so thinking signed under one head is never
+// taken as signed under another (the same shift can come with another effort level).
+export const alignedEnv = (env, rule, messages) => (rule.aligned
+  ? sha(`${env}:aligned:${rule.aligned}:${sha(messages.slice(1, rule.keepHead).map(canon).join('\n'))}`).slice(0, 16) : env);
+// Whether `rule` matches the request lined up as the rule saw it (only rules in the current form: nothing is recorded
+// from a lined-up request, and an older form's media comparison needs the request as the rule saw it). Returns the view
+// in the request's positions, or null.
 export function alignedMatch(messages, rule, exactMedia = false) {
-  if (rule.prefixCanon !== RESUME2_CANON && !rule.resume2) return null;
+  if (rule.prefixCanon !== RESUME2_CANON) return null;
   const al = alignedMessages(messages, rule);
   if (!al) return null;
   for (const v of al.views) if (v.length > rule.prefixLen && rulePrefixMatches(v, rule, exactMedia)) return viewOf(rule, al.d);
@@ -411,7 +417,8 @@ export function matchRule(messages, rules, { exactMedia = false, onAmbiguous = n
       if (!r) continue;
     }
     hits.push(r);
-    if (!best || r.prefixLen > best.prefixLen) best = r;
+    // at the same cut a rule matched as it is wins over one lined up
+    if (!best || r.prefixLen > best.prefixLen || (r.prefixLen === best.prefixLen && best.aligned && !r.aligned)) best = r;
   }
   if (best && !exactMedia && hits.length > 1) {
     const slots = mediaSlots(messages, best.keepHead, best.prefixLen);

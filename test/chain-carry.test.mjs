@@ -12,7 +12,7 @@ import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { compact, dropSuperseded, renderStack, validateBlocks, OPEN_HEADING } from '../src/compactor.mjs';
-import { alignedMatch, applyRule, headControlsOf, isControlMessage, matchRule, prefixDigestsOf, resume2PrefixHash, RESUME2_CANON, sha, canon } from '../src/substitute.mjs';
+import { alignedEnv, alignedMatch, applyRule, headControlsOf, isControlMessage, matchRule, prefixDigestsOf, resume2PrefixHash, RESUME2_CANON, sha, canon } from '../src/substitute.mjs';
 import { CALIBRATION_FILE, RuleStore, Trigger, carriesStack, holdsHistoryOf, ruleIdOf, sessionKey } from '../src/trigger.mjs';
 
 const msg = (role, content) => ({ role, content });
@@ -201,6 +201,14 @@ test('a compaction that would drop the applied stack is refused with an ALARM, a
   q.logs.length = 0;
   assert.equal(await q.compactNow(m5), null);
   assert.match(q.logs.find((l) => l.startsWith('ALARM')), /is not carried by the rule that matches now \(prefixLen=\d+/);
+  // an answer under that older rule does not make it the stack to carry: refused again, also after a restart
+  q.answered(m5);
+  assert.equal(q.t.st(q.key).applied, ruleIdOf(r2));
+  assert.ok(q.logs.some((l) => /answered under a rule \(hash=[0-9a-f]{12}\) that does not carry the stack it was forwarded under before/.test(l)));
+  q.logs.length = 0;
+  assert.equal(await q.compactNow(m5), null);
+  assert.ok(q.logs.some((l) => l.startsWith('ALARM')));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'store', CALIBRATION_FILE), 'utf8'))[q.key].applied, ruleIdOf(r2));
   // a conversation rewound to before the applied rule's cut no longer holds that history: it compacts
   const rewound = changed(60).slice(0, r2.prefixLen - 6);
   assert.ok(!holdsHistoryOf(rewound, r2));
@@ -209,6 +217,45 @@ test('a compaction that would drop the applied stack is refused with an ALARM, a
   const r6 = await q.compactNow(rewound);
   assert.ok(r6, q.logs.join('\n'));
   assert.ok(!q.logs.some((l) => l.startsWith('ALARM')));
+  // and once answered under its new rule, that rule is the one to carry
+  q.answered(rewound);
+  assert.equal(q.t.st(q.key).applied, ruleIdOf(r6));
+});
+
+test('holdsHistoryOf wants the last prefix messages in their order, at any position', () => {
+  const m = conversation(20);
+  const ref = { keepHead: 2, prefixLen: 20, prefixDigests: prefixDigestsOf(m, 20, 2) };
+  assert.ok(holdsHistoryOf(m, ref));
+  assert.ok(holdsHistoryOf(fallback(m), ref), 'moved up one, thinking stripped');
+  assert.ok(!holdsHistoryOf(m.slice(0, 19), ref), 'rewound before the cut');
+  // the same three messages, but not one after another
+  const apart = [...m.slice(0, 17), msg('user', [{ type: 'text', text: 'x' }]), ...m.slice(17, 18), msg('user', [{ type: 'text', text: 'y' }]), ...m.slice(18)];
+  assert.ok(!holdsHistoryOf(apart, ref));
+  assert.ok(holdsHistoryOf(m, { keepHead: 2, prefixLen: 20 }), 'no digests: cannot tell, held');
+});
+
+test('thinking is tagged by the retained head a lined-up rule was sent with', () => {
+  const fb = fallback(conversation(20));
+  const r1 = { keepHead: 1, prefixLen: 15, prefixCanon: RESUME2_CANON, prefixHash: resume2PrefixHash(fb, 15, 1), media: [], summary: 'S1' };
+  const withEffort = (e) => [fb[0], effort(e), ...fb.slice(1)];
+  const vm = matchRule(withEffort('medium'), [r1], { align: true }), vh = matchRule(withEffort('high'), [r1], { align: true });
+  assert.equal(vm, vh, 'the same view');
+  const em = alignedEnv('env', vm, withEffort('medium')), eh = alignedEnv('env', vh, withEffort('high'));
+  assert.notEqual(em, eh);
+  assert.notEqual(em, 'env');
+  assert.equal(alignedEnv('env', r1, fb), 'env', 'a rule matched as it is keeps its tag');
+  assert.equal(alignedEnv('env', vm, withEffort('medium')), em);
+});
+
+test('a direct match wins a tie with a lined-up one', () => {
+  const m = conversation(20);
+  const fb = fallback(m);
+  const aligned = { keepHead: 2, prefixLen: 20, prefixCanon: RESUME2_CANON, prefixHash: resume2PrefixHash(m, 20, 2), media: [], summary: 'A', prefixDigests: prefixDigestsOf(m, 20, 2) };
+  const direct = { keepHead: 1, prefixLen: 19, prefixCanon: RESUME2_CANON, prefixHash: resume2PrefixHash(fb, 19, 1), media: [], summary: 'D' };
+  assert.equal(matchRule(fb, [aligned, direct], { align: true }), direct);
+  assert.equal(matchRule(fb, [direct, aligned], { align: true }), direct);
+  // an empty system message whose output_config holds no effort is not an effort message
+  assert.equal(isControlMessage({ role: 'system', content: [], output_config: {} }), false);
 });
 
 test('carriesStack follows the compaction times of one stack', () => {
@@ -220,6 +267,8 @@ test('carriesStack follows the compaction times of one stack', () => {
   assert.ok(!carriesStack(a, b), 'an older rule does not carry a newer one');
   assert.ok(!carriesStack(fresh, b), 'a new stack does not carry the old one');
   assert.ok(!carriesStack(null, a));
+  // made from it (recorded by every new rule), with no times at all
+  assert.ok(carriesStack({ ...a, prefixHash: 'd'.repeat(64), compactedAt: undefined, made: { from: ruleIdOf(a) } }, { ...a, compactedAt: undefined }));
   // a rule from before the times were kept: its own time
   const legacy = { ...a, compactedAt: undefined, made: { at: '2026-12-01T00:00:00Z' } };
   assert.ok(carriesStack(b, legacy));
@@ -252,6 +301,18 @@ test('calibration: the scale and the applied rule survive a restart; written at 
   saved = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.equal(saved[q.key].applied, ruleIdOf(r2));
   assert.equal(saved[q.key].scale, 1.2);
+  // a failed write is tried again on the next answer, within the minute
+  const qlogs = [];
+  q.t.log = (l) => qlogs.push(l);
+  fs.rmSync(file);
+  fs.mkdirSync(file);
+  q.t.calibWrittenAt = 0;   // the minute has passed
+  q.answered(conversation(40), { fwdEst: 1000, total: 1300 });
+  q.answered(conversation(40), { fwdEst: 1000, total: 1300 });
+  assert.equal(qlogs.filter((l) => /calibration: .* not written .*tried again on the next answer/.test(l)).length, 2);
+  fs.rmdirSync(file);
+  q.answered(conversation(40), { fwdEst: 1000, total: 1400 });
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))[q.key].scale, 1.4);
   // an unreadable file: logged, estimates unscaled
   fs.writeFileSync(file, '{not json');
   const logs = [];

@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { applyRule, envKey, hasThinking, replayPlan, sha, stripAllThinking, stripThinkingWhere, thinkingKey } from './substitute.mjs';
+import { alignedEnv, applyRule, envKey, hasThinking, replayPlan, sha, stripAllThinking, stripThinkingWhere, thinkingKey } from './substitute.mjs';
 import { RuleStore, Trigger, isMainThread, parseGraftList, requestEstimate, rereadSettings, ruleIdOf, sessionKey, usesHourCache } from './trigger.mjs';
 import { appendPrivate, checkTrustedFile, ensurePrivate, writeFileAtomic } from './safefs.mjs';
 
@@ -217,9 +217,7 @@ function substitute(raw, parsed, session, betas, rule) {
   if (backfilled) console.error(`note ${session}: tool state derived from the matched prefix for a rule that predates it; thinking recorded before it is not kept`);
   const env = envKey(body);
   const plainEnv = toolChanges ? sha(`${env}:toolstate:${sha(JSON.stringify(toolAdds))}`).slice(0, 16) : env;
-  // A rule matched with its head lined up (alignedMatch) sends another retained head than the rule itself: thinking
-  // signed under one is never taken as signed under the other.
-  const sigEnv = rule.aligned ? sha(`${plainEnv}:aligned:${rule.aligned}`).slice(0, 16) : plainEnv;
+  const sigEnv = alignedEnv(plainEnv, rule, body.messages);
   body.messages = applyRule(body.messages, { ...rule, toolRefs: refs, toolAdds }, (k) => rule._sigs.has(`${k}:${sigEnv}`), { toolSearchName, readName, skillName, toolChanges });
   // Safety net: if any kept thinking block is invalid anyway (an edit the proxy cannot see), the API drops it and
   // reports it instead of rejecting the request. The ALARM on reported drops still fires.
