@@ -103,8 +103,8 @@ test('graft: the first compaction of the continued conversation takes the old bl
   assert.ok(r.summary.includes('grafted="1"'));
   validateBlocks(r.blocks);
   assert.equal(r.summary, `${r.header}\n\n${renderStack(r.blocks)}`);
-  // not copied: the old skill and pin
-  assert.equal(r.skills, undefined);
+  // the old skill comes back as a carried skill (2026-12-08: the graft had dropped a live session's skills); the old pin does not
+  assert.deepEqual(r.skills, [{ name: 'old-skill', text: 'Base directory for this skill: /x/.claude/skills/old-skill\n\nold rules' }]);
   assert.equal(r.pinned, undefined);
   assert.deepEqual(r.made.graft, { from: file, parts: n });
   // the state file, the log lines
@@ -265,12 +265,28 @@ test('graft: a grafted stack that would make the request grow is left out this r
   assert.equal(r.header.includes(GRAFT_HEADER), false);
   assert.deepEqual(latestOpenState(r.blocks).open, [D], 'the list as it would have been');
   assert.equal(r.made.graft, undefined);
+  assert.equal(r.skills, undefined, 'the graft\'s skills go with it');
   assert.ok(logs.some((l) => /^graft: 11111111: not grafted this round: the stack with the grafted parts would grow the request \(~\d+ -> ~\d+ est\); still pending$/.test(l)), logs.join('\n'));
   assert.equal(fs.existsSync(path.join(dir, 'store', GRAFT_DONE_FILE)), false);
   // a later compaction with a larger span takes it
   const r2 = await p.round(cur, 250);
   assert.ok(r2, logs.join('\n'));
   assert.ok(r2.blocks.some(isGrafted));
+});
+
+test('graft: a deferred graft whose old rule carries a large skill still publishes the smaller rule, without that skill', async () => {
+  const dir = tmp();
+  const { file } = await oldHistory(dir, { pad: 3000 });
+  const r0 = readRule(file);
+  r0.skills = [{ name: 'big-skill', text: `Base directory for this skill: /x/.claude/skills/big-skill\n\n${'rule text '.repeat(20000)}` }];
+  fs.writeFileSync(file, JSON.stringify(r0));
+  const logs = [];
+  const p = proxy(dir, { answers: [NEW_D, NOTHING], graft: new Map([[SID, file]]), logs });
+  const r = await p.round(conv(SID, CONTINUED, 'n'), 10);
+  assert.ok(r, logs.join('\n'));
+  assert.equal(r.blocks.filter(isGrafted).length, 0);
+  assert.equal(r.skills, undefined);
+  assert.ok(logs.some((l) => /not grafted this round/.test(l)), logs.join('\n'));
 });
 
 test('graft: later requests replay the grafted rule byte for byte, also after a reload of the store', async () => {
@@ -588,4 +604,107 @@ test('graft: a trimmed key recognised as main stays main when its graft had to w
   p.t.onRequest(k2, later);
   const r2 = await p.t.onUsage(k2, { cache_read_input_tokens: 1e6 }, later);
   assert.ok(r2 && r2.blocks.some(isGrafted), logs.join('\n'));
+});
+
+test('graft: a stack grafted before skills were carried gets the source rule\'s skills at its next compaction, graft env unset', async () => {
+  const dir = tmp();
+  const { file } = await oldHistory(dir);
+  const p = proxy(dir, { answers: [NEW_D, NOTHING], graft: new Map([[SID, file]]) });
+  const cur = conv(SID, CONTINUED, 'n');
+  const r = await p.round(cur, 30);
+  assert.ok(r);
+  // as the code before 2026-12-08 stored it: no skills
+  const stored = readRule(r._file);
+  delete stored.skills;
+  fs.writeFileSync(r._file, JSON.stringify(stored));
+  // a new process with no graft list (the live env after the graft finished)
+  const logs = [];
+  const q = proxy(dir, { answers: [NOTHING], logs });
+  const r2 = await q.round(cur, 90);
+  assert.ok(r2, logs.join('\n'));
+  assert.deepEqual(r2.skills?.map((k) => k.name), ['old-skill']);
+  // also when this round's reshaping drops the mark from the blocks (a merge layer): judged on the incoming stack
+  const stored2 = readRule(r2._file);
+  delete stored2.skills;
+  fs.writeFileSync(r2._file, JSON.stringify(stored2));
+  const q2 = proxy(dir, { answers: [NOTHING], logs, summaryBudget: 1 });
+  q2.t.recompact = ({ blocks }) => ({ blocks: blocks.map((b) => ({ ...b, attrs: { ...b.attrs, grafted: undefined } })) });
+  const r2b = await q2.round(cur, 200);
+  assert.ok(r2b, logs.join('\n'));
+  assert.deepEqual(r2b.skills?.map((k) => k.name), ['old-skill']);
+  // a conversation of another session is not given them
+  const other = conv('99999999-2222-4333-8444-555555555555', 'opening: another track', 'x');
+  const r3 = await q.round(other, 30);
+  assert.ok(r3);
+  assert.equal(r3.skills, undefined);
+});
+
+test('graft: a deferred graft keeps a read-first file that a skill of the stack names too', { skip: process.platform === 'win32' }, async () => {
+  const dir = tmp();
+  const { file } = await oldHistory(dir, { pad: 3000 });
+  const wsd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-graft-ws-')));
+  const w = (rel, text) => { const p = path.join(wsd, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); return p; };
+  const role = w('work/prompts/tracks/desk.md', '# DESK\n\nRules.\n');
+  w('work/prompts/tracks/_shared-base.md', '# BASE\nshared\n');
+  const people = w('work/docs/people.md', '# PEOPLE\n| handle | role |\n| @ann | lead |\n');
+  const said = `## Rules\n\n- **People source.** Before sending any message, read \`${people}\`\n  for the correct handles.\n`;
+  const sk = (name, extra = '') => ({ name, text: `Base directory for this skill: ${path.join(wsd, 'work', '.claude', 'skills', name)}\n\n# ${name}\n\n${said}${extra}` });
+  // the old rule carries a large skill naming the people file; the new conversation loads a small one naming it too
+  const r0 = readRule(file);
+  r0.skills = [sk('big', 'rule text '.repeat(20000))];
+  fs.writeFileSync(file, JSON.stringify(r0));
+  const kept = sk('messenger');
+  const body = (n) => {
+    const m = [msg('user', CONTINUED), msg('assistant', [{ type: 'text', text: 'ok' }]), msg('user', [{ type: 'text', text: 'go' }]),
+      msg('assistant', [{ type: 'tool_use', id: 'toolu_r1', name: 'Read', input: { file_path: role } }]),
+      msg('user', [{ type: 'tool_result', tool_use_id: 'toolu_r1', content: 'ok' }]),
+      msg('assistant', [{ type: 'tool_use', id: 'toolu_s1', name: 'Skill', input: { skill: 'messenger' } }]),
+      msg('user', [{ type: 'tool_result', tool_use_id: 'toolu_s1', content: 'Launching skill: messenger' }, { type: 'text', text: kept.text }])];
+    for (let i = 0; i < n; i++) m.push(msg('assistant', [{ type: 'text', text: `step ${i} ${'z'.repeat(1500)}` }]), msg('user', [{ type: 'text', text: `next ${i}` }]));
+    return { metadata: { user_id: JSON.stringify({ session_id: SID }) }, tools: [{ name: 'Read' }, { name: 'Skill' }], messages: m };
+  };
+  const logs = [];
+  const p = proxy(dir, { answers: [NEW_D, NOTHING], graft: new Map([[SID, file]]), logs });
+  p.t.pin = /\/prompts\/tracks\/[^/]+\.md$/;
+  const key = sessionKey(body(0));
+  const r = await p.t.onUsage(key, { cache_read_input_tokens: 1e6 }, body(10));
+  assert.ok(r, logs.join('\n'));
+  assert.ok(logs.some((l) => /not grafted this round/.test(l)), logs.join('\n'));
+  assert.deepEqual(r.skills?.map((k) => k.name), ['messenger']);
+  assert.ok(r.reads?.some((x) => x.path === people), `the file the kept skill names stays: ${JSON.stringify(r.reads?.map((x) => x.path))}`);
+});
+
+test('graft: a deferred graft captures the kept skills\' files again (one skipped as a copy of the graft skill\'s file comes back)', { skip: process.platform === 'win32' }, async () => {
+  const dir = tmp();
+  const { file } = await oldHistory(dir, { pad: 3000 });
+  const wsd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-graft-ws-')));
+  const w = (rel, text) => { const p = path.join(wsd, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); return p; };
+  const role = w('work/prompts/tracks/desk.md', '# DESK\n\nRules.\n');
+  w('work/prompts/tracks/_shared-base.md', '# BASE\nshared\n');
+  const same = '# PEOPLE\n| handle | role |\n| @ann | lead |\n';
+  const oldPeople = w('work/docs/people-old.md', same), people = w('work/docs/people.md', same);
+  const sk = (name, f, extra = '') => ({ name, text: `Base directory for this skill: ${path.join(wsd, 'work', '.claude', 'skills', name)}\n\n# ${name}\n\n## Rules\n\n- **People source.** Before sending any message, read \`${f}\`\n  for the correct handles.\n${extra}` });
+  const r0 = readRule(file);
+  r0.skills = [sk('big', oldPeople, 'rule text '.repeat(20000))];
+  fs.writeFileSync(file, JSON.stringify(r0));
+  const kept = sk('messenger', people);
+  const body = (n) => {
+    const m = [msg('user', CONTINUED), msg('assistant', [{ type: 'text', text: 'ok' }]), msg('user', [{ type: 'text', text: 'go' }]),
+      msg('assistant', [{ type: 'tool_use', id: 'toolu_r1', name: 'Read', input: { file_path: role } }]),
+      msg('user', [{ type: 'tool_result', tool_use_id: 'toolu_r1', content: 'ok' }]),
+      msg('assistant', [{ type: 'tool_use', id: 'toolu_s1', name: 'Skill', input: { skill: 'messenger' } }]),
+      msg('user', [{ type: 'tool_result', tool_use_id: 'toolu_s1', content: 'Launching skill: messenger' }, { type: 'text', text: kept.text }])];
+    for (let i = 0; i < n; i++) m.push(msg('assistant', [{ type: 'text', text: `step ${i} ${'z'.repeat(1500)}` }]), msg('user', [{ type: 'text', text: `next ${i}` }]));
+    return { metadata: { user_id: JSON.stringify({ session_id: SID }) }, tools: [{ name: 'Read' }, { name: 'Skill' }], messages: m };
+  };
+  const logs = [];
+  const p = proxy(dir, { answers: [NEW_D, NOTHING], graft: new Map([[SID, file]]), logs });
+  p.t.pin = /\/prompts\/tracks\/[^/]+\.md$/;
+  const r = await p.t.onUsage(sessionKey(body(0)), { cache_read_input_tokens: 1e6 }, body(10));
+  assert.ok(r, logs.join('\n'));
+  assert.ok(logs.some((l) => /not grafted this round/.test(l)), logs.join('\n'));
+  assert.deepEqual(r.skills?.map((k) => k.name), ['messenger']);
+  const paths = (r.reads || []).map((x) => x.path);
+  assert.ok(paths.includes(people), `the kept skill's file: ${JSON.stringify(paths)}`);
+  assert.ok(!paths.includes(oldPeople), 'not the graft skill\'s');
 });
