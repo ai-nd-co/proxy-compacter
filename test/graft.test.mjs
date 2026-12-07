@@ -103,7 +103,7 @@ test('graft: the first compaction of the continued conversation takes the old bl
   assert.ok(r.summary.includes('grafted="1"'));
   validateBlocks(r.blocks);
   assert.equal(r.summary, `${r.header}\n\n${renderStack(r.blocks)}`);
-  // the old skill comes back as a carried skill (2026-12-08: the graft had dropped four of eld-support's); the old pin does not
+  // the old skill comes back as a carried skill (2026-12-08: the graft had dropped a live session's skills); the old pin does not
   assert.deepEqual(r.skills, [{ name: 'old-skill', text: 'Base directory for this skill: /x/.claude/skills/old-skill\n\nold rules' }]);
   assert.equal(r.pinned, undefined);
   assert.deepEqual(r.made.graft, { from: file, parts: n });
