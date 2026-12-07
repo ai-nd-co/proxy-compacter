@@ -44,14 +44,15 @@ function post(port, payload, { abortAfterMs } = {}) {
 
 // Fake upstream: records each request's raw bytes and whether the compactor's mark existed when it arrived; answers
 // with `usageTokens` of input (or `usageTokens(n)` for the n-th request) so the proxy knows the real context.
-// `delayMs(n)`: how long the n-th answer waits.
+// `delayMs(n)`: how long the n-th answer waits (ms, or a promise it waits for).
 async function upstream(t, mark, usageTokens = 5000, delayMs = () => 0) {
   const seen = [];
   const srv = http.createServer((req, res) => {
     const chunks = []; req.on('data', (c) => chunks.push(c)); req.on('end', async () => {
       const raw = Buffer.concat(chunks).toString('utf8');
       seen.push({ raw, body: JSON.parse(raw), markAtArrival: fs.existsSync(mark), at: Date.now() });
-      await sleep(delayMs(seen.length));
+      const d = delayMs(seen.length);
+      await (typeof d === 'number' ? sleep(d) : d);
       res.writeHead(200, { 'content-type': 'application/json' });
       const tokens = typeof usageTokens === 'function' ? usageTokens(seen.length) : usageTokens;
       res.end(JSON.stringify({ content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: tokens } }));
@@ -309,15 +310,22 @@ const posix = process.platform === 'win32' ? { skip: 'signals are a hard kill on
 test('a graceful stop writes the last send and real context held back by the throttles, an answer finished in the drain included; a hard kill keeps the older ones', posix, async (t) => {
   const run = async (signal) => {
     const dir = tmp(), mark = path.join(dir, 'mark'), store = path.join(dir, 'store');
-    // the second answer takes 800 ms: the stop arrives while it is in flight
-    const up = await upstream(t, mark, (n) => (n === 1 ? 5000 : 7000), (n) => (n === 2 ? 800 : 0));
-    const a = await proxy(t, up.port, store, { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TEST_DELAY_MS: '10', COMPACT_TEST_MARK: mark });
+    // the second answer is released only once the proxy drains for the stop; its usage (7000) is over the background
+    // trigger (6000), which must not start a compaction while stopping
+    let release; const gate = new Promise((r) => (release = r));
+    const up = await upstream(t, mark, (n) => (n === 1 ? 5000 : 7000), (n) => (n === 2 ? gate : 0));
+    const a = await proxy(t, up.port, store, { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TRIGGER: '6000', COMPACT_TEST_DELAY_MS: '10', COMPACT_TEST_MARK: mark });
     await post(a.port, body({ turns: 20 }));
     await sleep(300);
     const second = post(a.port, body({ turns: 21 }));                    // within the minute: kept in memory
     await until(() => up.seen.length === 2);
     a.proc.kill(signal);
-    const answer = await second; await a.exited;
+    if (signal === 'SIGTERM') { await until(() => a.log.includes('draining 1 open request')); release(); }
+    const answer = await second; await a.exited; release();
+    if (signal === 'SIGTERM') {
+      assert.match(a.log, /stopped: drained/);
+      assert.ok(!/compaction\(s\) in flight|\[compact\] .*start at/.test(a.log), 'no compaction started while stopping');
+    }
     if (signal === 'SIGTERM') assert.equal(answer.status, 200, 'drained: the answer reached the caller');
     const seen = Object.values(JSON.parse(fs.readFileSync(path.join(store, 'idle-seen.json'), 'utf8')))[0];
     const calib = Object.values(JSON.parse(fs.readFileSync(path.join(store, 'calibration.json'), 'utf8')))[0];

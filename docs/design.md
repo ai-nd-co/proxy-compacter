@@ -49,8 +49,8 @@ for the 1-hour TTL, as Claude Code's main threads do; its subagents use 5 minute
 upstream until a blocking compaction (fraction `COMPACT_FRACTION`) has settled, then it goes out once, on the compacted
 conversation. Its whole prefix is rewritten on that request anyway, so this is the cheapest moment to compact. The
 context is the last answered request's usage, or the calibrated estimate when there is none (or a newer rule since).
-That usage survives a restart in `<store>/calibration.json`, kept with idle-wake on for every conversation at least half
-the threshold, not only those forwarded under a rule: the estimate alone runs well below the real context, and a wake
+That usage survives a restart in `<store>/calibration.json`, kept with idle-wake on for every candidate (a 1-hour-cache
+request of it was sent) at least half the threshold, not only those forwarded under a rule: the estimate alone runs well below the real context, and a wake
 right after a restart was otherwise sized too small and let through uncompacted. Another request of the
 same conversation waits for the same compaction; a compaction already running is joined. A failed compaction is tried
 once more; a second failure (or `COMPACT_TOTAL_TIMEOUT_MS`) forwards the request under its current rule and logs

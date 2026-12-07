@@ -1685,12 +1685,13 @@ export class Trigger {
       if (prior && prior.appliedHash === appliedHash) growth = Math.max(0, (total - prior.total) / (requestAt - prior.at));
       s.usageSample = { at: requestAt, total, appliedHash };
     }
-    // For a conversation forwarded under a rule. With idle-wake compaction on, also for an idle-wake candidate (one with a
-    // 1-hour-cache request sent, `sentAt`) never forwarded under a rule, once it is at least half the idle-wake threshold
-    // (and from then on): the first request after a restart is
+    // For a conversation forwarded under a rule. With idle-wake compaction on, also for an idle-wake candidate (a
+    // 1-hour-cache request of it was sent: `sentAt` in this process, or a last-seen record from an earlier one) never
+    // forwarded under a rule, once it is at least half the idle-wake threshold, and from then on every answer: the first request after a restart is
     // sized by this real context, not by the estimate (which runs ~1.5x low on real conversations), so a conversation
     // that never reached the compaction trigger is still found big enough to compact on its idle wake.
-    const keep = s.applied || (this.idleMinTokens > 0 && s.sentAt > 0 && (total * 2 >= this.idleMinTokens || this.calibration().has(session)));
+    const keep = s.applied || (this.idleMinTokens > 0 && (this.calibration().has(session)
+      || (total * 2 >= this.idleMinTokens && (s.sentAt > 0 || (this.idleSeen ??= this.readIdleSeen()).has(session)))));
     if (total > 0 && keep) {
       const u = s.usageSample;
       const usage = this.idleMinTokens > 0 && u && (u.appliedHash === null || typeof u.appliedHash === 'string') ? u : null;

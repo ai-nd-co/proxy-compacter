@@ -187,6 +187,16 @@ test('restart between requests: the last real context is persisted for a convers
   assert.ok(Math.abs(t2.st('k').scale - 670 / 450) < 1e-9);
   assert.equal(t2.st('small').usageSample, undefined);
   assert.equal(t2.st('worker').usageSample, undefined);
+  // after the restart a kept key stays kept, whatever request answers (a 5-minute-cache one included, no send here yet)
+  t2.onUsage('k', { input_tokens: 690_000 }, null, 460_000, null, { requestAt: T + 1000 });
+  t2.flush();
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).k.usage.total, 690_000);
+  // a key with a last-seen record from an earlier process counts as a candidate before its first send here
+  fs.writeFileSync(path.join(dir, IDLE_SEEN_FILE), JSON.stringify({ seenBefore: T }));
+  const t4 = new Trigger({ store: new RuleStore(dir), idleMinTokens: 500_000, log: () => {} });
+  t4.onUsage('seenBefore', { input_tokens: 600_000 }, null, 400_000, null, { requestAt: T + 2000 });
+  t4.flush();
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).seenBefore.usage.total, 600_000);
   // negative control: with idle-wake compaction off nothing of a rule-less conversation is kept (as before)
   const dir2 = tmp();
   const off = new Trigger({ store: new RuleStore(dir2), log: () => {} });
