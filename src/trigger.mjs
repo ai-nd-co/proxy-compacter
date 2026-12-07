@@ -2202,8 +2202,9 @@ export class Trigger {
     // Skills to replay as Skill calls: those the previous rule carried, then those the blocks keep (latest copy of each
     // skill wins). Carried on their own, so a stack turned into opaque text never loses them.
     // A grafted stack also carries the skills of the rule it was grafted from, oldest first so any newer copy wins: the
-    // graft brought that rule's blocks back but, before 2026-12-08, not its skills.
-    const graftSkills = graft ? graft.skills : blocks.some(isGrafted) ? this.graftedSkills(session) : [];
+    // graft brought that rule's blocks back but, before 2026-12-08, not its skills. Judged on the incoming stack too: a
+    // merge layer may have folded the grafted blocks into one without the mark this round.
+    const graftSkills = graft ? graft.skills : (prev?.blocks?.some(isGrafted) || blocks.some(isGrafted)) ? this.graftedSkills(session) : [];
     const skills = mergeSkills([...graftSkills, ...(prev?.skills || []), ...blocks.flatMap((b) => (b?.items || []).filter((it) => it?.kind === 'skill')
       .map((it) => ({ name: validSkillName(it.name) ? it.name : null, text: it.text })))]);
     // Pins: dead carried pins dropped, copies of one role file collapsed to one, the role file found by

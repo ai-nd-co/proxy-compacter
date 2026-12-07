@@ -623,6 +623,15 @@ test('graft: a stack grafted before skills were carried gets the source rule\'s 
   const r2 = await q.round(cur, 90);
   assert.ok(r2, logs.join('\n'));
   assert.deepEqual(r2.skills?.map((k) => k.name), ['old-skill']);
+  // also when this round's reshaping drops the mark from the blocks (a merge layer): judged on the incoming stack
+  const stored2 = readRule(r2._file);
+  delete stored2.skills;
+  fs.writeFileSync(r2._file, JSON.stringify(stored2));
+  const q2 = proxy(dir, { answers: [NOTHING], logs, summaryBudget: 1 });
+  q2.t.recompact = ({ blocks }) => ({ blocks: blocks.map((b) => ({ ...b, attrs: { ...b.attrs, grafted: undefined } })) });
+  const r2b = await q2.round(cur, 200);
+  assert.ok(r2b, logs.join('\n'));
+  assert.deepEqual(r2b.skills?.map((k) => k.name), ['old-skill']);
   // a conversation of another session is not given them
   const other = conv('99999999-2222-4333-8444-555555555555', 'opening: another track', 'x');
   const r3 = await q.round(other, 30);
