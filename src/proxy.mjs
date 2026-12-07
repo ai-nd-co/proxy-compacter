@@ -339,6 +339,9 @@ function settle() {
 function exit(why) {
   if (exiting) return;
   exiting = true;
+  // the last-seen times and real contexts still held back by the once-a-minute throttles: the next process needs them
+  // to tell an idle wake and its size
+  try { trigger?.flush(); } catch (e) { console.error(`flush at stop failed: ${e.message}`); }
   const n = trigger?.inFlight() || 0;
   // A compaction writes its archive and rule synchronously after its last await, so exiting leaves nothing half-written.
   const msg = `${n ? `stopping with ${n} compaction(s) in flight; they will be retried after restart\n` : ''}stopped: ${why}\n`;
@@ -538,7 +541,7 @@ function handle(req, res, kind) {
         if (main && compact && trigger.idleMinTokens && (usesHourCache(parsed) || trigger.st(session).idleWake)) {
           // Nothing goes upstream until an idle-wake compaction of this conversation has settled (owner: "Don't let
           // request reach Claude"). The context is the last answered request's real usage under the rule this request
-          // gets; with none (after a restart, or a newer rule since) the calibrated estimate.
+          // gets (persisted across a restart); with none (a newer rule since) the calibrated estimate.
           const idleMs = trigger.touchSeen(session, requestAt ?? Date.now());
           const context = () => {
             const st = trigger.st(session), u = st.usageSample;
@@ -613,9 +616,9 @@ function handle(req, res, kind) {
       delete h['transfer-encoding']; delete h['connection'];
       res.writeHead(ur.statusCode, h);
       if (isMsg && !isCount) usageTee(ur, { n, url: pathOnly(req.url), session, main, applied, substitutionFailed, bytes: body.length, t: new Date().toISOString() },
-        // no new background compaction once stopping: the exit would cut it
+        // no new background compaction once stopping: the exit would cut it (the usage is still recorded for the next process)
         main && trigger ? (u) => {
-          if (!stopping) trigger.onUsage(session, u, parsed, fwdEst, ruleIdOf(rule), { requestAt, lastCompactionMs: rule?.made?.ms });
+          trigger.onUsage(session, u, parsed, fwdEst, ruleIdOf(rule), { requestAt, lastCompactionMs: rule?.made?.ms, start: !stopping });
         } : null,
         rule ? (k) => store.addSig(rule, `${k}:${env}`) : null);
       // The upstream can die after its headers (a reset mid-stream). Unhandled, that 'error' on the response stream
