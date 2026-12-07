@@ -209,6 +209,16 @@ test('a compaction that would drop the applied stack is refused with an ALARM, a
   assert.equal(await q.compactNow(m5), null);
   assert.ok(q.logs.some((l) => l.startsWith('ALARM')));
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'store', CALIBRATION_FILE), 'utf8'))[q.key].applied, ruleIdOf(r2));
+  // a late answer under that older rule, to a request sent before the one that set the stack, never replaces it
+  q.t.st(q.key).appliedAt = Date.now();
+  q.t.onUsage(q.key, { input_tokens: 1500 }, body(m1), 1000, ruleIdOf(r1), { requestAt: Date.now() - 60_000 });
+  assert.equal(q.t.st(q.key).applied, ruleIdOf(r2), 'a shorter, earlier request is not a rewind');
+  // a rewound request answered under the older rule within the minute is looked at again (another length): replaced
+  const back = conversation(60).slice(0, r2.prefixLen - 6);
+  assert.equal(q.matched(back)?.prefixLen, r1.prefixLen);
+  q.t.onUsage(q.key, { input_tokens: 1500 }, body(back), 1000, ruleIdOf(r1), { requestAt: Date.now() + 1 });
+  assert.equal(q.t.st(q.key).applied, ruleIdOf(r1));
+  q.t.st(q.key).applied = ruleIdOf(r2);
   // a conversation rewound to before the applied rule's cut no longer holds that history: it compacts
   const rewound = changed(60).slice(0, r2.prefixLen - 6);
   assert.ok(!holdsHistoryOf(rewound, r2));
@@ -220,6 +230,32 @@ test('a compaction that would drop the applied stack is refused with an ALARM, a
   // and once answered under its new rule, that rule is the one to carry
   q.answered(rewound);
   assert.equal(q.t.st(q.key).applied, ruleIdOf(r6));
+});
+
+test('a compaction does not publish when the stack to carry moved on while it ran', async () => {
+  const dir = tmp();
+  const p = proxy(dir);
+  const m1 = conversation(20);
+  const r1 = await p.compactNow(m1);
+  p.answered(m1);
+  const r2 = await p.compactNow(conversation(40));
+  // the conversation was answered under r1 only so far; a request matching only r1 starts a compaction from it
+  const m5 = conversation(60);
+  m5[m5.findIndex((x, i) => i > r1.prefixLen && x.role === 'user')] = msg('user', [{ type: 'text', text: 'edited after the first cut' }]);
+  assert.equal(p.matched(m5)?.prefixLen, r1.prefixLen);
+  let open;
+  const gate = new Promise((r) => { open = r; });
+  const inner = p.t.compact;
+  p.t.compact = async (a) => { await gate; return inner(a); };
+  const running = p.compactNow(m5);
+  await new Promise((r) => setTimeout(r, 20));
+  // meanwhile an earlier request's answer under r2 comes in: r2 is the stack to carry now
+  p.t.onUsage(p.key, { input_tokens: 1500 }, body(conversation(40)), 1000, ruleIdOf(r2), { requestAt: Date.now() - 1000 });
+  assert.equal(p.t.st(p.key).applied, ruleIdOf(r2));
+  open();
+  assert.equal(await running, null);
+  assert.match(p.logs.find((l) => l.startsWith('ALARM [compact]')), /not publishing: the stack this conversation was forwarded under moved on during the compaction/);
+  assert.equal(p.store.rules(p.key).length, 2, 'nothing published');
 });
 
 test('holdsHistoryOf wants the last prefix messages in their order, at any position', () => {

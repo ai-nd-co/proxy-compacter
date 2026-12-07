@@ -457,7 +457,7 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    `default-` one, with the same first message) then matches through a view in the request's positions (the request's
    own head is sent, the cut moves with it; logged once as `matched with its head lined up`). Rules store the effort messages of their head (`headControls`); an older rule
    is lined up only where its stored per-message digest names one of the known effort levels. At the same cut a rule
-   matched as it is wins. Thinking signed under a lined-up head is recorded under a tag of that head.
+   of the conversation's own key wins, and within a key a rule matched as it is. Thinking signed under a lined-up head is recorded under a tag of that head.
 7. A compaction never drops the stack the conversation was last answered under (`<store>/calibration.json` keeps that
    rule's id and the estimate's usage calibration per conversation key across restarts; written at once when the rule
    changes, otherwise at most once a minute). When that rule matches no longer, or only an older rule of the stack does,

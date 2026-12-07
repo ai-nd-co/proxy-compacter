@@ -410,11 +410,13 @@ export function alignedMatch(messages, rule, exactMedia = false) {
 export function matchRule(messages, rules, { exactMedia = false, onAmbiguous = null, align = false } = {}) {
   let best = null;
   const hits = [];
+  const first = align ? messages.findIndex((m) => m?.role === 'assistant') : -1;
   for (const r0 of rules) {
     let r = r0;
     if (messages.length <= r.prefixLen && !align) continue;
     // exact media: two matches cannot conflict, so shorter rules need no check
-    if (exactMedia && best && best.prefixLen >= r.prefixLen + (align ? 1 : 0)) continue;
+    // (a lined-up rule can cut later than stored, by as many messages as the request's head has more)
+    if (exactMedia && best && best.prefixLen >= r.prefixLen + (align ? Math.max(0, first - r.keepHead) : 0)) continue;
     if (messages.length <= r.prefixLen || !rulePrefixMatches(messages, r, exactMedia)) {
       r = align ? alignedMatch(messages, r0, exactMedia) : null;
       if (!r) continue;
