@@ -2290,10 +2290,21 @@ export class Trigger {
     };
     if (graft && (now > limit || withKept() > limit)) {
       this.log(`graft: ${graft.sid.slice(0, 8)}: not grafted this round: the stack with the grafted parts would grow the request (~${was} -> ~${Math.max(now, withKept())} est); still pending`);
+      const graftSkillDirs = new Set((graft.skills || []).map((k) => skillDir(k.text)));
       graft = null;
       ({ blocks, ageOut } = preGraft);
       await shape();
       Object.assign(rule, { summary: full, header: headerNow(), blocks });
+      // the skills the graft brought (and the files they named to read first) go with it, unless the stack has them too
+      const kept = mergeSkills([...(prev?.skills || []), ...blocks.flatMap((b) => (b?.items || []).filter((it) => it?.kind === 'skill')
+        .map((it) => ({ name: validSkillName(it.name) ? it.name : null, text: it.text })))]);
+      const keptDirs = new Set(kept.map((k) => skillDir(k.text)));
+      const gone = new Set(skills.filter((k) => graftSkillDirs.has(skillDir(k.text)) && !keptDirs.has(skillDir(k.text))).map((k) => k.name));
+      if (kept.length) rule.skills = kept; else delete rule.skills;
+      if (gone.size && sk && Array.isArray(rule.reads)) {
+        const left = rule.reads.filter((r) => !(sk.files.includes(r.path) && gone.has(sk.from.get(r.path))));
+        if (left.length) rule.reads = left; else delete rule.reads;
+      }
       now = estTokensOf(projected(body, rule));
     }
     const keepAged = (why) => {

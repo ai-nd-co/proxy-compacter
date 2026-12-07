@@ -265,12 +265,28 @@ test('graft: a grafted stack that would make the request grow is left out this r
   assert.equal(r.header.includes(GRAFT_HEADER), false);
   assert.deepEqual(latestOpenState(r.blocks).open, [D], 'the list as it would have been');
   assert.equal(r.made.graft, undefined);
+  assert.equal(r.skills, undefined, 'the graft\'s skills go with it');
   assert.ok(logs.some((l) => /^graft: 11111111: not grafted this round: the stack with the grafted parts would grow the request \(~\d+ -> ~\d+ est\); still pending$/.test(l)), logs.join('\n'));
   assert.equal(fs.existsSync(path.join(dir, 'store', GRAFT_DONE_FILE)), false);
   // a later compaction with a larger span takes it
   const r2 = await p.round(cur, 250);
   assert.ok(r2, logs.join('\n'));
   assert.ok(r2.blocks.some(isGrafted));
+});
+
+test('graft: a deferred graft whose old rule carries a large skill still publishes the smaller rule, without that skill', async () => {
+  const dir = tmp();
+  const { file } = await oldHistory(dir, { pad: 3000 });
+  const r0 = readRule(file);
+  r0.skills = [{ name: 'big-skill', text: `Base directory for this skill: /x/.claude/skills/big-skill\n\n${'rule text '.repeat(20000)}` }];
+  fs.writeFileSync(file, JSON.stringify(r0));
+  const logs = [];
+  const p = proxy(dir, { answers: [NEW_D, NOTHING], graft: new Map([[SID, file]]), logs });
+  const r = await p.round(conv(SID, CONTINUED, 'n'), 10);
+  assert.ok(r, logs.join('\n'));
+  assert.equal(r.blocks.filter(isGrafted).length, 0);
+  assert.equal(r.skills, undefined);
+  assert.ok(logs.some((l) => /not grafted this round/.test(l)), logs.join('\n'));
 });
 
 test('graft: later requests replay the grafted rule byte for byte, also after a reload of the store', async () => {
