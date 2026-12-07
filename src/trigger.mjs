@@ -1642,7 +1642,8 @@ export class Trigger {
   // `body`: the client body of the request this usage belongs to (falls back to the last one seen).
   // `fwdEst`: requestEstimate() of that request as it was forwarded; with it the usage calibrates the hard cap.
   // `appliedHash`: ruleIdOf() the rule that request was forwarded under (null for none; undefined = not known).
-  onUsage(session, usage, body = null, fwdEst = 0, appliedHash = undefined, { requestAt = Date.now(), lastCompactionMs = 0 } = {}) {
+  // `start`: false records the usage without starting a compaction (the proxy is stopping).
+  onUsage(session, usage, body = null, fwdEst = 0, appliedHash = undefined, { requestAt = Date.now(), lastCompactionMs = 0, start = true } = {}) {
     const total = (usage.input_tokens || 0) + (usage.cache_read_input_tokens || 0) + (usage.cache_creation_input_tokens || 0);
     const s = this.st(session);
     // The proxy hands over the body of the request this usage answers, so the copy kept by onRequest is done with:
@@ -1684,11 +1685,12 @@ export class Trigger {
       if (prior && prior.appliedHash === appliedHash) growth = Math.max(0, (total - prior.total) / (requestAt - prior.at));
       s.usageSample = { at: requestAt, total, appliedHash };
     }
-    // For a conversation forwarded under a rule. With idle-wake compaction on, also for one never forwarded under a
-    // rule once it is at least half the idle-wake threshold (and from then on): the first request after a restart is
+    // For a conversation forwarded under a rule. With idle-wake compaction on, also for an idle-wake candidate (one with a
+    // 1-hour-cache request sent, `sentAt`) never forwarded under a rule, once it is at least half the idle-wake threshold
+    // (and from then on): the first request after a restart is
     // sized by this real context, not by the estimate (which runs ~1.5x low on real conversations), so a conversation
     // that never reached the compaction trigger is still found big enough to compact on its idle wake.
-    const keep = s.applied || (this.idleMinTokens > 0 && (total * 2 >= this.idleMinTokens || this.calibration().has(session)));
+    const keep = s.applied || (this.idleMinTokens > 0 && s.sentAt > 0 && (total * 2 >= this.idleMinTokens || this.calibration().has(session)));
     if (total > 0 && keep) {
       const u = s.usageSample;
       const usage = this.idleMinTokens > 0 && u && (u.appliedHash === null || typeof u.appliedHash === 'string') ? u : null;
@@ -1699,7 +1701,7 @@ export class Trigger {
     // never later than the configured trigger.
     const threshold = growth > 0 && Number.isFinite(duration) && duration > 0
       ? Math.min(this.trigger, Math.max(this.triggerFloor, this.hardCap - growth * duration)) : this.trigger;
-    if (total <= threshold || s.lock || Date.now() < s.nextTryAt || !body || !this.compact) return null;
+    if (total <= threshold || s.lock || Date.now() < s.nextTryAt || !body || !this.compact || !start) return null;
     // A request forwarded just before a compaction finished answers just after it, with the size it had under the
     // OLD rule. That number says nothing about the conversation as it is now sent: acting on it started a second
     // compaction one second after the first, on the half that had just been kept (live, 2026-10-13T11:28:05Z).
@@ -1776,7 +1778,8 @@ export class Trigger {
     try {
       fs.mkdirSync(this.store.dir, { recursive: true, mode: 0o700 });
       writeFileAtomic(file, JSON.stringify(Object.fromEntries(this.idleSeen)));
-    } catch (e) { this.log(`idle-wake: ${file} not written (${e.message})`); }
+      this.idleSeenFailed = false;
+    } catch (e) { this.idleSeenFailed = true; this.log(`idle-wake: ${file} not written (${e.message})`); }
   }
   // Records a main-thread request of `session` arriving at `at` (in memory) and returns how long the conversation had
   // been quiet (ms), or null when nothing is known about it: its first request in this process with no persisted record
@@ -1807,7 +1810,7 @@ export class Trigger {
       for (const s of this.state.values()) {
         if (s.sentAt > (this.idleSeen.get(s.session) ?? 0)) { this.idleSeen.set(s.session, s.sentAt); newer = true; }
       }
-      if (newer) this.writeIdleSeen();
+      if (newer || this.idleSeenFailed) this.writeIdleSeen();
     }
     if (this.calibDirty) this.writeCalibration();
   }

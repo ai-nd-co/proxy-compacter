@@ -44,12 +44,14 @@ function post(port, payload, { abortAfterMs } = {}) {
 
 // Fake upstream: records each request's raw bytes and whether the compactor's mark existed when it arrived; answers
 // with `usageTokens` of input (or `usageTokens(n)` for the n-th request) so the proxy knows the real context.
-async function upstream(t, mark, usageTokens = 5000) {
+// `delayMs(n)`: how long the n-th answer waits.
+async function upstream(t, mark, usageTokens = 5000, delayMs = () => 0) {
   const seen = [];
   const srv = http.createServer((req, res) => {
-    const chunks = []; req.on('data', (c) => chunks.push(c)); req.on('end', () => {
+    const chunks = []; req.on('data', (c) => chunks.push(c)); req.on('end', async () => {
       const raw = Buffer.concat(chunks).toString('utf8');
       seen.push({ raw, body: JSON.parse(raw), markAtArrival: fs.existsSync(mark), at: Date.now() });
+      await sleep(delayMs(seen.length));
       res.writeHead(200, { 'content-type': 'application/json' });
       const tokens = typeof usageTokens === 'function' ? usageTokens(seen.length) : usageTokens;
       res.end(JSON.stringify({ content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: tokens } }));
@@ -303,22 +305,28 @@ test('restart between requests: the wake is sized by the persisted real context 
   assert.ok(!JSON.stringify(lost.up.seen.at(-1).body.messages).includes('idle stub:'));
 });
 
-test('a graceful stop writes the last send and real context held back by the throttles; a hard kill keeps the older ones', async (t) => {
+const posix = process.platform === 'win32' ? { skip: 'signals are a hard kill on Windows' } : {};
+test('a graceful stop writes the last send and real context held back by the throttles, an answer finished in the drain included; a hard kill keeps the older ones', posix, async (t) => {
   const run = async (signal) => {
     const dir = tmp(), mark = path.join(dir, 'mark'), store = path.join(dir, 'store');
-    const up = await upstream(t, mark, (n) => (n === 1 ? 5000 : 7000));
+    // the second answer takes 800 ms: the stop arrives while it is in flight
+    const up = await upstream(t, mark, (n) => (n === 1 ? 5000 : 7000), (n) => (n === 2 ? 800 : 0));
     const a = await proxy(t, up.port, store, { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TEST_DELAY_MS: '10', COMPACT_TEST_MARK: mark });
     await post(a.port, body({ turns: 20 }));
     await sleep(300);
-    await post(a.port, body({ turns: 21 }));                             // within the minute: kept in memory
-    a.proc.kill(signal); await a.exited;
+    const second = post(a.port, body({ turns: 21 }));                    // within the minute: kept in memory
+    await until(() => up.seen.length === 2);
+    a.proc.kill(signal);
+    const answer = await second; await a.exited;
+    if (signal === 'SIGTERM') assert.equal(answer.status, 200, 'drained: the answer reached the caller');
     const seen = Object.values(JSON.parse(fs.readFileSync(path.join(store, 'idle-seen.json'), 'utf8')))[0];
     const calib = Object.values(JSON.parse(fs.readFileSync(path.join(store, 'calibration.json'), 'utf8')))[0];
     return { seen, total: calib.usage.total, sends: up.seen.map((x) => x.at) };
   };
   const term = await run('SIGTERM');
   assert.equal(term.total, 7000, 'the last real context');
-  assert.ok(term.seen >= term.sends[1] - 1000 && term.seen <= term.sends[1], 'the last send');
+  assert.ok(term.seen >= term.sends[1] - 150 && term.seen <= term.sends[1], 'the last send');
+  assert.ok(term.seen > term.sends[0] + 150, 'not the first send');
   // negative control: without the stop's flush the files keep the first request's values
   const kill = await run('SIGKILL');
   assert.equal(kill.total, 5000);

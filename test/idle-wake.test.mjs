@@ -169,9 +169,13 @@ test('restart between requests: the last real context is persisted for a convers
   const t = new Trigger({ store: new RuleStore(dir), idleMinTokens: 500_000, log: () => {} });
   const T = Date.now() - 3_600_000;
   // under half the threshold, no rule: nothing to keep
+  t.seenSent('small', T);
   t.onUsage('small', { input_tokens: 200_000 }, null, 130_000, null, { requestAt: T });
+  // big, but never sent as an idle-wake candidate (a subagent: no 1-hour cache): nothing to keep
+  t.onUsage('worker', { input_tokens: 700_000 }, null, 450_000, null, { requestAt: T });
   assert.ok(!fs.existsSync(file));
   // a big conversation that never reached the compaction trigger: its real context and calibration are kept
+  t.seenSent('k', T);
   t.onUsage('k', { input_tokens: 10_000, cache_read_input_tokens: 660_000 }, null, 450_000, null, { requestAt: T });
   const saved = JSON.parse(fs.readFileSync(file, 'utf8')).k;
   assert.deepEqual(saved.usage, { at: T, total: 670_000, appliedHash: null });
@@ -182,9 +186,11 @@ test('restart between requests: the last real context is persisted for a convers
   assert.deepEqual(t2.st('k').usageSample, { at: T, total: 670_000, appliedHash: null });
   assert.ok(Math.abs(t2.st('k').scale - 670 / 450) < 1e-9);
   assert.equal(t2.st('small').usageSample, undefined);
+  assert.equal(t2.st('worker').usageSample, undefined);
   // negative control: with idle-wake compaction off nothing of a rule-less conversation is kept (as before)
   const dir2 = tmp();
   const off = new Trigger({ store: new RuleStore(dir2), log: () => {} });
+  off.seenSent('k', T);
   off.onUsage('k', { input_tokens: 670_000 }, null, 450_000, null, { requestAt: T });
   assert.ok(!fs.existsSync(path.join(dir2, CALIBRATION_FILE)));
   assert.equal(new Trigger({ store: new RuleStore(dir2), idleMinTokens: 500_000, log: () => {} }).st('k').usageSample, undefined);
@@ -217,4 +223,11 @@ test('flush at a stop: the last send and the last real context held back by the 
   const before = fs.statSync(seen).mtimeMs;
   t2.flush();
   assert.equal(fs.statSync(seen).mtimeMs, before);
+  // a send whose write failed (the file could not be replaced) is written by the flush once it can be
+  fs.rmSync(seen); fs.mkdirSync(seen);
+  t2.seenSent('new', T + 9_000_000);
+  fs.rmdirSync(seen);
+  assert.ok(!fs.existsSync(seen));
+  t2.flush();
+  assert.equal(JSON.parse(fs.readFileSync(seen, 'utf8')).new, T + 9_000_000);
 });
