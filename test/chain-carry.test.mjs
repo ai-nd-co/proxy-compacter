@@ -247,6 +247,29 @@ test('thinking is tagged by the retained head a lined-up rule was sent with', ()
   assert.equal(alignedEnv('env', vm, withEffort('medium')), em);
 });
 
+test('a late answer under a newer rule of the stack still advances the stack to carry; a fork lines up a borrowed rule', async () => {
+  const dir = tmp();
+  const p = proxy(dir);
+  const m1 = conversation(20);
+  const r1 = await p.compactNow(m1);
+  p.answered(m1);
+  const m2 = conversation(40);
+  const r2 = await p.compactNow(m2);
+  // an answer under r1 arrives first (a newer request), then the answer under r2 of an earlier request
+  p.t.onUsage(p.key, { input_tokens: 1500 }, body(m1), 1000, ruleIdOf(r1), { requestAt: Date.now() });
+  p.t.onUsage(p.key, { input_tokens: 1500 }, body(m2), 1000, ruleIdOf(r2), { requestAt: Date.now() - 60_000 });
+  assert.equal(p.t.st(p.key).applied, ruleIdOf(r2));
+  // a fork (another Claude session id, the same first message) borrows the rule and then loses its effort message
+  const fork = (m) => ({ ...body(m), metadata: { user_id: JSON.stringify({ session_id: '33333333-4444-4555-8666-777777777777' }) } });
+  const fkey = sessionKey(fork(m2));
+  assert.notEqual(fkey, p.key);
+  const v = p.store.matchAny(fallback(conversation(50)), fkey)?.rule;
+  assert.equal(v?.prefixLen, r2.prefixLen - 1);
+  assert.equal(v.alignedFrom, r2);
+  // never under the shared key of requests without a session id
+  assert.equal(p.store.matchAny(fallback(conversation(50)), 'default-0000000000'), null);
+});
+
 test('a direct match wins a tie with a lined-up one', () => {
   const m = conversation(20);
   const fb = fallback(m);
@@ -269,6 +292,13 @@ test('carriesStack follows the compaction times of one stack', () => {
   assert.ok(!carriesStack(null, a));
   // made from it (recorded by every new rule), with no times at all
   assert.ok(carriesStack({ ...a, prefixHash: 'd'.repeat(64), compactedAt: undefined, made: { from: ruleIdOf(a) } }, { ...a, compactedAt: undefined }));
+  // several generations back, through the rules each was made from
+  const legacy0 = { ...a, prefixHash: 'e'.repeat(64), compactedAt: undefined };
+  const child = { ...a, prefixLen: 30, prefixHash: 'f'.repeat(64), compactedAt: ['2026-12-04T00:00:00Z'], made: { from: ruleIdOf(legacy0) } };
+  const grand = { ...a, prefixLen: 40, prefixHash: '9'.repeat(64), compactedAt: ['2026-12-04T00:00:00Z', '2026-12-05T00:00:00Z'], made: { from: ruleIdOf(child) } };
+  const byId = (id) => [legacy0, child, grand].find((r) => ruleIdOf(r) === id) || null;
+  assert.ok(carriesStack(grand, legacy0, byId));
+  assert.ok(!carriesStack(grand, legacy0), 'not without the lookup');
   // a rule from before the times were kept: its own time
   const legacy = { ...a, compactedAt: undefined, made: { at: '2026-12-01T00:00:00Z' } };
   assert.ok(carriesStack(b, legacy));

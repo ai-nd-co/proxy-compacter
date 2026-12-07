@@ -453,9 +453,9 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    from its previous request (`note #N no rule matches …`: message index, role, block types, thinking counts; no content).
 6. Line up the retained head when only Claude Code's effort message moved: a system message with no content and an
    `output_config`, sent after `messages[0]` only to models that take it. A fallback to another model drops it and every
-   later message moves up one; going back brings it back. A conversation's own rule in the current form then matches
-   through a view in the request's positions (the request's own head is sent, the cut moves with it; logged once as
-   `matched with its head lined up`). Rules store the effort messages of their head (`headControls`); an older rule
+   later message moves up one; going back brings it back. A rule in the current form (under any key but the shared
+   `default-` one, with the same first message) then matches through a view in the request's positions (the request's
+   own head is sent, the cut moves with it; logged once as `matched with its head lined up`). Rules store the effort messages of their head (`headControls`); an older rule
    is lined up only where its stored per-message digest names one of the known effort levels. At the same cut a rule
    matched as it is wins. Thinking signed under a lined-up head is recorded under a tag of that head.
 7. A compaction never drops the stack the conversation was last answered under (`<store>/calibration.json` keeps that

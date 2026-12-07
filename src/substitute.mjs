@@ -332,6 +332,9 @@ const lineDigest = (m) => sha(canon(m)).slice(0, 8);
 function alignedMessages(messages, rule) {
   const a = messages.findIndex((m) => m?.role === 'assistant');
   if (a < 1 || a === rule.keepHead) return null;
+  // another first message: not this rule's conversation (checked by its stored digest before any hashing)
+  const digests0 = typeof rule.prefixDigests === 'string' ? rule.prefixDigests : null;
+  if (digests0 && digests0.slice(0, 8) !== lineDigest(messages[0])) return null;
   const d = a - rule.keepHead;
   const head = messages.slice(1, a);
   if (d > 0) {
@@ -403,7 +406,7 @@ export function alignedMatch(messages, rule, exactMedia = false) {
 // history (`mediaConflict`) leaves the choice to iteration order: no rule is returned and `onAmbiguous(best, rival)` is
 // called. A rule whose media no longer match never conflicts (it does not match), so surviving media still decide.
 // `align`: a rule that misses only because the request's head holds more or fewer effort messages matches through
-// its view in the request's positions (`alignedMatch`); only for the conversation's own rules.
+// its view in the request's positions (`alignedMatch`); never under the shared `default-` key.
 export function matchRule(messages, rules, { exactMedia = false, onAmbiguous = null, align = false } = {}) {
   let best = null;
   const hits = [];

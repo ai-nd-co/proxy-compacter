@@ -891,16 +891,25 @@ const IDLE_SEEN_KEEP_MS = 30 * 86_400_000;  // entries older than this are dropp
 export const CALIBRATION_FILE = 'calibration.json';
 const CALIBRATION_WRITE_MS = 60_000;          // written at most once a minute, unless the applied rule changed
 const CALIBRATION_KEEP_MS = 30 * 86_400_000;  // entries older than this are dropped when the file is written
+const HELD_RECHECK_MS = 60_000;               // an answer under a rule that does not carry the stack: rechecked after
 // The rules of one stack share their compaction times: each new rule's `compactedAt` is its predecessor's plus its
-// own, and it records its predecessor (`made.from`, ruleId). So `rule` carries the stack of `ref` when it is `ref`, was
-// made from it, or its list of times starts with all of `ref`'s.
+// own, and it records its predecessor (`made.from`, ruleId). So `rule` carries the stack of `ref` when it is `ref`, its
+// list of times starts with all of `ref`'s, or `ref` is among its predecessors (`byId` looks a stored rule up by id).
 const lineage = (r) => (Array.isArray(r?.compactedAt) && r.compactedAt.length ? r.compactedAt : (r?.made?.at ? [r.made.at] : []));
-export function carriesStack(rule, ref) {
+export function carriesStack(rule, ref, byId = () => null) {
   if (!rule || !ref) return false;
   const id = ruleId(ref);
-  if (ruleId(rule) === id || rule.made?.from === id) return true;
-  const a = lineage(rule), b = lineage(ref);
-  return b.length > 0 && a.length > b.length && b.every((t, i) => a[i] === t);
+  const b = lineage(ref);
+  const seen = new Set();
+  for (let r = rule; r && seen.size < 256; r = typeof r.made?.from === 'string' ? byId(r.made.from) : null) {
+    const rid = ruleId(r);
+    if (seen.has(rid)) break;
+    seen.add(rid);
+    if (rid === id || r.made?.from === id) return true;
+    const a = lineage(r);
+    if (b.length > 0 && a.length > b.length && b.every((t, i) => a[i] === t)) return true;
+  }
+  return false;
 }
 // Whether `messages` still hold the history `ref` replaced: its last few prefix messages (by the per-message digests it
 // stored) follow one another in the request, at any position after messages[0] (the head may have moved). A request
@@ -1116,9 +1125,11 @@ export class RuleStore {
     const sessions = [session, ...others];
     let best = null;
     for (const s of sessions) {
+      // lined up in every conversation (a fork borrows another's rule), never under the shared `default-` key
       const r = matchRule(messages, this.rules(s), { exactMedia: s !== session || s.startsWith('default-'), onAmbiguous: (a, b) => this.noteAmbiguous(s, a, b),
-        align: s === session && !s.startsWith('default-') });
-      if (r && (!best || r.prefixLen > best.rule.prefixLen)) best = { session: s, rule: r };
+        align: !s.startsWith('default-') && !session.startsWith('default-') });
+      // at the same cut a rule matched as it is wins over one lined up
+      if (r && (!best || r.prefixLen > best.rule.prefixLen || (r.prefixLen === best.rule.prefixLen && best.rule.aligned && !r.aligned))) best = { session: s, rule: r };
     }
     if (best?.rule.aligned && !(this.notedAligned ??= new WeakSet()).has(best.rule)) {
       this.notedAligned.add(best.rule);
@@ -1631,14 +1642,21 @@ export class Trigger {
     // A late answer to an older request must not overwrite the calibration from a newer one.
     if (fwdEst > 0 && total > 0 && (!prior || requestAt >= prior.at)) s.scale = Math.min(4, Math.max(1, total / fwdEst));
     // the stack to carry on: a request forwarded under no rule (a miss) does not clear it, and one answered under a rule
-    // that does not carry it (an older rule of the stack) replaces it only once the request no longer holds its history
-    if (total > 0 && typeof appliedHash === 'string' && (!prior || requestAt >= prior.at) && appliedHash !== s.applied) {
+    // that does not carry it (an older rule of the stack) replaces it only once the request no longer holds its history.
+    // In any order of answers: a late answer under a newer rule of the stack still advances it. A held decision is
+    // checked again at most once a minute (each check reads the request).
+    if (total > 0 && typeof appliedHash === 'string' && appliedHash !== s.applied
+      && !(s.held?.id === appliedHash && s.held.from === s.applied && Date.now() - s.held.at < HELD_RECHECK_MS)) {
       const old = s.applied ? this.appliedRule(session) : null;
       const now = old ? this.ruleById(session, appliedHash) : null;
-      if (!old || (now && carriesStack(now, old)) || !Array.isArray(body?.messages) || !holdsHistoryOf(body.messages, old)) s.applied = appliedHash;
-      else if (!(this.notedHeld ??= new Set()).has(`${session}:${appliedHash}`)) {
-        this.notedHeld.add(`${session}:${appliedHash}`);
-        this.log(`[compact] ${session}: answered under a rule (hash=${appliedHash.slice(0, 12)}) that does not carry the stack it was forwarded under before (prefixLen=${old.prefixLen} hash=${old.prefixHash.slice(0, 12)}); that stack stays the one to carry`);
+      if (!old || (now && carriesStack(now, old, (id) => this.ruleById(session, id))) || !Array.isArray(body?.messages) || !holdsHistoryOf(body.messages, old)) {
+        s.applied = appliedHash; s.held = null;
+      } else {
+        s.held = { id: appliedHash, from: s.applied, at: Date.now() };
+        if (!(this.notedHeld ??= new Set()).has(`${session}:${appliedHash}`)) {
+          this.notedHeld.add(`${session}:${appliedHash}`);
+          this.log(`[compact] ${session}: answered under a rule (hash=${appliedHash.slice(0, 12)}) that does not carry the stack it was forwarded under before (prefixLen=${old.prefixLen} hash=${old.prefixHash.slice(0, 12)}); that stack stays the one to carry`);
+        }
       }
     }
     // only for a conversation forwarded under a rule: one that never was is small, and needs no state across restarts
@@ -1851,7 +1869,7 @@ export class Trigger {
     // 19 blocks replaced by 1). The previous rule is kept and nothing is compacted; a conversation rewound to before
     // that rule's cut compacts as usual.
     const ref = this.appliedRule(session);
-    if (ref && !carriesStack(prev, ref) && holdsHistoryOf(M, ref)) {
+    if (ref && !carriesStack(prev, ref, (id) => this.ruleById(session, id)) && holdsHistoryOf(M, ref)) {
       this.log(`ALARM [compact] ${session}: not compacting: the stack this conversation was forwarded under (prefixLen=${ref.prefixLen} hash=${ref.prefixHash.slice(0, 12)}, ${ref.blocks?.length ?? 0} block(s)) ${prev ? `is not carried by the rule that matches now (prefixLen=${prev.prefixLen} hash=${prev.prefixHash.slice(0, 12)})` : 'matches no longer, and no rule matches'}, while the request still holds its history; a new rule would drop it`);
       this.st(session).nextTryAt = Date.now() + this.retryMs;
       return null;
