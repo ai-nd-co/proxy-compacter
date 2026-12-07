@@ -945,6 +945,10 @@ const mergeSkills = (list) => {
   return [...last.values()].sort((a, b) => a - b).map((i) => ({ name: list[i].name, text: list[i].text }));
 };
 
+// Every skill a stored rule replays: its carried list, then the skills its blocks keep (as mergeSkills orders them).
+const ruleSkills = (r) => mergeSkills([...(Array.isArray(r?.skills) ? r.skills : []), ...(Array.isArray(r?.blocks) ? r.blocks : [])
+  .flatMap((b) => (b?.items || []).filter((it) => it?.kind === 'skill').map((it) => ({ name: validSkillName(it.name) ? it.name : null, text: it.text })))]);
+
 // The open items (layout 3) the newest block that has a list carries: a work summary with an `open` array of strings
 // whose text is still exactly what the list renders to (the compactor's renderOpenItems; a version without the feature
 // may have rewritten the text, and then the item is no list). [] when no block has one. Never fatal.
@@ -1477,6 +1481,21 @@ export class Trigger {
     const n = this.graftPending().length;
     this.log(n ? `graft: ${n} session(s) still pending` : 'graft: list empty');
   }
+  // The skills of the rule a session's stack was grafted from (graft-done.json, status grafted), read once per process;
+  // [] when there is none or it cannot be read (the graft source is read, never written).
+  graftedSkills(session) {
+    if (!this.store?.dir) return [];
+    const sid = session.replace(/-[0-9a-f]{10}$/, '');
+    const entry = (this.graftDone ??= this.readGraftDone())?.[sid];
+    if (!entry || entry.status !== 'grafted' || typeof entry.from !== 'string') return [];
+    const cache = (this.graftSkillCache ??= new Map());
+    if (!cache.has(entry.from)) {
+      let list = [];
+      try { list = ruleSkills(JSON.parse(fs.readFileSync(entry.from, 'utf8'))); } catch (e) { this.log(`graft: ${sid.slice(0, 8)}: skills of ${entry.from} not read (${e.code || e.message})`); }
+      cache.set(entry.from, list);
+    }
+    return cache.get(entry.from);
+  }
   // Recorded in memory first (never twice in this process), then in the state file (tmp + rename).
   markGraft(sid, entry) {
     this.graftDone[sid] = entry;
@@ -1577,7 +1596,7 @@ export class Trigger {
     }
     claim.sid = sid;
     this.grafting.add(sid);
-    return { sid, file, blocks: r.blocks };
+    return { sid, file, blocks: r.blocks, skills: ruleSkills(r) };
   }
   st(session) {
     if (!this.state.has(session)) {
@@ -2182,7 +2201,10 @@ export class Trigger {
     const picks = Array.isArray(result.files) ? result.files : null;
     // Skills to replay as Skill calls: those the previous rule carried, then those the blocks keep (latest copy of each
     // skill wins). Carried on their own, so a stack turned into opaque text never loses them.
-    const skills = mergeSkills([...(prev?.skills || []), ...blocks.flatMap((b) => (b?.items || []).filter((it) => it?.kind === 'skill')
+    // A grafted stack also carries the skills of the rule it was grafted from, oldest first so any newer copy wins: the
+    // graft brought that rule's blocks back but, before 2026-12-08, not its skills (eld-support lost four that way).
+    const graftSkills = graft ? graft.skills : blocks.some(isGrafted) ? this.graftedSkills(session) : [];
+    const skills = mergeSkills([...graftSkills, ...(prev?.skills || []), ...blocks.flatMap((b) => (b?.items || []).filter((it) => it?.kind === 'skill')
       .map((it) => ({ name: validSkillName(it.name) ? it.name : null, text: it.text })))]);
     // Pins: dead carried pins dropped, copies of one role file collapsed to one, the role file found by
     // hub name when none is pinned, and each role file replayed with its shared base and read-first files

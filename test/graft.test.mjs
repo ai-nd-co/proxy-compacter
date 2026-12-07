@@ -103,8 +103,8 @@ test('graft: the first compaction of the continued conversation takes the old bl
   assert.ok(r.summary.includes('grafted="1"'));
   validateBlocks(r.blocks);
   assert.equal(r.summary, `${r.header}\n\n${renderStack(r.blocks)}`);
-  // not copied: the old skill and pin
-  assert.equal(r.skills, undefined);
+  // the old skill comes back as a carried skill (2026-12-08: the graft had dropped four of eld-support's); the old pin does not
+  assert.deepEqual(r.skills, [{ name: 'old-skill', text: 'Base directory for this skill: /x/.claude/skills/old-skill\n\nold rules' }]);
   assert.equal(r.pinned, undefined);
   assert.deepEqual(r.made.graft, { from: file, parts: n });
   // the state file, the log lines
@@ -588,4 +588,28 @@ test('graft: a trimmed key recognised as main stays main when its graft had to w
   p.t.onRequest(k2, later);
   const r2 = await p.t.onUsage(k2, { cache_read_input_tokens: 1e6 }, later);
   assert.ok(r2 && r2.blocks.some(isGrafted), logs.join('\n'));
+});
+
+test('graft: a stack grafted before skills were carried gets the source rule\'s skills at its next compaction, graft env unset', async () => {
+  const dir = tmp();
+  const { file } = await oldHistory(dir);
+  const p = proxy(dir, { answers: [NEW_D, NOTHING], graft: new Map([[SID, file]]) });
+  const cur = conv(SID, CONTINUED, 'n');
+  const r = await p.round(cur, 30);
+  assert.ok(r);
+  // as the code before 2026-12-08 stored it: no skills
+  const stored = readRule(r._file);
+  delete stored.skills;
+  fs.writeFileSync(r._file, JSON.stringify(stored));
+  // a new process with no graft list (the live env after the graft finished)
+  const logs = [];
+  const q = proxy(dir, { answers: [NOTHING], logs });
+  const r2 = await q.round(cur, 90);
+  assert.ok(r2, logs.join('\n'));
+  assert.deepEqual(r2.skills?.map((k) => k.name), ['old-skill']);
+  // a conversation of another session is not given them
+  const other = conv('99999999-2222-4333-8444-555555555555', 'opening: another track', 'x');
+  const r3 = await q.round(other, 30);
+  assert.ok(r3);
+  assert.equal(r3.skills, undefined);
 });
