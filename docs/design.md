@@ -577,9 +577,12 @@ the workspace that has the hub hook) takes it from its first user message when t
 Each skill the rule replays adds the files its first 80 lines say to read first, after every role file's own files:
 the role-file cue, plus "before" anywhere in the sentence ("Before sending any message, read `docs/people.md`") and
 "open" or "load" for "read"; the verb must be an instruction (at the start of a sentence or clause, or after "must",
-"always", "then" and the like), and "; " ends a sentence. A relative path resolves against the workspace holding the
-skill's `.claude/skills` (a skill in the home `~/.claude` has none), a bare name missing there against the skill's own
-directory; the guards, the per-file cap and the total cap are those of a role's read-first files, and these files
+"always", "then" and the like), and "; " ends a sentence. Only the paths after the verb count ("Before editing `a`,
+read `b`" names `b`), and an instruction ending in ":" takes the list items right under it. A relative path resolves
+against the workspace holding the skill's `.claude/skills` (a skill in the home `~/.claude` has none), a bare name
+missing there against the skill's own directory; the guards, the per-file cap and the total cap are those of a role's
+read-first files (the `.claude/skills` exception only under a pinned role file's workspace or a named root, never
+because the skill's text names a directory), and these files
 share a 60k-character budget of their own. A file already pinned is not repeated. They are derived from the skill's
 text at each compaction (`skill read-first: <skill> -> <path> (<chars> chars)` in the log), so they last as long as
 the skill is replayed. All of these are off without `COMPACT_PIN`.

@@ -568,7 +568,7 @@ const readFirstCue = (s) => {
   return i >= 0 && (/\bread\s+in\s+this\s+order\b/i.test(s) || /\b(?:first|before)\b/i.test(s.slice(i)));
 };
 // Sentences of `text`: ended by ". ", "! ", "? " outside backticks, a blank line, or a new list item, heading or table row
-// (`clauses`: by "; " too).
+// (`clauses`: by "; " too, and never by the "1." of a numbered list item).
 function sentences(text, clauses = false) {
   const out = [];
   let start = 0, tick = false;
@@ -580,12 +580,16 @@ function sentences(text, clauses = false) {
       if (/^\n[ \t]*(?:\n|[-*+][ \t]|#{1,6}[ \t]|\||\d+[.)][ \t])/.test(text.slice(i, i + 12))) { out.push(text.slice(start, i)); start = i + 1; }
       continue;
     }
-    if (!tick && (ch === '.' || ch === '!' || ch === '?' || (clauses && ch === ';')) && (i + 1 === text.length || /\s/.test(text[i + 1]))) { out.push(text.slice(start, i + 1)); start = i + 1; }
+    if (!tick && (ch === '.' || ch === '!' || ch === '?' || (clauses && ch === ';')) && (i + 1 === text.length || /\s/.test(text[i + 1]))
+      // (`clauses`) the "1." of a numbered list item does not end its sentence
+      && !(clauses && ch === '.' && /^\s*\d{1,3}$/.test(text.slice(start, i)))) { out.push(text.slice(start, i + 1)); start = i + 1; }
   }
   if (start < text.length) out.push(text.slice(start));
   return out;
 }
-export function readFirstNames(roleText, { lines = READ_FIRST_LINES, cue = readFirstCue, clauses = false } = {}) {
+// `after` (skills): `cue` returns the index of the instruction's verb (-1: none) and only the paths after it count
+// ("Before editing `a`, read `b`" names `b`); a cue sentence ending in ":" takes the list items right after it too.
+export function readFirstNames(roleText, { lines = READ_FIRST_LINES, cue = readFirstCue, clauses = false, after = false } = {}) {
   let fence = null;
   // a fenced block's lines become blank lines: no instruction inside, and a sentence never runs across it
   const head = String(roleText).split(/\r?\n/).slice(0, lines).map((l) => {
@@ -595,9 +599,19 @@ export function readFirstNames(roleText, { lines = READ_FIRST_LINES, cue = readF
     return fence ? '' : l;
   }).join('\n');
   const out = [];
+  let list = false;
   for (const s of sentences(head, clauses)) {
-    if (!cue(s.replace(/`[^`\n]*`/g, '``'))) continue;
+    let from = 0;
+    if (after) {
+      // backticked text blanked out, same length: the verb's index is an index into `s`
+      const at = list && /^\s*(?:[-*+]|\d+[.)])[ \t]/.test(s) ? 0 : cue(s.replace(/`[^`\n]*`/g, (q) => `\`${' '.repeat(q.length - 2)}\``));
+      if (!s.trim()) continue;
+      list = at >= 0 && /:[\s*_]*$/.test(s) ? true : list && at === 0 && /^\s*(?:[-*+]|\d+[.)])[ \t]/.test(s);
+      if (at < 0) continue;
+      from = at;
+    } else if (!cue(s.replace(/`[^`\n]*`/g, '``'))) continue;
     for (const m of s.matchAll(/`([^`\n]+)`/g)) {
+      if (m.index < from) continue;
       const raw = m[1].trim();
       if (!PATH_LIKE.test(raw)) continue;
       const ws = /(?:^|[^\w-])([A-Za-z0-9][\w-]*)\s+workspace(?:'s)?\s*\**\s*$/i.exec(s.slice(Math.max(0, m.index - 200), m.index));
@@ -639,8 +653,8 @@ export function readFirstSkill(p, roots) {
 }
 // The roots a read-first name written in a file of the workspace `root` resolves against: `root` itself, and the
 // roots a skill file may sit under, as written (for the name) and resolved (for the real path).
-const readFirstWhere = (root, roots) => {
-  const written = [root, ...Object.values(roots)].filter((d) => typeof d === 'string' && path.isAbsolute(d) && !secretPath(d) && !secretPath(d + path.sep));
+const readFirstWhere = (root, roots, extra = []) => {
+  const written = [root, ...extra, ...Object.values(roots)].filter((d) => typeof d === 'string' && path.isAbsolute(d) && !secretPath(d) && !secretPath(d + path.sep));
   const realRoots = written.map(realOf).filter(Boolean);
   return { root, realRoots, skillRoots: [...written, ...realRoots] };
 };
@@ -713,7 +727,7 @@ export function expandPinned(pinned, { pin, roots = {}, exclude = [], log = () =
 // root `x`, whose ... FIRST section" is not). A relative path
 // resolves against the skill's workspace (the directory holding its `.claude/skills`; none for the home `.claude`), a
 // bare name missing there against the skill's own directory; the guards are those of a role's read-first files
-// (resolveReadFirst). Not listed again: a file already in `files` (pinned, or read first by a role), the skill's own
+// (resolveReadFirst), the `.claude/skills` exception only under `workspaces` (the pinned role files') and named roots. Not listed again: a file already in `files` (pinned, or read first by a role), the skill's own
 // SKILL.md, another copy of a pinned role file, a pin collapsed away (`exclude`). Derived from the skills' text at each
 // compaction, never stored: a skill no longer replayed takes its files with it. Returns { files, from, skills }: `from`
 // maps each file to the skill that named it first; `skills` the files capturePinned may open despite the `.claude` rule.
@@ -722,12 +736,18 @@ export const SKILL_READ_FIRST_LINES = 80, SKILL_READ_FIRST_CHARS = 60_000;
 // bracket) or follows a word that makes it one ("must read", "always read", "you read", "to read", "then read")
 const SKILL_VERB = /\b(?:read|open|load)\b/gi;
 const IMPERATIVE_BEFORE = /(?:^[\s>|#*_-]*(?:\d+[.)])?|[,:;(\u2014\u2013]|\s-|\*\*|\b(?:must|should|always|then|first|please|to|and|also|you|now))[\s*_]*$/i;
+// linear: "before" and the last "first" are found once, each verb looks back at most 40 characters
 const skillReadFirstCue = (s) => {
+  const before = /\bbefore\b/i.test(s);
+  let lastFirst = -1;
+  for (const m of s.matchAll(/\bfirst\b/gi)) lastFirst = m.index;
+  const order = /\s+in\s+this\s+order\b/iy;
   for (const m of s.matchAll(SKILL_VERB)) {
     if (!IMPERATIVE_BEFORE.test(s.slice(Math.max(0, m.index - 40), m.index))) continue;
-    if (/^\s+in\s+this\s+order\b/i.test(s.slice(m.index + m[0].length)) || /\bbefore\b/i.test(s) || /\bfirst\b/i.test(s.slice(m.index))) return true;
+    order.lastIndex = m.index + m[0].length;
+    if (before || lastFirst > m.index || order.test(s)) return m.index;
   }
-  return false;
+  return -1;
 };
 // the workspace of a skill in `<ws>/.claude/skills/<name>` (null: another shape, or the home directory's own skills)
 const skillWorkspaceOf = (dir) => {
@@ -736,24 +756,27 @@ const skillWorkspaceOf = (dir) => {
   const ws = up(dir, 3), home = os.homedir();
   return ws === home || ws === realOf(home) ? null : ws;
 };
-export function expandSkillReadFirst(skills, { pin = null, roots = {}, files = [], exclude = [], log = () => {}, readRoots = null } = {}) {
+export function expandSkillReadFirst(skills, { pin = null, roots = {}, files = [], exclude = [], log = () => {}, readRoots = null, workspaces = [] } = {}) {
   const said = new Set();
   const note = (m) => { if (!said.has(m)) { said.add(m); log(m); } };
   const out = [], from = new Map(), exempt = [];
+  // the `.claude/skills` exception (readFirstSkill) only under the pinned role files' workspaces and the named roots:
+  // the skill's base directory is text from the conversation, so it can never grant it
+  const { realRoots, skillRoots } = readFirstWhere(null, roots, workspaces);
   for (const k of Array.isArray(skills) ? skills : []) {
     if (!validSkill(k)) continue;
     const dir = skillDir(k.text);
     if (!path.isAbsolute(dir) || !listablePath(dir)) continue;
     const name = validSkillName(k.name) ? k.name : path.basename(dir);
-    const where = readFirstWhere(skillWorkspaceOf(path.normalize(dir)), roots);
+    const where = { root: skillWorkspaceOf(path.normalize(dir)), realRoots, skillRoots };
     const own = realOf(path.join(dir, 'SKILL.md'));
-    for (const n of readFirstNames(k.text, { lines: SKILL_READ_FIRST_LINES, cue: skillReadFirstCue, clauses: true })) {
+    for (const n of readFirstNames(k.text, { lines: SKILL_READ_FIRST_LINES, cue: skillReadFirstCue, clauses: true, after: true })) {
       const got = resolveReadFirst(n, { ...where, near: path.normalize(dir), roots, readRoots, label: 'skill read-first', from: `skill ${name}`, note });
       if (!got) continue;
       const { real, skill } = got;
       if (real === own) continue;   // the skill itself, replayed as the skill
       if (files.includes(real) || out.includes(real)) { if (files.includes(real)) note(`skill read-first: ${name} -> ${real} (already pinned)`); continue; }
-      const twin = pin instanceof RegExp && pin.test(real) && isRoleFile(real) && files.find((q) => q !== real && isRoleFile(q) && pin.test(q) && path.basename(q) === path.basename(real));
+      const twin = pin instanceof RegExp && pin.test(real) && isRoleFile(real) && files.find((q) => q !== real && isRoleFile(q) && pin.test(q) && path.basename(q) === path.basename(real) && isLivePin(q));
       if (twin) { note(`skill read-first collapsed: ${real} -> ${twin} (from skill ${name})`); continue; }
       if (exclude.includes(real)) { note(`skill read-first collapsed: ${real} (a pin collapsed away, from skill ${name})`); continue; }
       out.push(real);
@@ -2124,7 +2147,8 @@ export class Trigger {
     if (this.pin && !pinned.some(isRoleFile)) pinned = collapsePins([...pinned, ...roleByHubName(body, { roleDir: this.roleDir, pin: this.pin, log: logPin, readRoots: this.readRoots })], { ...collapse, limit: PIN_PATHS });
     const plan = this.pin ? expandPinned(pinned, { pin: this.pin, roots: this.roots, exclude: collapse.dropped, log: logPin, readRoots: this.readRoots }) : { files: pinned, roles: pinned, skills: [] };
     // after the role files: the files the replayed skills say to read first (their own budget)
-    const sk = this.pin ? expandSkillReadFirst(skills, { pin: this.pin, roots: this.roots, files: plan.files, exclude: [...collapse.dropped, ...(plan.twins || [])], log: logPin, readRoots: this.readRoots }) : null;
+    const sk = this.pin ? expandSkillReadFirst(skills, { pin: this.pin, roots: this.roots, files: plan.files, exclude: [...collapse.dropped, ...(plan.twins || [])], log: logPin, readRoots: this.readRoots,
+      workspaces: plan.roles.map(workspaceOf).filter(Boolean) }) : null;
     const pinFiles = sk ? [...plan.files, ...sk.files] : plan.files;
     const pinSkipped = [];
     const pinReads = capturePinned(pinFiles, { skipped: pinSkipped, first: plan.roles, bases: plan.bases, readFirst: plan.readFirst, max: PIN_MAX, skills: sk ? [...plan.skills, ...sk.skills] : plan.skills, readRoots: this.readRoots, ...(sk ? { skillReadFirst: sk.files } : {}) });

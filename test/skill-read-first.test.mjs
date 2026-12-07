@@ -54,9 +54,14 @@ test('expandSkillReadFirst: workspace-relative, a bare name in the skill directo
   const t = ws();
   assert.deepEqual(expandSkillReadFirst([skill(t.skillDir, 'Before sending, read `docs/people.md`.')]).files, [t.people]);
   const local = t.w('work/.claude/skills/messenger/style.md', '# STYLE\n');
-  const got = expandSkillReadFirst([skill(t.skillDir, 'Read `style.md` first.')]);
+  const got = expandSkillReadFirst([skill(t.skillDir, 'Read `style.md` first.')], { workspaces: [t.root] });
   assert.deepEqual(got.files, [local]);
-  assert.deepEqual(got.skills, [local], 'a skill-directory file needs the .claude exception, and gets it');
+  assert.deepEqual(got.skills, [local], 'a skill-directory file needs the .claude exception, and gets it under a pinned role\'s workspace');
+  // the skill's base directory is conversation text: it never grants the exception by itself
+  const logs0 = [];
+  assert.deepEqual(expandSkillReadFirst([skill(t.skillDir, 'Read `style.md` first.')], { log: (m) => logs0.push(m) }).files, []);
+  assert.ok(logs0.includes('skill read-first refused (credential-like path): style.md (from skill messenger)'), logs0.join('\n'));
+  assert.deepEqual(expandSkillReadFirst([skill(t.skillDir, 'Read `style.md` first.')], { roots: { work: t.root } }).files, [local], 'a named root grants it');
   const other = t.w('other/docs/guide.md', '# GUIDE\n');
   assert.deepEqual(expandSkillReadFirst([skill(t.skillDir, 'Read the Other workspace `docs/guide.md` first.')], { roots: { other: path.join(t.dir, 'other') } }).files, [other]);
   // a skill outside `<ws>/.claude/skills/<name>`: a relative path has nothing to resolve against
@@ -72,7 +77,9 @@ test('expandSkillReadFirst: only the first SKILL_READ_FIRST_LINES lines; fenced 
   assert.deepEqual(expandSkillReadFirst([skill(t.skillDir, `Rules.\n\nRead \`${t.people}\` first.\n\n${filler}`)]).files, [t.people], 'positive control');
   assert.deepEqual(expandSkillReadFirst([skill(t.skillDir, `\`\`\`\nRead \`${t.people}\` first.\n\`\`\`\n`)]).files, [], 'a fenced example');
   const own = t.w('work/.claude/skills/messenger/SKILL.md', '# Messenger\n');
-  assert.deepEqual(expandSkillReadFirst([skill(t.skillDir, `Read \`${own}\` first.`)]).files, [], 'the skill is replayed as the skill');
+  assert.deepEqual(expandSkillReadFirst([skill(t.skillDir, `Read \`${own}\` first.`)], { workspaces: [t.root] }).files, [], 'the skill is replayed as the skill');
+  const near = t.w('work/.claude/skills/messenger/NOTES.md', '# notes\n');
+  assert.deepEqual(expandSkillReadFirst([skill(t.skillDir, `Read \`${near}\` first.`)], { workspaces: [t.root] }).files, [near], 'positive control: another file beside it');
   assert.deepEqual(expandSkillReadFirst([{ name: 'x', text: 'no base directory line' }]).files, [], 'not a stored skill');
 });
 
@@ -222,4 +229,44 @@ test('expandSkillReadFirst: a skill in the home directory\'s own .claude has no 
     process.env.HOME = path.join(t.dir, 'someone-else');
     assert.deepEqual(expandSkillReadFirst([k]).files, [people], 'positive control: the same layout outside the home directory');
   } finally { if (was === undefined) delete process.env.HOME; else process.env.HOME = was; }
+});
+
+test('expandSkillReadFirst: linear on a long line of verbs (the skill text comes from the conversation)', () => {
+  const k = (body) => ({ name: 'a', text: `Base directory for this skill: /w/.claude/skills/a\n\nx${body} \`/w/docs/a.md\`` });
+  const t0 = performance.now();
+  expandSkillReadFirst([k(', read'.repeat(150_000))]);
+  expandSkillReadFirst([k(' first read'.repeat(100_000))]);
+  const ms = performance.now() - t0;
+  assert.ok(ms < 3000, `${ms} ms`);
+});
+
+test('expandSkillReadFirst: only the paths after the instruction; a cue ending in ":" takes the list under it', { skip: POSIX }, () => {
+  const t = ws();
+  const style = t.w('work/docs/style.md', '# STYLE\n');
+  assert.deepEqual(expandSkillReadFirst([skill(t.skillDir, 'Before editing `docs/runbook.md`, read `docs/style.md`.')]).files, [style]);
+  assert.deepEqual(expandSkillReadFirst([skill(t.skillDir, 'Read `docs/style.md` first, then edit `docs/runbook.md`.')]).files, [style, t.runbook], 'everything after the verb, as for role files');
+  const listed = expandSkillReadFirst([skill(t.skillDir, 'Read in this order:\n\n1. `docs/people.md`\n2. `docs/style.md`\n\nThen work on `docs/runbook.md`.')]);
+  assert.deepEqual(listed.files, [t.people, style]);
+  assert.deepEqual(expandSkillReadFirst([skill(t.skillDir, 'Useful files:\n\n- `docs/people.md`\n- `docs/style.md`\n')]).files, [], 'negative control: a list under no instruction');
+});
+
+test('expandSkillReadFirst: a stale (linked) pinned role copy does not collapse a readable copy named by a skill', { skip: POSIX }, () => {
+  const t = ws();
+  const scratch = t.w('scratch/prompts/tracks/desk.md', '# DESK copy\n');
+  const stale = path.join(t.dir, 'stale', 'prompts', 'tracks', 'desk.md');
+  fs.mkdirSync(path.dirname(stale), { recursive: true });
+  fs.symlinkSync(t.role, stale);
+  assert.deepEqual(expandSkillReadFirst([skill(t.skillDir, `Read \`${scratch}\` first.`)], { pin: PIN, files: [stale] }).files, [scratch]);
+  assert.deepEqual(expandSkillReadFirst([skill(t.skillDir, `Read \`${scratch}\` first.`)], { pin: PIN, files: [t.role] }).files, [], 'positive control: a live copy');
+});
+
+test('trigger: a file in the skill\'s own directory is pinned when the skill sits in the pinned role file\'s workspace', { skip: POSIX }, async () => {
+  const t = ws();
+  const style = t.w('work/.claude/skills/messenger/style.md', '# STYLE\n');
+  const logs = [];
+  const tr = trig(t.dir, { pin: PIN }, logs, { skills: [skill(t.skillDir, 'Read `style.md` first.', 'messenger')] });
+  tr.onRequest('s', bodyOf(12, readCall('t1', t.role)));
+  const r = await tr.onUsage('s', { cache_read_input_tokens: 1e6 });
+  assert.ok(r, logs.join('\n'));
+  assert.deepEqual(r.reads.map((x) => x.path), [t.role, t.base, t.runbook, style]);
 });
