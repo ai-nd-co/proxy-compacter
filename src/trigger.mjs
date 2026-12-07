@@ -885,9 +885,10 @@ export const GRAFT_DONE_FILE = 'graft-done.json';
 export const IDLE_SEEN_FILE = 'idle-seen.json';
 const IDLE_SEEN_WRITE_MS = 60_000;          // a key's persisted time is refreshed at most once a minute
 const IDLE_SEEN_KEEP_MS = 30 * 86_400_000;  // entries older than this are dropped when the file is written
-// Per conversation key, what a restart must not forget: the usage calibration of the estimate (`scale`) and the rule
-// its last answered request was forwarded under (`applied`, ruleIdOf; the stack a new rule has to carry on).
-// { <key>: { scale, applied, at } }.
+// Per conversation key, what a restart must not forget: the usage calibration of the estimate (`scale`), the rule
+// its last answered request was forwarded under (`applied`, ruleIdOf; the stack a new rule has to carry on) and, with
+// idle-wake compaction on, the real context of that answer (`usage`: total tokens, the rule it was forwarded under,
+// request time), which sizes the first request after a restart. { <key>: { scale, applied, at, usage? } }.
 export const CALIBRATION_FILE = 'calibration.json';
 const CALIBRATION_WRITE_MS = 60_000;          // written at most once a minute, unless the applied rule changed
 const CALIBRATION_KEEP_MS = 30 * 86_400_000;  // entries older than this are dropped when the file is written
@@ -1457,6 +1458,7 @@ export class Trigger {
       // a restart keeps the calibration and the stack to carry on (CALIBRATION_FILE)
       const saved = this.calibration().get(session);
       this.state.set(session, { session, lock: null, lastBody: null, nextTryAt: 0, scale: saved?.scale ?? 1, applied: saved?.applied ?? null });
+      if (saved?.usage) this.state.get(session).usageSample = { ...saved.usage };
     }
     return this.state.get(session);
   }
@@ -1475,21 +1477,29 @@ export class Trigger {
         if (k === '__proto__' || !v || typeof v !== 'object') continue;
         const scale = Number.isFinite(v.scale) && v.scale >= 1 && v.scale <= 4 ? v.scale : 1;
         const applied = typeof v.applied === 'string' && /^[0-9a-f]{64}$/.test(v.applied) ? v.applied : null;
-        this.calib.set(k, { scale, applied, at: Number.isFinite(v.at) ? v.at : 0 });
+        const u = v.usage, rule = u?.appliedHash;
+        const usage = u && typeof u === 'object' && Number.isFinite(u.total) && u.total > 0 && Number.isFinite(u.at) && u.at > 0
+          && (rule === null || (typeof rule === 'string' && /^[0-9a-f]{64}$/.test(rule))) ? { at: u.at, total: u.total, appliedHash: rule } : null;
+        this.calib.set(k, { scale, applied, at: Number.isFinite(v.at) ? v.at : 0, ...(usage ? { usage } : {}) });
       }
     } catch (e) {
       if (e.code !== 'ENOENT') this.log(`ALARM calibration: ${file} unreadable (${e.message}); estimates start unscaled and no applied rule is known`);
     }
     return this.calib;
   }
-  // Records a conversation's calibration and applied rule; written at once when the applied rule changed, otherwise at
-  // most once a minute.
-  saveCalibration(session, { scale, applied }, at = Date.now()) {
+  // Records a conversation's calibration, applied rule and (`usage`, optional) last real context; written at once when
+  // the applied rule changed, otherwise at most once a minute (flush() writes what is still pending at a stop).
+  saveCalibration(session, { scale, applied, usage = null }, at = Date.now()) {
     const m = this.calibration(), old = m.get(session);
-    m.set(session, { scale, applied, at });
+    m.set(session, { scale, applied, at, ...(usage ? { usage: { ...usage } } : {}) });
+    this.calibDirty = true;
     // a failed write is tried again on the next answer
     const urgent = (old?.applied ?? null) !== applied || this.calibFailed;
     if (!urgent && at - (this.calibWrittenAt ?? 0) < CALIBRATION_WRITE_MS) return;
+    this.writeCalibration(at);
+  }
+  writeCalibration(at = Date.now()) {
+    const m = this.calibration();
     this.calibWrittenAt = at;
     if (!this.store?.dir) return;
     for (const [k, v] of m) if (at - v.at > CALIBRATION_KEEP_MS) m.delete(k);
@@ -1497,7 +1507,7 @@ export class Trigger {
     try {
       fs.mkdirSync(this.store.dir, { recursive: true, mode: 0o700 });
       writeFileAtomic(file, JSON.stringify(Object.fromEntries(m)));
-      this.calibFailed = false;
+      this.calibFailed = false; this.calibDirty = false;
     } catch (e) { this.calibFailed = true; this.log(`calibration: ${file} not written (${e.message}); tried again on the next answer`); }
   }
   // The rule this conversation's last answered request was forwarded under, as stored, or null.
@@ -1669,12 +1679,20 @@ export class Trigger {
         }
       }
     }
-    // only for a conversation forwarded under a rule: one that never was is small, and needs no state across restarts
-    if (total > 0 && s.applied) this.saveCalibration(session, { scale: s.scale, applied: s.applied });
     let growth = 0;
     if (total > 0 && (!prior || requestAt > prior.at)) {
       if (prior && prior.appliedHash === appliedHash) growth = Math.max(0, (total - prior.total) / (requestAt - prior.at));
       s.usageSample = { at: requestAt, total, appliedHash };
+    }
+    // For a conversation forwarded under a rule. With idle-wake compaction on, also for one never forwarded under a
+    // rule once it is at least half the idle-wake threshold (and from then on): the first request after a restart is
+    // sized by this real context, not by the estimate (which runs ~1.5x low on real conversations), so a conversation
+    // that never reached the compaction trigger is still found big enough to compact on its idle wake.
+    const keep = s.applied || (this.idleMinTokens > 0 && (total * 2 >= this.idleMinTokens || this.calibration().has(session)));
+    if (total > 0 && keep) {
+      const u = s.usageSample;
+      const usage = this.idleMinTokens > 0 && u && (u.appliedHash === null || typeof u.appliedHash === 'string') ? u : null;
+      this.saveCalibration(session, { scale: s.scale, applied: s.applied, usage });
     }
     const duration = s.compactionMs ?? lastCompactionMs;
     // Start early enough to finish before the hard cap at the observed growth rate, but never below the floor and
@@ -1772,12 +1790,26 @@ export class Trigger {
     return prev == null ? null : Math.max(0, at - prev);
   }
   // A request of `session` goes upstream now (its cache is written): the last-seen time, persisted at most once a
-  // minute per key.
+  // minute per key (flush() writes the newer one at a stop).
   seenSent(session, at = Date.now()) {
     if (!this.idleMinTokens) return;
     this.idleSeen ??= this.readIdleSeen();
-    this.st(session).lastSeenAt = at;
+    const s = this.st(session);
+    s.lastSeenAt = at; s.sentAt = Math.max(s.sentAt ?? 0, at);
     if (!(at - (this.idleSeen.get(session) ?? 0) < IDLE_SEEN_WRITE_MS)) { this.idleSeen.set(session, at); this.writeIdleSeen(); }
+  }
+
+  // At a graceful stop: writes what the once-a-minute throttles still hold in memory, so the next process sees each
+  // conversation's last send and last real context. Only sends count: an arrival held in an idle wake stays unrecorded.
+  flush() {
+    if (this.idleMinTokens && this.idleSeen && this.store?.dir) {
+      let newer = false;
+      for (const s of this.state.values()) {
+        if (s.sentAt > (this.idleSeen.get(s.session) ?? 0)) { this.idleSeen.set(s.session, s.sentAt); newer = true; }
+      }
+      if (newer) this.writeIdleSeen();
+    }
+    if (this.calibDirty) this.writeCalibration();
   }
 
   // Called for a main-thread request before it is forwarded. Holds it while an idle-wake compaction for its conversation

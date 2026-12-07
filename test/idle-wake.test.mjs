@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { IDLE_SEEN_FILE, RuleStore, Trigger, usesHourCache } from '../src/trigger.mjs';
+import { CALIBRATION_FILE, IDLE_SEEN_FILE, RuleStore, Trigger, usesHourCache } from '../src/trigger.mjs';
 
 const u = (t) => ({ role: 'user', content: [{ type: 'text', text: t }] });
 const a = (t) => ({ role: 'assistant', content: [{ type: 'text', text: t }] });
@@ -160,4 +160,61 @@ test('neither an idle wake nor a request that joins its hold persists its arriva
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { k: T });
   t.seenSent('k', T + 7_300_000);                                    // the request goes out
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { k: T + 7_300_000 });
+});
+
+// A restart between a conversation's last request and its idle wake (live: every missed wake had one). The first
+// request after the restart is sized by the persisted real context of the last answer, not by the estimate alone.
+test('restart between requests: the last real context is persisted for a conversation never forwarded under a rule, and read back', () => {
+  const dir = tmp(), file = path.join(dir, CALIBRATION_FILE);
+  const t = new Trigger({ store: new RuleStore(dir), idleMinTokens: 500_000, log: () => {} });
+  const T = Date.now() - 3_600_000;
+  // under half the threshold, no rule: nothing to keep
+  t.onUsage('small', { input_tokens: 200_000 }, null, 130_000, null, { requestAt: T });
+  assert.ok(!fs.existsSync(file));
+  // a big conversation that never reached the compaction trigger: its real context and calibration are kept
+  t.onUsage('k', { input_tokens: 10_000, cache_read_input_tokens: 660_000 }, null, 450_000, null, { requestAt: T });
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8')).k;
+  assert.deepEqual(saved.usage, { at: T, total: 670_000, appliedHash: null });
+  assert.ok(Math.abs(saved.scale - 670 / 450) < 1e-9);
+  assert.equal(saved.applied, null);
+  // a restarted proxy has it before the conversation's first request
+  const t2 = new Trigger({ store: new RuleStore(dir), idleMinTokens: 500_000, log: () => {} });
+  assert.deepEqual(t2.st('k').usageSample, { at: T, total: 670_000, appliedHash: null });
+  assert.ok(Math.abs(t2.st('k').scale - 670 / 450) < 1e-9);
+  assert.equal(t2.st('small').usageSample, undefined);
+  // negative control: with idle-wake compaction off nothing of a rule-less conversation is kept (as before)
+  const dir2 = tmp();
+  const off = new Trigger({ store: new RuleStore(dir2), log: () => {} });
+  off.onUsage('k', { input_tokens: 670_000 }, null, 450_000, null, { requestAt: T });
+  assert.ok(!fs.existsSync(path.join(dir2, CALIBRATION_FILE)));
+  assert.equal(new Trigger({ store: new RuleStore(dir2), idleMinTokens: 500_000, log: () => {} }).st('k').usageSample, undefined);
+  // a malformed usage record is ignored, the rest of the entry is kept
+  fs.writeFileSync(file, JSON.stringify({ k: { scale: 1.5, applied: null, at: T, usage: { at: T, total: 'x', appliedHash: null } } }));
+  const t3 = new Trigger({ store: new RuleStore(dir), idleMinTokens: 500_000, log: () => {} });
+  assert.equal(t3.st('k').usageSample, undefined);
+  assert.equal(t3.st('k').scale, 1.5);
+});
+
+test('flush at a stop: the last send and the last real context held back by the once-a-minute throttles are written; an arrival is not', () => {
+  const dir = tmp(), seen = path.join(dir, IDLE_SEEN_FILE), calib = path.join(dir, CALIBRATION_FILE);
+  const t = new Trigger({ store: new RuleStore(dir), idleMinTokens: 1000, log: () => {} });
+  const T = Date.now() - 86_400_000;
+  t.touchSeen('k', T); t.seenSent('k', T);
+  t.onUsage('k', { input_tokens: 5000 }, null, 3000, null, { requestAt: T });
+  t.touchSeen('k', T + 20_000); t.seenSent('k', T + 20_000);
+  t.onUsage('k', { input_tokens: 6000 }, null, 3000, null, { requestAt: T + 20_000 });
+  t.touchSeen('k', T + 40_000);                                     // arrived, not sent (held, then the stop)
+  assert.deepEqual(JSON.parse(fs.readFileSync(seen, 'utf8')), { k: T }, 'throttled: the second send is in memory only');
+  assert.equal(JSON.parse(fs.readFileSync(calib, 'utf8')).k.usage.total, 5000, 'throttled: the second answer is in memory only');
+  t.flush();
+  assert.deepEqual(JSON.parse(fs.readFileSync(seen, 'utf8')), { k: T + 20_000 }, 'the last send, not the held arrival');
+  assert.equal(JSON.parse(fs.readFileSync(calib, 'utf8')).k.usage.total, 6000);
+  // a restarted proxy measures the quiet time from the last send
+  const t2 = new Trigger({ store: new RuleStore(dir), idleMinTokens: 1000, log: () => {} });
+  assert.equal(t2.touchSeen('k', T + 20_000 + 7_200_000), 7_200_000);
+  assert.equal(t2.st('k').usageSample.total, 6000);
+  // nothing pending: flush writes nothing
+  const before = fs.statSync(seen).mtimeMs;
+  t2.flush();
+  assert.equal(fs.statSync(seen).mtimeMs, before);
 });

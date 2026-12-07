@@ -43,7 +43,7 @@ function post(port, payload, { abortAfterMs } = {}) {
 }
 
 // Fake upstream: records each request's raw bytes and whether the compactor's mark existed when it arrived; answers
-// with `usageTokens` of input so the proxy knows the conversation's real context.
+// with `usageTokens` of input (or `usageTokens(n)` for the n-th request) so the proxy knows the real context.
 async function upstream(t, mark, usageTokens = 5000) {
   const seen = [];
   const srv = http.createServer((req, res) => {
@@ -51,7 +51,8 @@ async function upstream(t, mark, usageTokens = 5000) {
       const raw = Buffer.concat(chunks).toString('utf8');
       seen.push({ raw, body: JSON.parse(raw), markAtArrival: fs.existsSync(mark), at: Date.now() });
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: usageTokens } }));
+      const tokens = typeof usageTokens === 'function' ? usageTokens(seen.length) : usageTokens;
+      res.end(JSON.stringify({ content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: tokens } }));
     });
   });
   const port = await listen(srv);
@@ -204,7 +205,7 @@ test('restart: a persisted last-seen time keeps idle detection; with no record t
   const b = await proxy(t, up.port, store, env);
   await sleep(1300);
   await post(b.port, body({ turns: 21 }));
-  assert.match(b.log, /idle-wake compaction: iw-1-[0-9a-f]{10} idle 0 min, context \d+ \(estimate\)/, 'after a restart: the calibrated estimate');
+  assert.match(b.log, /idle-wake compaction: iw-1-[0-9a-f]{10} idle 0 min, context 5000 \(usage\)/, 'after a restart: the persisted real context');
   assert.equal(up.seen.at(-1).markAtArrival, true);
   b.proc.kill('SIGTERM'); await b.exited;
   // with no record: the first request after the restart is not idle
@@ -272,4 +273,54 @@ test('an idle wake over the hard cap shares one hold budget with the hard-cap pa
   assert.match(p.log, /idle-wake compaction failed: iw-1-[0-9a-f]{10} after \d+\.\d s \(not done within 1 s\); forwarded uncompacted/);
   assert.ok(waited >= 450, `held for the budget (${waited} ms)`);
   assert.ok(waited < 850, `one 500 ms budget, not two (${waited} ms)`);
+});
+
+// Live: every idle wake missed had a proxy restart between the conversation's previous request and the wake. The real
+// context was in memory only, so the first request after the restart was sized by the estimate, which runs well below
+// it, and a conversation big enough to compact was let through at full size.
+test('restart between requests: the wake is sized by the persisted real context and compacted; without it the estimate misses', async (t) => {
+  const run = async (dropCalibration) => {
+    const dir = tmp(), mark = path.join(dir, 'mark'), store = path.join(dir, 'store');
+    const up = await upstream(t, mark, 50_000);   // the real context: far over the estimate of the request (~3k)
+    const env = { COMPACT_IDLE_MIN_TOKENS: '20000', COMPACT_TEST_DELAY_MS: '10', COMPACT_TEST_MARK: mark };
+    const a = await proxy(t, up.port, store, env);
+    await post(a.port, body({ turns: 20 }));
+    a.proc.kill('SIGTERM'); await a.exited;
+    if (dropCalibration) fs.rmSync(path.join(store, 'calibration.json'));
+    const b = await proxy(t, up.port, store, env);
+    await sleep(1300);                                                   // the wake, quiet longer than COMPACT_IDLE_SECS
+    await post(b.port, body({ turns: 21 }));
+    return { log: b.log, up };
+  };
+  const fixed = await run(false);
+  assert.match(fixed.log, /idle-wake compaction: iw-1-[0-9a-f]{10} idle 0 min, context 50000 \(usage\), threshold 20000/);
+  assert.equal(fixed.up.seen.at(-1).markAtArrival, true, 'compacted before it went out');
+  assert.ok(JSON.stringify(fixed.up.seen.at(-1).body.messages).includes('idle stub:'));
+  // negative control: the same timeline with the persisted context gone sizes the wake by the estimate and misses it
+  const lost = await run(true);
+  assert.ok(!lost.log.includes('idle-wake compaction'), 'estimate under the threshold: not compacted');
+  assert.equal(lost.up.seen.at(-1).markAtArrival, false);
+  assert.ok(!JSON.stringify(lost.up.seen.at(-1).body.messages).includes('idle stub:'));
+});
+
+test('a graceful stop writes the last send and real context held back by the throttles; a hard kill keeps the older ones', async (t) => {
+  const run = async (signal) => {
+    const dir = tmp(), mark = path.join(dir, 'mark'), store = path.join(dir, 'store');
+    const up = await upstream(t, mark, (n) => (n === 1 ? 5000 : 7000));
+    const a = await proxy(t, up.port, store, { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TEST_DELAY_MS: '10', COMPACT_TEST_MARK: mark });
+    await post(a.port, body({ turns: 20 }));
+    await sleep(300);
+    await post(a.port, body({ turns: 21 }));                             // within the minute: kept in memory
+    a.proc.kill(signal); await a.exited;
+    const seen = Object.values(JSON.parse(fs.readFileSync(path.join(store, 'idle-seen.json'), 'utf8')))[0];
+    const calib = Object.values(JSON.parse(fs.readFileSync(path.join(store, 'calibration.json'), 'utf8')))[0];
+    return { seen, total: calib.usage.total, sends: up.seen.map((x) => x.at) };
+  };
+  const term = await run('SIGTERM');
+  assert.equal(term.total, 7000, 'the last real context');
+  assert.ok(term.seen >= term.sends[1] - 1000 && term.seen <= term.sends[1], 'the last send');
+  // negative control: without the stop's flush the files keep the first request's values
+  const kill = await run('SIGKILL');
+  assert.equal(kill.total, 5000);
+  assert.ok(kill.seen < kill.sends[1] - 200);
 });
