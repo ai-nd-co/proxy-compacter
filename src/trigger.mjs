@@ -1660,6 +1660,8 @@ export class Trigger {
       } else {
         // only a decision on the history is remembered; a late answer is decided by its time every time
         s.held = late ? null : { id: appliedHash, from: s.applied, n, at: Date.now() };
+        // a newer request that still holds the stack's history counts as answered under it
+        if (!late) s.appliedAt = Math.max(s.appliedAt ?? 0, requestAt);
         if (!(this.notedHeld ??= new Set()).has(`${session}:${appliedHash}`)) {
           this.notedHeld.add(`${session}:${appliedHash}`);
           this.log(`[compact] ${session}: answered under a rule (hash=${appliedHash.slice(0, 12)}) that does not carry the stack it was forwarded under before (prefixLen=${old.prefixLen} hash=${old.prefixHash.slice(0, 12)}); that stack stays the one to carry`);
@@ -1868,6 +1870,7 @@ export class Trigger {
   async runOnce(session, body, total, blocking, deadline, claim) {
     const M = body.messages;
     let prev = this.store.matchAny(M, session)?.rule || null;
+    const matched = prev;
     // A new rule never drops the stack this conversation was last forwarded under while the request still holds the
     // history that stack replaced: when that rule no longer matches (a request changed in a way no form tolerates)
     // or only an older one does, compacting now would start the stack over from the matched point (live 2026-12-07:
@@ -2075,7 +2078,8 @@ export class Trigger {
     // plus wrappers can come out larger than what it replaces, and a larger request can be the one the API refuses.
     // Both sides as they would be sent, thinking left out of both: a new rule starts with none of the kept tail's
     // thinking recorded, so counting it only on the old side would let any rule look like a saving.
-    const was = estTokensOf(projected(body, prev));
+    // the request as it would be sent now: under the rule that won the match, also when compacting from another
+    const was = matched && matched !== prev ? Math.min(estTokensOf(projected(body, prev)), estTokensOf(projected(body, matched))) : estTokensOf(projected(body, prev));
     let now = estTokensOf(projected(body, rule));
     const limit = was * 1.02 + 200;
     // A graft that would make the request grow is left out this round, and the rule is built as it would have been

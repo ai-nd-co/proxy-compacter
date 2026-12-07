@@ -272,6 +272,12 @@ test('answers arriving out of order: the newest answer under the stack sets its 
   at(30, conversation(41), r2);        // sent at t3, answered first: the stack's newest request
   at(20, m1, r1);                      // sent at t2, a short request under r1: late, not a rewind
   assert.equal(p.t.st(p.key).applied, ruleIdOf(r2));
+  // a newer request answered under r1 that still holds r2's history keeps r2 and counts as its newest answer
+  const m5 = conversation(60);
+  m5[m5.findIndex((x, i) => i > r1.prefixLen && x.role === 'user')] = msg('user', [{ type: 'text', text: 'edited after the first cut' }]);
+  at(36, m5, r1);
+  at(34, m1, r1);                      // sent before that one: late
+  assert.equal(p.t.st(p.key).applied, ruleIdOf(r2));
   // the same short body sent again later (a real rewind): decided again, not from a remembered late answer
   at(40, m1, r1);
   assert.equal(p.t.st(p.key).applied, ruleIdOf(r1));
