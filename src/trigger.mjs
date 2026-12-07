@@ -2100,7 +2100,7 @@ export class Trigger {
     // that rule's cut compacts as usual.
     const ref = this.appliedRule(session);
     const byId = (id) => this.ruleById(session, id);
-    if (ref && !carriesStack(prev, ref, byId)) {
+    if (ref && !carriesStack(prev, ref, byId) && !session.startsWith('default-')) {
       // a longer rule of another conversation won the match, while one of this conversation's own carries the stack
       const own = matchRule(M, this.store.rules(session), { align: true });
       if (own && carriesStack(own, ref, byId)) {
