@@ -1021,6 +1021,8 @@ export function carriesStack(rule, ref, byId = () => null) {
 // Whether `messages` still hold the history `ref` replaced: its last few prefix messages (by the per-message digests it
 // stored) follow one another in the request, at any position after messages[0] (the head may have moved). A request
 // rewound to before `ref`'s cut does not hold them. Without digests this cannot be told, and the answer is yes.
+// tolerantMatch: at most this many prefix messages may differ, none of the rule's last TOLERANT_TAIL
+export const TOLERANT_MAX = 3, TOLERANT_TAIL = 3;
 export function holdsHistoryOf(messages, ref, n = 3) {
   const digests = typeof ref.prefixDigests === 'string' ? ref.prefixDigests : ref.resume2?.digests;
   if (typeof digests !== 'string' || digests.length !== ref.prefixLen * 8) return true;
@@ -1262,6 +1264,12 @@ export class RuleStore {
       // longest wins; on a tie this conversation's own key (scanned first), which holds its own stack
       if (r && (!best || r.prefixLen > best.rule.prefixLen)) best = { session: s, rule: r };
     }
+    // A longer rule of this conversation whose replaced span changed in place (see tolerantMatch).
+    // never under the shared `default-` key: requests without a session id from different conversations share it
+    if (best && best.session === session && !best.rule.aligned && !session.startsWith('default-')) {
+      const t = this.tolerantMatch(messages, session, best.rule);
+      if (t) best = { session, rule: t };
+    }
     if (best?.rule.aligned && !(this.notedAligned ??= new WeakSet()).has(best.rule)) {
       this.notedAligned.add(best.rule);
       const d = best.rule.aligned;
@@ -1291,6 +1299,38 @@ export class RuleStore {
       if (!shorter().length || seen.size >= BACKFILL_TRIES) this.backfilled.add(best.rule);
     }
     return best;
+  }
+  // Tolerant match (live 2026-12-08: after a resume, Claude Code rebuilt one old tool call with the literal text
+  // "\u0020" turned into a space; that one message made the conversation's newest rule miss, an older rule of its stack
+  // matched, and the guard then refused every compaction). `base` matched exactly. A longer rule of this conversation
+  // that carries base's stack is taken when its stored per-message digests differ from the request in 1 to
+  // TOLERANT_MAX assistant messages, every one after base's cut and before the rule's last TOLERANT_TAIL messages, at unchanged
+  // positions (the request has the same messages up to the cut, none added or removed), and the rule replays no media.
+  // Those messages sit inside the span the rule replaces with its summary, so what the model sees is what it saw.
+  // Logged once per rule and process. Never across conversations, never for a lined-up match.
+  tolerantMatch(messages, session, base) {
+    const all = this.rules(session);
+    const byId = (id) => all.find((r) => ruleId(r) === id) || null;
+    let out = null, diff = null;
+    for (const r of all) {
+      if (r === base || r.prefixLen <= base.prefixLen || messages.length <= r.prefixLen || (out && out.prefixLen >= r.prefixLen)) continue;
+      if ((Array.isArray(r.media) && r.media.length) || !carriesStack(r, base, byId)) continue;
+      const d = typeof r.prefixDigests === 'string' ? r.prefixDigests : null;
+      if (!d || d.length !== r.prefixLen * 8) continue;
+      const now = prefixDigestsOf(messages, r.prefixLen, r.keepHead);
+      const at = [];
+      for (let i = 0; i < r.prefixLen && at.length <= TOLERANT_MAX; i++) if (now.slice(i * 8, i * 8 + 8) !== d.slice(i * 8, i * 8 + 8)) at.push(i);
+      if (!at.length || at.length > TOLERANT_MAX || at[0] < Math.max(r.keepHead, base.prefixLen) || at.at(-1) >= r.prefixLen - TOLERANT_TAIL) continue;
+      // only the model's own messages: Claude Code re-encodes an answer's tool input; a changed user or system message
+      // can be the history really edited, and is never tolerated
+      if (at.some((i) => messages[i]?.role !== 'assistant')) continue;
+      out = r; diff = at;
+    }
+    if (out && !(this.notedTolerant ??= new WeakSet()).has(out)) {
+      this.notedTolerant.add(out);
+      this.log(`[compact] rule store: ${session}: rule prefixLen=${out.prefixLen} hash=${out.prefixHash.slice(0, 12)} matched with ${diff.length} message(s) changed in place inside the span it replaces (${diff.join(', ')}); the exact match was the older rule prefixLen=${base.prefixLen} of its stack`);
+    }
+    return out;
   }
   // An older rule that just matched by its own hash: record the resume-tolerant fingerprint of the same prefix, so a
   // resume on another model (thinking stripped) still finds it. Persisted next to the rule; on a failed write it is kept

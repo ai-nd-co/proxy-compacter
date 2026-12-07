@@ -544,3 +544,48 @@ test('proxy: after a fallback drops the effort message, the request is forwarded
   await until(() => /#4 /.test(log));
   assert.ok(JSON.stringify(seen[3].messages).includes('sig-fallback'), 'kept where it was signed');
 });
+
+test('a message changed in place inside the newest rule\'s span: that rule still matches, the stack carries on', async () => {
+  const dir = tmp();
+  const logs = [];
+  const p = proxy(dir, logs);
+  const m1 = conversation(20);
+  const r1 = await p.compactNow(m1);
+  assert.ok(r1, logs.join('\n'));
+  p.answered(m1);
+  const m2 = conversation(60);
+  const r2 = await p.compactNow(m2);
+  assert.ok(r2 && r2.prefixLen > r1.prefixLen, logs.join('\n'));
+  p.answered(m2);
+  assert.equal(p.matched(m2), r2);
+  // as after a resume: one assistant message inside r2's span (after r1's cut) rewritten in place
+  const at = r1.prefixLen + 4;
+  assert.equal(m2[at].role, 'assistant');
+  const changed = m2.map((x, i) => (i === at ? { ...x, content: x.content.map((b) => (b.type === 'text' ? { ...b, text: b.text.replace('step', 'stép') } : b)) } : x));
+  const m3 = [...changed, msg('assistant', [{ type: 'text', text: 'more' }]), msg('user', [{ type: 'text', text: 'go on' }])];
+  assert.equal(matchRule(m3, p.store.rules(p.key)), r1, 'negative control: only the older rule matches exactly');
+  logs.length = 0;
+  assert.equal(p.matched(m3), r2, logs.join('\n'));
+  assert.ok(logs.some((l) => l.includes(`rule prefixLen=${r2.prefixLen}`) && l.includes(`1 message(s) changed in place inside the span it replaces (${at})`)), logs.join('\n'));
+  // answered under it, and the next compaction carries the stack: no ALARM
+  p.answered(m3);
+  logs.length = 0;
+  const r3 = await p.compactNow([...m3, ...conversation(90).slice(m2.length)]);
+  assert.ok(r3, logs.join('\n'));
+  assert.ok(!logs.some((l) => l.startsWith('ALARM')), logs.join('\n'));
+  assert.ok(carriesStack(r3, r2, (id) => p.store.rules(p.key).find((r) => ruleIdOf(r) === id)));
+  // not taken: a change in the rule's last messages, a change before the older rule's cut, or too many changes
+  const edit = (idxs) => m2.map((x, i) => (idxs.includes(i) ? { ...x, content: [{ type: 'text', text: `edited ${i}` }] } : x)).concat([msg('assistant', [{ type: 'text', text: 'm' }]), msg('user', [{ type: 'text', text: 'g' }])]);
+  assert.notEqual(p.matched(edit([r2.prefixLen - 2])), r2, 'in the last messages');
+  const asst = (k) => { const out = []; for (let i = r1.prefixLen; out.length < k; i++) if (m2[i].role === 'assistant') out.push(i); return out; };
+  assert.notEqual(p.matched(edit(asst(4))), r2, 'four changed');
+  assert.equal(p.matched(edit(asst(3))), r2, 'three changed: still taken');
+  const user = m2.findIndex((x, i) => i > r1.prefixLen && x.role === 'user');
+  assert.notEqual(p.matched(edit([user])), r2, 'a changed user message is an edit, never tolerated');
+  assert.equal(p.matched(edit([r1.prefixLen - 4]))?.prefixLen ?? 0, 0, 'before the older cut: neither matches');
+  // never under the shared key of requests without a session id (two conversations can share it)
+  const shared = 'default-' + p.key.split('-').at(-1);
+  fs.cpSync(path.join(dir, 'store', p.key), path.join(dir, 'store', shared), { recursive: true });
+  const st2 = new RuleStore(path.join(dir, 'store'), () => {});
+  assert.equal(st2.matchAny(m3, shared)?.rule.prefixLen, r1.prefixLen, 'only the exact match under a default- key');
+});
