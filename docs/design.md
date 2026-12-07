@@ -573,8 +573,16 @@ allowed, and only as a read-first file; everything else under `.claude`, and any
 dropped. With `COMPACT_ROLE_DIR=/abs/dir` a conversation with no role file pinned gets `<dir>/<hub name>.md`, the
 name taken from the agent-hub plugin's SessionStart text; a conversation with no such text (a session started outside
 the workspace that has the hub hook) takes it from its first user message when that starts "You are the <name> track"
-(after Claude Code's own reminders; later messages never count). The hub name wins when both are there. All of these
-are off without `COMPACT_PIN`.
+(after Claude Code's own reminders; later messages never count). The hub name wins when both are there.
+Each skill the rule replays adds the files its first 80 lines say to read first, after every role file's own files:
+the role-file cue, plus "before" anywhere in the sentence ("Before sending any message, read `docs/people.md`") and
+"open" or "load" for "read"; the verb must be an instruction (at the start of a sentence or clause, or after "must",
+"always", "then" and the like), and "; " ends a sentence. A relative path resolves against the workspace holding the
+skill's `.claude/skills` (a skill in the home `~/.claude` has none), a bare name missing there against the skill's own
+directory; the guards, the per-file cap and the total cap are those of a role's read-first files, and these files
+share a 60k-character budget of their own. A file already pinned is not repeated. They are derived from the skill's
+text at each compaction (`skill read-first: <skill> -> <path> (<chars> chars)` in the log), so they last as long as
+the skill is replayed. All of these are off without `COMPACT_PIN`.
 A conversation with no role file pinned (a pinned `_shared-base.md` alone does not count as one) also takes the role
 files of the newest rule of another conversation of the same Claude session that pinned one, when it continues that
 conversation (Claude Code's continuation message, the first text after the `<system-reminder>` blocks it leads
