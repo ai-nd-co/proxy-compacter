@@ -2303,7 +2303,10 @@ export class Trigger {
       const gone = new Set(skills.filter((k) => graftSkillDirs.has(skillDir(k.text)) && !keptDirs.has(skillDir(k.text))).map((k) => k.name));
       if (kept.length) rule.skills = kept; else delete rule.skills;
       if (gone.size && sk && Array.isArray(rule.reads)) {
-        const left = rule.reads.filter((r) => !(sk.files.includes(r.path) && gone.has(sk.from.get(r.path))));
+        // what the kept skills alone name to read first (a file both kinds name stays)
+        const still = new Set(expandSkillReadFirst(kept, { pin: this.pin, roots: this.roots, files: plan.files, exclude: [...collapse.dropped, ...(plan.twins || [])], log: () => {}, readRoots: this.readRoots,
+          workspaces: plan.roles.map(workspaceOf).filter(Boolean) }).files);
+        const left = rule.reads.filter((r) => !sk.files.includes(r.path) || still.has(r.path));
         if (left.length) rule.reads = left; else delete rule.reads;
       }
       now = estTokensOf(projected(body, rule));
