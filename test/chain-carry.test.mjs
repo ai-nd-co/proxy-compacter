@@ -583,4 +583,9 @@ test('a message changed in place inside the newest rule\'s span: that rule still
   const user = m2.findIndex((x, i) => i > r1.prefixLen && x.role === 'user');
   assert.notEqual(p.matched(edit([user])), r2, 'a changed user message is an edit, never tolerated');
   assert.equal(p.matched(edit([r1.prefixLen - 4]))?.prefixLen ?? 0, 0, 'before the older cut: neither matches');
+  // never under the shared key of requests without a session id (two conversations can share it)
+  const shared = 'default-' + p.key.split('-').at(-1);
+  fs.cpSync(path.join(dir, 'store', p.key), path.join(dir, 'store', shared), { recursive: true });
+  const st2 = new RuleStore(path.join(dir, 'store'), () => {});
+  assert.equal(st2.matchAny(m3, shared)?.rule.prefixLen, r1.prefixLen, 'only the exact match under a default- key');
 });

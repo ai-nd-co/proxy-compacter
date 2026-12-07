@@ -1265,7 +1265,8 @@ export class RuleStore {
       if (r && (!best || r.prefixLen > best.rule.prefixLen)) best = { session: s, rule: r };
     }
     // A longer rule of this conversation whose replaced span changed in place (see tolerantMatch).
-    if (best && best.session === session && !best.rule.aligned) {
+    // never under the shared `default-` key: requests without a session id from different conversations share it
+    if (best && best.session === session && !best.rule.aligned && !session.startsWith('default-')) {
       const t = this.tolerantMatch(messages, session, best.rule);
       if (t) best = { session, rule: t };
     }
@@ -2099,7 +2100,7 @@ export class Trigger {
     // that rule's cut compacts as usual.
     const ref = this.appliedRule(session);
     const byId = (id) => this.ruleById(session, id);
-    if (ref && !carriesStack(prev, ref, byId) && !session.startsWith('default-')) {
+    if (ref && !carriesStack(prev, ref, byId)) {
       // a longer rule of another conversation won the match, while one of this conversation's own carries the stack
       const own = matchRule(M, this.store.rules(session), { align: true });
       if (own && carriesStack(own, ref, byId)) {
