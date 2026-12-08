@@ -945,6 +945,40 @@ const mergeSkills = (list) => {
   return [...last.values()].sort((a, b) => a - b).map((i) => ({ name: list[i].name, text: list[i].text }));
 };
 
+// Skill files a span read directly (live 2026-12-08: a skill of another workspace is "Unknown skill" to the Skill tool, so
+// the agent read its SKILL.md with Read, or with cat/sed/head in Bash, and the replay, which only saw Skill calls, lost
+// it at the next compaction, twice in a day). A successful Read of, or a Bash command naming, an absolute
+// `.../.claude/skills/<name>/SKILL.md` becomes a carried skill: the whole file as it is on disk now (frontmatter left
+// out, as the Skill tool shows it), inside the read roots, a regular file, at most PIN_FILE_CHARS. Never a link.
+const SKILL_FILE = /\/\.claude\/skills\/([^/\s'"`;&|<>()]+)\/SKILL\.md$/;
+const SKILL_IN_BASH = /(?:^|[\s;&|(])(?:cat|sed|head|tail|less|more|bat|grep)\b[^\n;&|]*?((?:\/|~\/)[^\s'"`;&|<>()]*\/\.claude\/skills\/[^/\s'"`;&|<>()]+\/SKILL\.md)/g;
+export function skillFilesRead(span, readRoots = null, home = os.homedir()) {
+  const ok = new Set();
+  for (const m of span || []) for (const b of Array.isArray(m?.content) ? m.content : []) if (b?.type === 'tool_result' && !b.is_error) ok.add(b.tool_use_id);
+  const paths = [];
+  for (const m of span || []) {
+    if (m?.role !== 'assistant' || !Array.isArray(m.content)) continue;
+    for (const b of m.content) {
+      if (b?.type !== 'tool_use' || !ok.has(b.id)) continue;
+      if (b.name === 'Read' && typeof b.input?.file_path === 'string' && SKILL_FILE.test(b.input.file_path)) paths.push(b.input.file_path);
+      if (b.name === 'Bash' && typeof b.input?.command === 'string') for (const x of b.input.command.matchAll(SKILL_IN_BASH)) paths.push(x[1].replace(/^~\//, `${home}/`));
+    }
+  }
+  const out = [];
+  for (const p of [...new Set(paths)]) {
+    const real = realOf(p);
+    if (!real || real !== path.resolve(p) || !SKILL_FILE.test(real)) continue;
+    const lines = readTextFile(real, readRoots);
+    if (!lines) continue;
+    let body = lines.join('\n');
+    const fm = /^---\n[\s\S]*?\n---\n+/.exec(body);
+    if (fm) body = body.slice(fm[0].length);
+    if (!body.trim() || body.length > PIN_FILE_CHARS) continue;
+    out.push({ name: SKILL_FILE.exec(real)[1], text: `${SKILL_LEAD}${path.dirname(real)}\n\n${body}` });
+  }
+  return out;
+}
+
 // Every skill a stored rule replays: its carried list, then the skills its blocks keep (as mergeSkills orders them).
 const ruleSkills = (r) => mergeSkills([...(Array.isArray(r?.skills) ? r.skills : []), ...(Array.isArray(r?.blocks) ? r.blocks : [])
   .flatMap((b) => (b?.items || []).filter((it) => it?.kind === 'skill').map((it) => ({ name: validSkillName(it.name) ? it.name : null, text: it.text })))]);
@@ -1370,6 +1404,23 @@ export class RuleStore {
         const at = Date.parse(r.made?.at || '') || 0;
         // a rule that pinned only a shared base has no role to give (live 2026-12-06)
         if (Array.isArray(r.pinned) && r.pinned.some(isRoleFile) && (!best || at > best.at)) best = { at, from: e.name, pinned: r.pinned };
+      }
+    }
+    return best;
+  }
+  // The skills the newest rule of another conversation of this Claude session replays, for a conversation with no rule of
+  // its own yet that continues it (same rule as inheritedPins): a loaded skill is not lost when Claude Code starts a new
+  // conversation by its own compaction. null when there is none.
+  inheritedSkills(session, continues = () => true) {
+    const sid = session.replace(/-[0-9a-f]{10}$/, '');
+    if (sid === session || sid === 'default' || !fs.existsSync(this.dir)) return null;
+    let best = null;
+    for (const e of fs.readdirSync(this.dir, { withFileTypes: true })) {
+      if (!e.isDirectory() || e.name === session || e.name.replace(/-[0-9a-f]{10}$/, '') !== sid || !continues(e.name)) continue;
+      for (const r of this.rules(e.name)) {
+        const at = Date.parse(r.made?.at || '') || 0;
+        const list = ruleSkills(r);
+        if (list.length && (!best || at > best.at)) best = { at, from: e.name, skills: list };
       }
     }
     return best;
@@ -2245,7 +2296,13 @@ export class Trigger {
     // graft brought that rule's blocks back but, before 2026-12-08, not its skills. Judged on the incoming stack too: a
     // merge layer may have folded the grafted blocks into one without the mark this round.
     const graftSkills = graft ? graft.skills : (prev?.blocks?.some(isGrafted) || blocks.some(isGrafted)) ? this.graftedSkills(session) : [];
-    const skills = mergeSkills([...graftSkills, ...(prev?.skills || []), ...blocks.flatMap((b) => (b?.items || []).filter((it) => it?.kind === 'skill')
+    // skills whose SKILL.md the span read as a file (any workspace), and, for the first rule of a conversation, the skills
+    // of the session's conversation it continues (Claude Code's own compaction or trimming starts a new one)
+    const readSkills = skillFilesRead(M.slice(c.base, c.cut), this.readRoots);
+    const inheritedSkills = !prev && !session.startsWith('default-') ? (this.store.inheritedSkills?.(session, (key) => this.continues(session, key, c.keepHead)) || null) : null;
+    if (readSkills.length) this.log(`[compact] ${session}: skills read as files: ${readSkills.map((k) => k.name).join(', ')}`);
+    if (inheritedSkills?.skills.length) this.log(`[compact] ${session}: ${inheritedSkills.skills.length} skill(s) taken from the session's conversation ${inheritedSkills.from}`);
+    const skills = mergeSkills([...graftSkills, ...(inheritedSkills?.skills || []), ...(prev?.skills || []), ...readSkills, ...blocks.flatMap((b) => (b?.items || []).filter((it) => it?.kind === 'skill')
       .map((it) => ({ name: validSkillName(it.name) ? it.name : null, text: it.text })))]);
     // Pins: dead carried pins dropped, copies of one role file collapsed to one, the role file found by
     // hub name when none is pinned, and each role file replayed with its shared base and read-first files
