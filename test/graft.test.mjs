@@ -708,3 +708,28 @@ test('graft: a deferred graft captures the kept skills\' files again (one skippe
   assert.ok(paths.includes(people), `the kept skill's file: ${JSON.stringify(paths)}`);
   assert.ok(!paths.includes(oldPeople), 'not the graft skill\'s');
 });
+
+test('graft: a deferred graft keeps the skills this span read as files', { skip: process.platform === 'win32' }, async () => {
+  const dir = tmp();
+  const { file } = await oldHistory(dir, { pad: 3000 });
+  const r0 = readRule(file);
+  r0.skills = [{ name: 'big-skill', text: `Base directory for this skill: /x/.claude/skills/big-skill\n\n${'rule text '.repeat(20000)}` }];
+  fs.writeFileSync(file, JSON.stringify(r0));
+  const wsd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-graft-ws-')));
+  const sk = path.join(wsd, 'w/.claude/skills/fresh/SKILL.md');
+  fs.mkdirSync(path.dirname(sk), { recursive: true });
+  fs.writeFileSync(sk, '# Fresh\n\nsteps\n');
+  const body = (n) => {
+    const m = [msg('user', CONTINUED), msg('assistant', [{ type: 'text', text: 'ok' }]), msg('user', [{ type: 'text', text: 'go' }]),
+      msg('assistant', [{ type: 'tool_use', id: 'toolu_r1', name: 'Read', input: { file_path: sk } }]),
+      msg('user', [{ type: 'tool_result', tool_use_id: 'toolu_r1', content: '1\t# Fresh' }])];
+    for (let i = 0; i < n; i++) m.push(msg('assistant', [{ type: 'text', text: `step ${i} ${'z'.repeat(1500)}` }]), msg('user', [{ type: 'text', text: `next ${i}` }]));
+    return { metadata: { user_id: JSON.stringify({ session_id: SID }) }, tools: [{ name: 'Read' }], messages: m };
+  };
+  const logs = [];
+  const p = proxy(dir, { answers: [NEW_D, NOTHING], graft: new Map([[SID, file]]), logs });
+  const r = await p.t.onUsage(sessionKey(body(0)), { cache_read_input_tokens: 1e6 }, body(10));
+  assert.ok(r, logs.join('\n'));
+  assert.ok(logs.some((l) => /not grafted this round/.test(l)), logs.join('\n'));
+  assert.deepEqual(r.skills?.map((k) => k.name), ['fresh']);
+});
