@@ -949,7 +949,8 @@ const mergeSkills = (list) => {
 // the agent read its SKILL.md with Read, or with cat/sed/head in Bash, and the replay, which only saw Skill calls, lost
 // it at the next compaction, twice in a day). A successful Read of, or a Bash command naming, an absolute
 // `.../.claude/skills/<name>/SKILL.md` becomes a carried skill: the whole file as it is on disk now (frontmatter left
-// out, as the Skill tool shows it), inside the read roots, a regular file, at most PIN_FILE_CHARS. Never a link.
+// out, as the Skill tool shows it), inside the read roots, a regular file, at most PIN_FILE_CHARS, no credential-like
+// content (SECRET_TEXT, as pins and re-reads). Never a link.
 const SKILL_FILE = /\/\.claude\/skills\/([^/\s'"`;&|<>()]+)\/SKILL\.md$/;
 // only a reader that runs unconditionally: first in the command, after a newline or ";", or after a plain "cd <dir> &&"
 // (never after "||" or another "&&", where it may not have run although the whole command succeeded)
@@ -977,6 +978,8 @@ export function skillFilesRead(span, readRoots = null, home = os.homedir()) {
     const lines = readTextFile(real, readRoots);
     if (!lines) continue;
     let body = lines.join('\n');
+    // the same content filter as pinned files and re-reads: a credential-like line keeps the whole file out
+    if (SECRET_TEXT.test(body)) continue;
     const fm = /^---\n[\s\S]*?\n---\n+/.exec(body);
     if (fm) body = body.slice(fm[0].length);
     if (!body.trim() || body.length > PIN_FILE_CHARS) continue;

@@ -48,6 +48,8 @@ test('skillFilesRead: a successful Read or a cat/head of SKILL.md becomes the wh
   assert.deepEqual(skillFilesRead(bashPair('b9', `cat ${t.skill} ${two}`), [t.dir]).map((k) => k.name), ['ticket-flow', 'second'], 'every file of one reader');
   assert.deepEqual(skillFilesRead(bashPair('b10', `cat "${t.skill}" '${two}'`), [t.dir]).map((k) => k.name), ['ticket-flow', 'second'], 'quoted operands');
   assert.deepEqual(skillFilesRead(bashPair('b11', `cat "${t.skill}'`), [t.dir]), [], 'mismatched quotes');
+  const leaky = t.w('other/.claude/skills/leaky/SKILL.md', '# Leaky\n\nsteps\n\napi_key = abcd1234efgh5678\n');
+  assert.deepEqual(skillFilesRead(readPair('r5', leaky), [t.dir]), [], 'credential-like content keeps the file out');
 });
 
 const bodyOf = (sid, extra, k, first = 'opening', tag = '') => ({ metadata: { user_id: JSON.stringify({ session_id: sid }) }, tools: [{ name: 'Read' }],
