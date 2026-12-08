@@ -955,7 +955,7 @@ const SKILL_FILE = /\/\.claude\/skills\/([^/\s'"`;&|<>()]+)\/SKILL\.md$/;
 // (never after "||" or another "&&", where it may not have run although the whole command succeeded)
 const SKILL_IN_BASH = /(?:^|[\n;])\s*(?:cd\s+[^\s;&|]+\s*&&\s*)?(?:cat|sed|head|tail|less|more|bat|grep)\b([^\n;&|]*)/g;
 // every skill file among one reader's operands
-const SKILL_OPERAND = /(?:^|\s)((?:\/|~)[^\s'"`;&|<>()]*\/\.claude\/skills\/[^/\s'"`;&|<>()]+\/SKILL\.md)(?=$|\s)/g;
+const SKILL_OPERAND = /(?:^|\s)(['"]?)((?:\/|~)[^\s'"`;&|<>()]*\/\.claude\/skills\/[^/\s'"`;&|<>()]+\/SKILL\.md)\1(?=$|\s)/g;
 export function skillFilesRead(span, readRoots = null, home = os.homedir()) {
   const ok = new Set();
   for (const m of span || []) for (const b of Array.isArray(m?.content) ? m.content : []) if (b?.type === 'tool_result' && !b.is_error) ok.add(b.tool_use_id);
@@ -966,7 +966,7 @@ export function skillFilesRead(span, readRoots = null, home = os.homedir()) {
       if (b?.type !== 'tool_use' || !ok.has(b.id)) continue;
       if (b.name === 'Read' && typeof b.input?.file_path === 'string' && SKILL_FILE.test(b.input.file_path)) paths.push(b.input.file_path);
       if (b.name === 'Bash' && typeof b.input?.command === 'string') {
-        for (const x of b.input.command.matchAll(SKILL_IN_BASH)) for (const y of x[1].matchAll(SKILL_OPERAND)) paths.push(y[1].replace(/^~\//, `${home}/`));
+        for (const x of b.input.command.matchAll(SKILL_IN_BASH)) for (const y of x[1].matchAll(SKILL_OPERAND)) paths.push(y[2].replace(/^~\//, `${home}/`));
       }
     }
   }
