@@ -1486,7 +1486,9 @@ export class Trigger {
   // over it is refused by the API anyway, so the proxy answers it with a retryable 529 instead of forwarding it.
   // `graft` (optional, parseGraftList): the one-time graft list (COMPACT_GRAFT); `validate`: the compactor's
   // validateBlocks, applied to an old rule's blocks and to the grafted stack.
-  constructor({ store, compact, recompact = null, pointers = null, render = null, dedupe = null, trigger = 400_000, triggerFloor = trigger, fraction = 0.5, hardCap = 900_000, contextLimit = 1_000_000, blockingMs = 1_500_000, summaryBudget = 150_000, retryMs = 600_000, changedFiles = false, reads = 0, pin = null, roleDir = null, roots = {}, readRoots = null, minSpan = 0, archiveDir = null, graft = null, validate = null, idleSecs = 3600, idleMinTokens = 0, log = console.error }) {
+  constructor({ store, compact, recompact = null, pointers = null, render = null, dedupe = null, trigger = 400_000, triggerFloor = trigger, fraction = 0.5, hardCap = 900_000, contextLimit = 1_000_000, blockingMs = 1_500_000, summaryBudget = 150_000, retryMs = 600_000, changedFiles = false, reads = 0, pin = null, roleDir = null, roots = {}, readRoots = null, minSpan = 0, archiveDir = null, graft = null, validate = null, idleSecs = 3600, idleMinTokens = 0, maxParallel = 0, log = console.error }) {
+    // At most this many summariser calls at once across all conversations (0 = no limit); the rest wait in order.
+    this.maxParallel = maxParallel; this.slotsActive = 0; this.slotQueue = [];
     Object.assign(this, { store, compact, recompact, pointers, render, dedupe, trigger, triggerFloor, fraction, hardCap, blockingMs, summaryBudget, retryMs, changedFiles, reads, pin, roleDir, roots, readRoots, minSpan, archiveDir, validate, log });
     // Idle-wake compaction: off unless `idleMinTokens` > 0 (then nothing below reads or writes the last-seen file).
     this.idleMs = Number(idleSecs) > 0 ? Number(idleSecs) * 1000 : 3_600_000;
@@ -1820,6 +1822,22 @@ export class Trigger {
     return run;
   }
 
+  // Resolves with a release function once a summariser call may start (maxParallel at once, first come first served).
+  summariserSlot(session) {
+    if (!(this.maxParallel > 0)) return Promise.resolve(() => {});
+    return new Promise((resolve) => {
+      const go = () => {
+        this.slotsActive++;
+        let done = false;
+        resolve(() => { if (done) return; done = true; this.slotsActive--; const next = this.slotQueue.shift(); if (next) next(); });
+      };
+      if (this.slotsActive < this.maxParallel) go();
+      else {
+        this.slotQueue.push(go);
+        this.log(`[compact] ${session}: waiting for a summariser slot (${this.slotsActive} running, ${this.slotQueue.length} waiting, limit ${this.maxParallel})`);
+      }
+    });
+  }
   // Conversations with a compaction running or queued (for the shutdown log).
   inFlight() { return [...this.state.values()].filter((s) => s.lock).length; }
 
@@ -2156,11 +2174,17 @@ export class Trigger {
     // the conversation, so a slow or degraded compaction can be diagnosed from the journal.
     // `openItems`: what was still open at the end of the trusted stack, for the compactor to carry or close.
     const prevOpen = latestOpenState(blocks);
-    const result = await this.compact({ messages: span, keepHead: c.keepHead, cut: span.length, fraction: this.fraction, archive,
+    // A summariser slot first (live 2026-12-08: six idle-wake compactions started within a minute; GLM refused two
+    // with 1302 "rate limit reached for requests", and their requests went out uncompacted).
+    const release = await this.summariserSlot(session);
+    let result;
+    try {
+    result = await this.compact({ messages: span, keepHead: c.keepHead, cut: span.length, fraction: this.fraction, archive,
       attachmentOffset: prev?.attachments?.length || 0, ...(this.reads > 0 ? { pickFiles: this.reads } : {}), openItems: prevOpen.open,
       // archivesAgedOut: this proxy writes aged-out items into the archive (below), so the compactor may age them out
       openAges: prevOpen.ages, openAgedOut: prevOpen.agedOut, archivesAgedOut: true,
       log: (m) => this.log(`[compactor] ${session}: ${m}`) });
+    } finally { release(); }
     const summary = result?.summary;
     if (typeof summary !== 'string' || !summary.trim()) throw new Error('compactor returned an empty summary');
     if (result.blocks && this.render && this.render(result.blocks) !== summary) throw new Error('compactor blocks do not render to its summary');
