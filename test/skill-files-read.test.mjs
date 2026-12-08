@@ -44,6 +44,8 @@ test('skillFilesRead: a successful Read or a cat/head of SKILL.md becomes the wh
   assert.deepEqual(skillFilesRead(bashPair('b6', `test -f x || cat ${t.skill}`), [t.dir]), [], 'a reader that may not have run (||)');
   assert.equal(skillFilesRead(bashPair('b7', `cd ${t.dir} && sed -n 1,80p ${t.skill}`), [t.dir])[0]?.name, 'ticket-flow', 'after a plain cd');
   assert.equal(skillFilesRead(bashPair('b8', `ls /tmp; head -50 ${t.skill}`), [t.dir])[0]?.name, 'ticket-flow', 'after ;');
+  const two = t.w('other/.claude/skills/second/SKILL.md', '# Second\n');
+  assert.deepEqual(skillFilesRead(bashPair('b9', `cat ${t.skill} ${two}`), [t.dir]).map((k) => k.name), ['ticket-flow', 'second'], 'every file of one reader');
 });
 
 const bodyOf = (sid, extra, k, first = 'opening', tag = '') => ({ metadata: { user_id: JSON.stringify({ session_id: sid }) }, tools: [{ name: 'Read' }],
