@@ -151,9 +151,6 @@ const trigger = store && new Trigger({
   // before its next request goes out; that request waits. COMPACT_IDLE_MIN_TOKENS unset = off.
   idleSecs: positive(process.env.COMPACT_IDLE_SECS) ?? 3600,
   idleMinTokens: positive(process.env.COMPACT_IDLE_MIN_TOKENS) ?? 0,
-  // At most COMPACT_MAX_PARALLEL summariser calls at once (default 2; 0 = no limit): many conversations compacting
-  // together, e.g. idle sessions woken by one broadcast, otherwise hit the summariser's request rate limit.
-  maxParallel: /^\d+$/.test(process.env.COMPACT_MAX_PARALLEL || '') ? Number(process.env.COMPACT_MAX_PARALLEL) : 2,
 });
 
 let seq = 0;
@@ -671,4 +668,4 @@ server.on('checkContinue', (req, res) => {
 });
 server.on('connection', track);
 server.closeIdleConnections = closeIdle; // server.close() calls it
-server.listen(PORT, '127.0.0.1', () => { writeControlFile(); console.error(`proxy on 127.0.0.1:${PORT} -> ${UPSTREAM.origin} store=${process.env.STORE_DIR || 'none (pass-through)'} trigger=${trigger?.trigger} fraction=${trigger?.fraction} hardCap=${trigger?.hardCap} contextLimit=${trigger?.contextLimit} triggerFloor=${trigger?.triggerFloor} minSpan=${trigger?.minSpan}${trigger?.idleMinTokens ? ` idleWake=${trigger.idleMinTokens}@${trigger.idleMs / 1000}s` : ''} maxParallel=${trigger?.maxParallel || "off"} archive=${trigger?.archiveDir || 'off'} changedFiles=${trigger?.changedFiles ? 'on' : 'off'} reads=${trigger?.reads ?? 0} pin=${trigger?.pin ? "on" : "off"}${trigger?.roleDir ? ` roleDir=${trigger.roleDir}` : ''}${Object.keys(trigger?.roots || {}).length ? ` readFirstRoots=${Object.keys(trigger.roots).join(',')}` : ''}${trigger?.readRoots ? ` readRoots=${trigger.readRoots.join(path.delimiter) || 'none'}` : ''} clientKey=${CLIENT_KEY ? 'required' : 'off'} compactor=${process.env.COMPACTOR || 'none'} drain=${DRAIN_MS}`); });
+server.listen(PORT, '127.0.0.1', () => { writeControlFile(); console.error(`proxy on 127.0.0.1:${PORT} -> ${UPSTREAM.origin} store=${process.env.STORE_DIR || 'none (pass-through)'} trigger=${trigger?.trigger} fraction=${trigger?.fraction} hardCap=${trigger?.hardCap} contextLimit=${trigger?.contextLimit} triggerFloor=${trigger?.triggerFloor} minSpan=${trigger?.minSpan}${trigger?.idleMinTokens ? ` idleWake=${trigger.idleMinTokens}@${trigger.idleMs / 1000}s` : ''} maxParallel=${compactor?.summariserSlots?.().limit || "off"} archive=${trigger?.archiveDir || 'off'} changedFiles=${trigger?.changedFiles ? 'on' : 'off'} reads=${trigger?.reads ?? 0} pin=${trigger?.pin ? "on" : "off"}${trigger?.roleDir ? ` roleDir=${trigger.roleDir}` : ''}${Object.keys(trigger?.roots || {}).length ? ` readFirstRoots=${Object.keys(trigger.roots).join(',')}` : ''}${trigger?.readRoots ? ` readRoots=${trigger.readRoots.join(path.delimiter) || 'none'}` : ''} clientKey=${CLIENT_KEY ? 'required' : 'off'} compactor=${process.env.COMPACTOR || 'none'} drain=${DRAIN_MS}`); });
