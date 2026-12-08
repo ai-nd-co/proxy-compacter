@@ -951,7 +951,7 @@ const mergeSkills = (list) => {
 // `.../.claude/skills/<name>/SKILL.md` becomes a carried skill: the whole file as it is on disk now (frontmatter left
 // out, as the Skill tool shows it), inside the read roots, a regular file, at most PIN_FILE_CHARS. Never a link.
 const SKILL_FILE = /\/\.claude\/skills\/([^/\s'"`;&|<>()]+)\/SKILL\.md$/;
-const SKILL_IN_BASH = /(?:^|[\s;&|(])(?:cat|sed|head|tail|less|more|bat|grep)\b[^\n;&|]*?((?:\/|~\/)[^\s'"`;&|<>()]*\/\.claude\/skills\/[^/\s'"`;&|<>()]+\/SKILL\.md)/g;
+const SKILL_IN_BASH = /(?:^|[\s;&|(])(?:cat|sed|head|tail|less|more|bat|grep)\b[^\n;&|]*?((?:\/|~)[^\s'"`;&|<>()]*\/\.claude\/skills\/[^/\s'"`;&|<>()]+\/SKILL\.md)/g;
 export function skillFilesRead(span, readRoots = null, home = os.homedir()) {
   const ok = new Set();
   for (const m of span || []) for (const b of Array.isArray(m?.content) ? m.content : []) if (b?.type === 'tool_result' && !b.is_error) ok.add(b.tool_use_id);
@@ -2404,7 +2404,7 @@ export class Trigger {
       // the skills the graft brought go with it (unless the stack has them too), and the replayed files are captured
       // again for the skills that stay: a file of theirs may have been skipped as a copy of, or for room taken by, the
       // graft's
-      const kept = mergeSkills([...(prev?.skills || []), ...blocks.flatMap((b) => (b?.items || []).filter((it) => it?.kind === 'skill')
+      const kept = mergeSkills([...(inheritedSkills?.skills || []), ...(prev?.skills || []), ...readSkills, ...blocks.flatMap((b) => (b?.items || []).filter((it) => it?.kind === 'skill')
         .map((it) => ({ name: validSkillName(it.name) ? it.name : null, text: it.text })))]);
       const keptDirs = new Set(kept.map((k) => skillDir(k.text)));
       if (skills.some((k) => graftSkillDirs.has(skillDir(k.text)) && !keptDirs.has(skillDir(k.text)))) {

@@ -32,6 +32,9 @@ test('skillFilesRead: a successful Read or a cat/head of SKILL.md becomes the wh
   const home = path.join(t.dir, 'home'); fs.mkdirSync(path.join(home, 'x/.claude/skills/hs'), { recursive: true });
   fs.writeFileSync(path.join(home, 'x/.claude/skills/hs/SKILL.md'), '# Home skill\n');
   assert.equal(skillFilesRead(bashPair('b2', 'sed -n 1,80p ~/x/.claude/skills/hs/SKILL.md'), [t.dir], home)[0]?.name, 'hs', '~ is the home directory');
+  fs.mkdirSync(path.join(home, '.claude/skills/hd'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.claude/skills/hd/SKILL.md'), '# Home dot skill\n');
+  assert.equal(skillFilesRead(bashPair('b4', 'cat ~/.claude/skills/hd/SKILL.md'), [t.dir], home)[0]?.name, 'hd', 'directly under ~');
   const link = path.join(t.dir, 'l/.claude/skills/ln/SKILL.md'); fs.mkdirSync(path.dirname(link), { recursive: true }); fs.symlinkSync(t.skill, link);
   assert.deepEqual(skillFilesRead(readPair('r2', link), [t.dir]), [], 'a link');
   assert.deepEqual(skillFilesRead(readPair('r3', t.skill), [path.join(t.dir, 'elsewhere')]), [], 'outside the read roots');
