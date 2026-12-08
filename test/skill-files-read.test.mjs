@@ -40,14 +40,18 @@ test('skillFilesRead: a successful Read or a cat/head of SKILL.md becomes the wh
   assert.deepEqual(skillFilesRead(readPair('r3', t.skill), [path.join(t.dir, 'elsewhere')]), [], 'outside the read roots');
   assert.deepEqual(skillFilesRead(readPair('r4', path.join(t.dir, 'other/notes/SKILL.md')), [t.dir]), [], 'not under .claude/skills');
   assert.deepEqual(skillFilesRead(bashPair('b3', `echo ${t.skill}`), [t.dir]), [], 'a command that does not read it');
+  assert.deepEqual(skillFilesRead(bashPair('b5', `false && cat ${t.skill}; true`), [t.dir]), [], 'a reader that may not have run (&&)');
+  assert.deepEqual(skillFilesRead(bashPair('b6', `test -f x || cat ${t.skill}`), [t.dir]), [], 'a reader that may not have run (||)');
+  assert.equal(skillFilesRead(bashPair('b7', `cd ${t.dir} && sed -n 1,80p ${t.skill}`), [t.dir])[0]?.name, 'ticket-flow', 'after a plain cd');
+  assert.equal(skillFilesRead(bashPair('b8', `ls /tmp; head -50 ${t.skill}`), [t.dir])[0]?.name, 'ticket-flow', 'after ;');
 });
 
-const bodyOf = (sid, extra, k, first = 'opening') => ({ metadata: { user_id: JSON.stringify({ session_id: sid }) }, tools: [{ name: 'Read' }],
+const bodyOf = (sid, extra, k, first = 'opening', tag = '') => ({ metadata: { user_id: JSON.stringify({ session_id: sid }) }, tools: [{ name: 'Read' }],
   messages: [msg('user', [{ type: 'text', text: first }]), msg('assistant', [{ type: 'text', text: 'Ready.' }]), ...extra,
-    ...Array.from({ length: k }, (_, i) => [msg('user', [{ type: 'text', text: `q${i}` }]), msg('assistant', [{ type: 'text', text: `a${i}${'x'.repeat(30000)}` }])]).flat(),
-    msg('user', [{ type: 'text', text: `next ${k}` }])] });
+    ...Array.from({ length: k }, (_, i) => [msg('user', [{ type: 'text', text: `q${tag}${i}` }]), msg('assistant', [{ type: 'text', text: `a${tag}${i}${'x'.repeat(30000)}` }])]).flat(),
+    msg('user', [{ type: 'text', text: `next ${tag}${k}` }])] });
 const trig = (dir, logs) => new Trigger({ store: new RuleStore(path.join(dir, 'store'), () => {}), trigger: 10, fraction: 0.5, hardCap: 1e9, retryMs: 0,
-  log: (x) => logs.push(x), render: renderStack, readRoots: [dir],
+  log: (x) => logs.push(x), render: renderStack, readRoots: [dir], pin: /[\\/]prompts[\\/]tracks[\\/][^\\/]+[.]md$/,
   compact: async () => { const blocks = [{ header: 'H', layout: 2, attrs: {}, recompacted: 0, items: [{ kind: 'work-summary', text: 'Did.' }] }]; return { blocks, summary: renderStack(blocks) }; } });
 
 test('trigger: a skill read as a file is carried by the rule and the next one; a new conversation of the session inherits it', { skip: POSIX }, async () => {
@@ -55,7 +59,8 @@ test('trigger: a skill read as a file is carried by the rule and the next one; a
   const logs = [];
   const tr = trig(t.dir, logs);
   const sid = '44444444-0000-4000-8000-000000000001';
-  const b1 = bodyOf(sid, readPair('r1', t.skill), 12);
+  const role = t.w('work/prompts/tracks/desk.md', '# DESK\nrules\n');
+  const b1 = bodyOf(sid, [...readPair('r0', role), ...readPair('r1', t.skill)], 12);
   const key = `${sid}-aaaaaaaaaa`;
   tr.onRequest(key, b1);
   const r1 = await tr.onUsage(key, { cache_read_input_tokens: 1e6 });
@@ -63,11 +68,16 @@ test('trigger: a skill read as a file is carried by the rule and the next one; a
   assert.deepEqual(r1.skills?.map((k) => k.name), ['ticket-flow']);
   assert.ok(logs.some((l) => l.endsWith(': skills read as files: ticket-flow')), logs.join('\n'));
   // carried: the next compaction's span no longer holds the Read
-  const b2 = bodyOf(sid, readPair('r1', t.skill), 30);
+  const b2 = bodyOf(sid, [...readPair('r0', role), ...readPair('r1', t.skill)], 30);
   tr.onRequest(key, b2);
   const r2 = await tr.onUsage(key, { cache_read_input_tokens: 2e6 });
   assert.ok(r2, logs.join('\n'));
   assert.deepEqual(r2.skills?.map((k) => k.name), ['ticket-flow']);
+  // a subagent of the same session compacts later with another skill (no role pin): it is not the one inherited from
+  const sub = t.w('other/.claude/skills/sub-only/SKILL.md', '# Sub only\n');
+  const keyS = `${sid}-cccccccccc`;
+  tr.onRequest(keyS, bodyOf(sid, readPair('s1', sub), 12, 'You are a subagent: check the build.', 'sub'));
+  assert.deepEqual((await tr.onUsage(keyS, { cache_read_input_tokens: 1e6 }))?.skills?.map((k) => k.name), ['sub-only']);
   // Claude Code's own compaction: a new first message, a continuation; its first rule takes the skill over
   const key2 = `${sid}-bbbbbbbbbb`;
   const cont = bodyOf(sid, [], 12, 'This session is being continued from a previous conversation that ran out of context. Summary: invented.');

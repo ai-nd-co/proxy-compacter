@@ -951,7 +951,9 @@ const mergeSkills = (list) => {
 // `.../.claude/skills/<name>/SKILL.md` becomes a carried skill: the whole file as it is on disk now (frontmatter left
 // out, as the Skill tool shows it), inside the read roots, a regular file, at most PIN_FILE_CHARS. Never a link.
 const SKILL_FILE = /\/\.claude\/skills\/([^/\s'"`;&|<>()]+)\/SKILL\.md$/;
-const SKILL_IN_BASH = /(?:^|[\s;&|(])(?:cat|sed|head|tail|less|more|bat|grep)\b[^\n;&|]*?((?:\/|~)[^\s'"`;&|<>()]*\/\.claude\/skills\/[^/\s'"`;&|<>()]+\/SKILL\.md)/g;
+// only a reader that runs unconditionally: first in the command, after a newline or ";", or after a plain "cd <dir> &&"
+// (never after "||" or another "&&", where it may not have run although the whole command succeeded)
+const SKILL_IN_BASH = /(?:^|[\n;])\s*(?:cd\s+[^\s;&|]+\s*&&\s*)?(?:cat|sed|head|tail|less|more|bat|grep)\b[^\n;&|]*?((?:\/|~)[^\s'"`;&|<>()]*\/\.claude\/skills\/[^/\s'"`;&|<>()]+\/SKILL\.md)/g;
 export function skillFilesRead(span, readRoots = null, home = os.homedir()) {
   const ok = new Set();
   for (const m of span || []) for (const b of Array.isArray(m?.content) ? m.content : []) if (b?.type === 'tool_result' && !b.is_error) ok.add(b.tool_use_id);
@@ -2299,7 +2301,9 @@ export class Trigger {
     // skills whose SKILL.md the span read as a file (any workspace), and, for the first rule of a conversation, the skills
     // of the session's conversation it continues (Claude Code's own compaction or trimming starts a new one)
     const readSkills = skillFilesRead(M.slice(c.base, c.cut), this.readRoots);
-    const inheritedSkills = !prev && !session.startsWith('default-') ? (this.store.inheritedSkills?.(session, (key) => this.continues(session, key, c.keepHead)) || null) : null;
+    // (from the conversation that holds the session's role pins, the main thread: a subagent shares the session id)
+    const inhFrom = !prev && !session.startsWith('default-') ? this.store.inheritedPins(session, (key) => this.continues(session, key, c.keepHead))?.from : null;
+    const inheritedSkills = inhFrom ? (this.store.inheritedSkills?.(session, (key) => key === inhFrom) || null) : null;
     if (readSkills.length) this.log(`[compact] ${session}: skills read as files: ${readSkills.map((k) => k.name).join(', ')}`);
     if (inheritedSkills?.skills.length) this.log(`[compact] ${session}: ${inheritedSkills.skills.length} skill(s) taken from the session's conversation ${inheritedSkills.from}`);
     const skills = mergeSkills([...graftSkills, ...(inheritedSkills?.skills || []), ...(prev?.skills || []), ...readSkills, ...blocks.flatMap((b) => (b?.items || []).filter((it) => it?.kind === 'skill')
