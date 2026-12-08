@@ -1608,7 +1608,23 @@ async function fetchJson(glm, body, ms) {
 const CLI_PERMANENT = new Set(['CLI_AUTH', 'CLI_SPAWN', 'CLI_SETUP']);
 const isCli = (glm, model) => !!model && !!glm?.backends && Object.hasOwn(glm.backends, model);
 function transport(glm, body, ms) {
-  return isCli(glm, body.model) ? cliMessages(glm.backends[body.model], body, ms) : fetchJson(glm, body, ms);
+  return withSummariserSlot(() => (isCli(glm, body.model) ? cliMessages(glm.backends[body.model], body, ms) : fetchJson(glm, body, ms)));
+}
+// At most COMPACT_MAX_PARALLEL summariser requests at once in this process, across every conversation and every kind of
+// call (summary, correction, merge, re-compaction, owner digest); the rest wait in order (default 2; 0 = no limit).
+// Live 2026-12-08: one broadcast woke six idle sessions within a minute, their compactions sent their requests
+// together, and GLM refused two with 1302 "rate limit reached for requests". A call's own timeout starts once it runs.
+let summariserLimit = /^\d+$/.test(process.env.COMPACT_MAX_PARALLEL || '') ? Number(process.env.COMPACT_MAX_PARALLEL) : 2;
+let summariserActive = 0;
+const summariserQueue = [];
+export function setSummariserLimit(n) { summariserLimit = Number.isInteger(n) && n >= 0 ? n : 2; }
+export function summariserSlots() { return { limit: summariserLimit, active: summariserActive, waiting: summariserQueue.length }; }
+async function withSummariserSlot(fn) {
+  if (!(summariserLimit > 0)) return fn();
+  // a released slot is handed to the next waiter as it is (no gap another caller could take)
+  if (summariserActive < summariserLimit) summariserActive++;
+  else await new Promise((resolve) => summariserQueue.push(resolve));
+  try { return await fn(); } finally { const next = summariserQueue.shift(); if (next) next(); else summariserActive--; }
 }
 async function cliMessages(backend, body, ms) {
   // max_tokens is passed on as maxOutput, a ceiling the backend may use; no backend is given a thinking limit
