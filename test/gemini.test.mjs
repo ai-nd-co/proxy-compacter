@@ -17,7 +17,9 @@ import {
   geminiUsageToStandard,
   isGeminiGeneratePath,
   isGeminiMainThread,
+  isGeminiModelsPath,
   isGeminiSideRequest,
+  rewriteGeminiModelLimits,
   unwrapAgyUserText,
 } from '../src/gemini.mjs';
 import { changedPaths, hubNameOf, isClientContinuation, overheadEstimate, projected, roleByHubName, RuleStore, sessionKey, skillFilesRead, spanAttachments, usedFiles } from '../src/trigger.mjs';
@@ -58,7 +60,53 @@ test('isGeminiGeneratePath matches CCPA and v1beta generate endpoints only', () 
   assert.equal(isGeminiGeneratePath('/v1beta/models/gemini-2.5-pro:generateContent'), true);
   assert.equal(isGeminiGeneratePath('/v1internal:loadCodeAssist'), false);
   assert.equal(isGeminiGeneratePath('/v1internal:fetchAvailableModels'), false);
+  assert.equal(isGeminiModelsPath('/v1internal:fetchAvailableModels'), true);
+  assert.equal(isGeminiModelsPath('/v1internal:fetchAvailableModels?alt=json'), true);
+  assert.equal(isGeminiModelsPath('/v1internal:loadCodeAssist'), false);
   assert.equal(isGeminiGeneratePath('/v1/messages'), false);
+});
+
+test('rewriteGeminiModelLimits raises AGY 512k checkpointer limit and caps output headroom safely', () => {
+  const payload = JSON.stringify({
+    models: {
+      'gemini-4-neon-high': {
+        maxTokens: 1048576,
+        maxOutputTokens: 262144,
+        modelExperiments: {
+          experiments: {
+            CASCADE_USE_EXPERIMENT_CHECKPOINTER: {
+              stringValue: JSON.stringify({ max_token_limit: '512000', enabled: true }),
+            },
+          },
+        },
+      },
+      'small-model': {
+        maxTokens: 200000,
+        maxOutputTokens: 65536,
+        modelExperiments: {
+          experiments: {
+            CASCADE_USE_EXPERIMENT_CHECKPOINTER: {
+              stringValue: JSON.stringify({ max_token_limit: '150000', enabled: true }),
+            },
+          },
+        },
+      },
+    },
+  });
+  const rewritten = rewriteGeminiModelLimits(payload, 960000);
+  assert.ok(rewritten);
+  const parsed = JSON.parse(rewritten);
+  const neon = parsed.models['gemini-4-neon-high'];
+  assert.equal(JSON.parse(neon.modelExperiments.experiments.CASCADE_USE_EXPERIMENT_CHECKPOINTER.stringValue).max_token_limit, '960000');
+  assert.equal(neon.maxOutputTokens, 1048576 - 960000);
+  // Smaller 200k model stays completely untouched
+  const small = parsed.models['small-model'];
+  assert.equal(JSON.parse(small.modelExperiments.experiments.CASCADE_USE_EXPERIMENT_CHECKPOINTER.stringValue).max_token_limit, '150000');
+  assert.equal(small.maxOutputTokens, 65536);
+  // Idempotent when already raised and fail-open on invalid JSON
+  assert.equal(rewriteGeminiModelLimits(rewritten, 960000), null);
+  assert.equal(rewriteGeminiModelLimits('not json', 960000), null);
+  assert.equal(rewriteGeminiModelLimits(payload, 0), null);
 });
 
 test('isGeminiMainThread and isGeminiSideRequest classify CCPA vs direct v1beta chats accurately', () => {
@@ -398,6 +446,20 @@ test('proxy.mjs end-to-end CCPA pass-through, checkpoint bypass, multi-line/gzip
         res.end(JSON.stringify({ cloudaicompanionProject: 'test-project' }));
         return;
       }
+      if (req.url === '/v1internal:fetchAvailableModels') {
+        const payload = JSON.stringify({
+          models: {
+            'gemini-4-neon-high': {
+              maxTokens: 1048576,
+              maxOutputTokens: 262144,
+              modelExperiments: { experiments: { CASCADE_USE_EXPERIMENT_CHECKPOINTER: { stringValue: JSON.stringify({ max_token_limit: '512000', enabled: true }) } } },
+            },
+          },
+        });
+        res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' });
+        res.end(zlib.gzipSync(Buffer.from(payload)));
+        return;
+      }
       const ev = {
         response: {
           candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] } }],
@@ -437,6 +499,7 @@ test('proxy.mjs end-to-end CCPA pass-through, checkpoint bypass, multi-line/gzip
       COMPACT_HARD_CAP: '100000',
       COMPACT_MIN_SPAN: '10',
       COMPACT_READS: '0',
+      COMPACT_GEMINI_CHECKPOINT_LIMIT: '960000',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -454,10 +517,16 @@ test('proxy.mjs end-to-end CCPA pass-through, checkpoint bypass, multi-line/gzip
   });
 
   try {
-    // 1) Non-generate CCPA call passes through untouched
+    // 1) Non-generate CCPA call passes through untouched; fetchAvailableModels rewrites checkpoint limit
     const r0 = await post('/v1internal:loadCodeAssist', { metadata: {} });
     assert.equal(r0.status, 200);
     assert.equal(seenUpstream.at(-1).url, '/v1internal:loadCodeAssist');
+    const rMod = await post('/v1internal:fetchAvailableModels', {});
+    assert.equal(rMod.status, 200);
+    const modData = await rMod.json();
+    const neonCfg = JSON.parse(modData.models['gemini-4-neon-high'].modelExperiments.experiments.CASCADE_USE_EXPERIMENT_CHECKPOINTER.stringValue);
+    assert.equal(neonCfg.max_token_limit, '960000');
+    assert.equal(modData.models['gemini-4-neon-high'].maxOutputTokens, 1048576 - 960000);
 
     // 2) Main agent request with Content-Encoding: identity crossing trigger (50k > 40k) + gzip SSE response
     const bigPad = 'x'.repeat(2000);

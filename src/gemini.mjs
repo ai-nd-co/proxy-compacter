@@ -29,6 +29,45 @@ export const isGeminiGeneratePath = (url) => {
   return CCPA_GEN_RE.test(s) || V1BETA_GEN_RE.test(s);
 };
 
+export const isGeminiModelsPath = (url) => /^\/v1internal:fetchAvailableModels(?:\?|$)/.test(String(url || ''));
+
+const MIN_MODEL_OUTPUT_HEADROOM = 32_768;
+
+// Raise AGY's server-advertised auto-checkpoint limit (default 512k) in /v1internal:fetchAvailableModels responses so
+// smart proxy compaction can run at higher thresholds (e.g. 900k) while preserving native compaction as a safety net.
+// Only modifies models whose context window fits `checkpointLimit` + at least 32k output headroom.
+// Returns the rewritten JSON string, or null if invalid or nothing changed.
+export function rewriteGeminiModelLimits(jsonText, checkpointLimit) {
+  if (!Number.isFinite(checkpointLimit) || checkpointLimit <= 0) return null;
+  let data;
+  try { data = JSON.parse(jsonText); } catch { return null; }
+  if (!data || typeof data !== 'object' || !data.models || typeof data.models !== 'object') return null;
+  const limit = Math.floor(checkpointLimit);
+  let changed = false;
+  for (const m of Object.values(data.models)) {
+    if (!m || typeof m !== 'object') continue;
+    if (!Number.isFinite(m.maxTokens) || m.maxTokens < limit + MIN_MODEL_OUTPUT_HEADROOM) continue;
+    const exp = m.modelExperiments?.experiments?.CASCADE_USE_EXPERIMENT_CHECKPOINTER;
+    if (!exp || typeof exp.stringValue !== 'string') continue;
+    let cfg;
+    try { cfg = JSON.parse(exp.stringValue); } catch { continue; }
+    if (!cfg || typeof cfg !== 'object') continue;
+    const curLim = Number(cfg.max_token_limit);
+    if (!Number.isFinite(curLim) || curLim < limit) {
+      cfg.max_token_limit = String(limit);
+      exp.stringValue = JSON.stringify(cfg);
+      changed = true;
+    }
+    // agy acp triggers at min(max_token_limit, maxTokens - maxOutputTokens); cap maxOutputTokens so headroom >= limit.
+    const maxOutCap = m.maxTokens - limit;
+    if (Number.isFinite(m.maxOutputTokens) && m.maxOutputTokens > maxOutCap) {
+      m.maxOutputTokens = maxOutCap;
+      changed = true;
+    }
+  }
+  return changed ? JSON.stringify(data) : null;
+}
+
 // Unwrap CCPA outer envelope ({ project, requestId, requestType, model, request: {...} }) vs direct Gemini body.
 export function geminiInner(parsed) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { inner: null, isCCPA: false };

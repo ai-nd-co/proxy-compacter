@@ -11,7 +11,7 @@ import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 import { alignedEnv, applyRule, envKey, hasThinking, replayPlan, sha, stripAllThinking, stripThinkingWhere, thinkingKey } from './substitute.mjs';
-import { applyGeminiRule, geminiErrorType, geminiSessionKey, geminiToCanonical, geminiUsageToStandard, isGeminiGeneratePath, isGeminiMainThread, isGeminiSideRequest } from './gemini.mjs';
+import { applyGeminiRule, geminiErrorType, geminiSessionKey, geminiToCanonical, geminiUsageToStandard, isGeminiGeneratePath, isGeminiMainThread, isGeminiModelsPath, isGeminiSideRequest, rewriteGeminiModelLimits } from './gemini.mjs';
 import { RuleStore, Trigger, isMainThread, parseGraftList, requestEstimate, rereadSettings, ruleIdOf, sessionKey, usesHourCache } from './trigger.mjs';
 import { appendPrivate, checkTrustedFile, ensurePrivate, writeFileAtomic } from './safefs.mjs';
 
@@ -56,6 +56,9 @@ const whole = (v, d) => (/^\d{1,15}$/.test(String(v ?? '').trim()) && Number(v) 
 const MAX_BODY = whole(process.env.COMPACT_MAX_BODY_BYTES, 128 * 1024 * 1024);
 const MAX_ACTIVE = whole(process.env.COMPACT_MAX_REQUESTS, 256);
 const MAX_BUFFERED = whole(process.env.COMPACT_MAX_BUFFERED_BYTES, 512 * 1024 * 1024);
+const GEMINI_CHECKPOINT_LIMIT = whole(process.env.COMPACT_GEMINI_CHECKPOINT_LIMIT, 0);
+const MODELS_REWRITE_MAX = 4 * 1024 * 1024;
+const MODELS_INFLATE_MAX = 8 * 1024 * 1024;
 let active = 0, buffered = 0;
 // the unauthenticated connectivity checks have their own small budget and a short deadline
 const MAX_HELLO = 8, HELLO_MS = 10_000;
@@ -771,6 +774,49 @@ function handle(req, res, kind) {
     up = (UPSTREAM.protocol === 'http:' ? http : https).request({ hostname: UPSTREAM_HOST, port: UPSTREAM.port || (UPSTREAM.protocol === 'http:' ? 80 : 443), path: req.url, method: req.method, headers }, (ur) => {
       const h = { ...ur.headers };
       delete h['transfer-encoding']; delete h['connection'];
+      if (GEMINI_CHECKPOINT_LIMIT > 0 && req.method === 'POST' && isGeminiModelsPath(req.url) && ur.statusCode === 200) {
+        const respChunks = [];
+        let respBytes = 0;
+        let overflow = false;
+        ur.on('error', (e) => { console.error(`upstream response error #${n}: ${e.code || e.message}`); res.destroy(); });
+        ur.on('data', (c) => {
+          if (overflow) { res.write(c); return; }
+          if (respBytes + c.length > MODELS_REWRITE_MAX) {
+            overflow = true;
+            res.writeHead(ur.statusCode, h);
+            for (const prev of respChunks) res.write(prev);
+            respChunks.length = 0;
+            res.write(c);
+            return;
+          }
+          respChunks.push(c);
+          respBytes += c.length;
+        });
+        ur.on('end', () => {
+          if (overflow) { res.end(); return; }
+          const rawBuf = Buffer.concat(respChunks);
+          try {
+            const ce = String(ur.headers['content-encoding'] || '').trim().toLowerCase();
+            let plainBuf = rawBuf;
+            if (ce === 'gzip' || ce === 'x-gzip') plainBuf = zlib.gunzipSync(rawBuf, { maxOutputLength: MODELS_INFLATE_MAX });
+            else if (ce === 'deflate') plainBuf = zlib.inflateSync(rawBuf, { maxOutputLength: MODELS_INFLATE_MAX });
+            else if (ce === 'br') plainBuf = zlib.brotliDecompressSync(rawBuf, { maxOutputLength: MODELS_INFLATE_MAX });
+            else if (ce && ce !== 'identity') throw new Error(`unsupported encoding ${ce}`);
+            const rewritten = rewriteGeminiModelLimits(plainBuf.toString('utf8'), GEMINI_CHECKPOINT_LIMIT);
+            if (rewritten) {
+              const outBuf = Buffer.from(rewritten);
+              const outH = { ...h, 'content-length': String(outBuf.length) };
+              delete outH['content-encoding'];
+              res.writeHead(ur.statusCode, outH);
+              res.end(outBuf);
+              return;
+            }
+          } catch (e) { console.error(`models limit rewrite skipped #${n}: ${e.message}`); }
+          res.writeHead(ur.statusCode, { ...h, 'content-length': String(rawBuf.length) });
+          res.end(rawBuf);
+        });
+        return;
+      }
       res.writeHead(ur.statusCode, h);
       if (isMsg && !isCount) usageTee(ur, { n, url: pathOnly(req.url), session, main, applied, substitutionFailed, bytes: body.length, t: new Date().toISOString() },
         // no new background compaction once stopping: the exit would cut it (the usage is still recorded for the next process)
