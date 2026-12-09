@@ -12,6 +12,7 @@
 //  - synthetic read_file replays use thoughtSignature: 'skip_thought_signature_validator'
 //  - kept-tail raw contents keep their original thoughtSignatures byte-for-byte
 //  - byte-identical substituted prefix achieves ~85% implicit prefix cache hits (cachedContentTokenCount)
+import crypto from 'node:crypto';
 import { canon, READS_NOTE, renderChangedFiles, renderSkillsText, sha } from './substitute.mjs';
 
 export const GEMINI_PROTOCOL = Symbol('proxy-compacter.gemini');
@@ -339,8 +340,20 @@ export function geminiToCanonical(parsed) {
   return body;
 }
 
+const CRED_HASH_CACHE = new Map();
+function credHash(credTag) {
+  const s = String(credTag);
+  const hit = CRED_HASH_CACHE.get(s);
+  if (hit) return hit;
+  // Memory-hard KDF (cached per unique credential) so upstream API keys/tokens are never hashed with bare SHA-256.
+  const out = crypto.scryptSync(s, 'proxy-compacter:gemini-cred-v1', 8).toString('hex').slice(0, 8);
+  if (CRED_HASH_CACHE.size >= 128) CRED_HASH_CACHE.clear();
+  CRED_HASH_CACHE.set(s, out);
+  return out;
+}
+
 // Partition Gemini rules and trigger state strictly by protocol ('gemini-'), upstream project/credential, and conversation id.
-// Direct requests without a session id include a hash of the upstream credential header (never logged) so distinct accounts
+// Direct requests without a session id include a KDF tag of the upstream credential header (never logged) so distinct accounts
 // never share trigger state or rules.
 export function geminiSessionKey(parsed, canonical, credTag = '') {
   const { inner, isCCPA } = geminiInner(parsed);
@@ -354,7 +367,7 @@ export function geminiSessionKey(parsed, canonical, credTag = '') {
     if (typeof c === 'string' && SAFE_ID_RE.test(c)) { id = c; break; }
   }
   const m0Hash = Array.isArray(canonical?.messages) && canonical.messages.length ? sha(canon(canonical.messages[0])).slice(0, 10) : sha('').slice(0, 10);
-  const acct = credTag ? sha(String(credTag)).slice(0, 8) : 'nocred';
+  const acct = credTag ? credHash(credTag) : 'nocred';
   if (isCCPA) {
     const proj = typeof parsed?.project === 'string' && parsed.project ? sha(parsed.project).slice(0, 8) : 'noproj';
     return `gemini-ccpa-${proj}-${id || `anon_${acct}`}-${m0Hash}`;

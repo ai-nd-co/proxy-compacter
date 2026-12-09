@@ -106,7 +106,7 @@ test('unwrapAgyUserText preserves inner whitespace, handles inline close tags, a
 });
 
 test('geminiToCanonical pairs ID-less tool calls in FIFO order, preserves args/media/fileData, and isolates model text', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-gem-canon-'));
+  const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-gem-canon-')));
   const skillDir = path.join(tmpDir, '.claude', 'skills', 'demo-skill');
   fs.mkdirSync(skillDir, { recursive: true });
   const skillPath = path.join(skillDir, 'SKILL.md');
@@ -178,17 +178,22 @@ test('geminiToCanonical pairs ID-less tool calls in FIFO order, preserves args/m
     resume2PrefixHash(geminiToCanonical(ccpaReq(contents2)).messages, 6, 1),
   );
 
-  // Direct Gemini text is NOT unwrapped by the AGY XML parser (Codex R1 #9), and model-generated media is carried when includeAssistant=true
+  // Direct Gemini text is NOT unwrapped by the AGY XML parser (Codex R1 #9), and model-generated media is appended
+  // AFTER user attachments when includeAssistant=true so user attachment 1..N numbering stays aligned.
   const directBody = {
     contents: [
       { role: 'user', parts: [{ text: '<USER_REQUEST>\nliteral\n</USER_REQUEST>' }] },
-      { role: 'model', parts: [{ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }] },
+      { role: 'model', parts: [{ inlineData: { mimeType: 'image/png', data: 'TU9ERUw=' } }] },
+      { role: 'user', parts: [{ inlineData: { mimeType: 'image/jpeg', data: 'VVNFUg==' } }] },
     ],
   };
   const directCanon = geminiToCanonical(directBody);
   assert.equal(directCanon.messages[0].content[0].text, '<USER_REQUEST>\nliteral\n</USER_REQUEST>');
-  assert.equal(spanAttachments(directCanon.messages, false).length, 0);
-  assert.equal(spanAttachments(directCanon.messages, true).length, 1);
+  assert.equal(spanAttachments(directCanon.messages, false).length, 1);
+  const allAtt = spanAttachments(directCanon.messages, true);
+  assert.equal(allAtt.length, 2);
+  assert.equal(allAtt[0].source.media_type, 'image/jpeg');
+  assert.equal(allAtt[1].source.media_type, 'image/png');
 
   const cut = chooseCut(canon1.messages, null, 0.5);
   assert.ok(cut && cut.keepHead === 1 && cut.cut >= 1 && cut.cut < contents.length - 1);
@@ -271,7 +276,7 @@ test('RuleStore isolates gemini rules from Anthropic and across distinct gemini 
 });
 
 test('hubNameOf and roleByHubName resolve AGY hub header and -agy fallback safely', { skip: process.platform === 'win32' && 'POSIX pin path regex' }, () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-gem-role-'));
+  const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-gem-role-')));
   const roleDir = path.join(tmpDir, 'prompts', 'tracks');
   fs.mkdirSync(roleDir, { recursive: true });
   const baseRole = path.join(roleDir, 'sample-track.md');

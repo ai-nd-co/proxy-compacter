@@ -58,14 +58,18 @@ export function isClientContinuation(message, isGemini = false) {
 const ATTACHMENT_TYPES = new Set(['image', 'document']);
 
 // User-supplied attachments in a span: carried forward verbatim next to the summary, since text can't hold them.
-// For Gemini (`includeAssistant`), also carries model-generated media (inlineData/fileData) so later turns can inspect it.
+// For Gemini (`includeAssistant`), also appends model-generated media (inlineData/fileData) AFTER all user attachments
+// so user attachment numbering in compactor.mjs (`attachment 1..N`) stays aligned with replay order.
 export function spanAttachments(messages, includeAssistant = false) {
-  const out = [];
+  const userOut = [];
+  const modelOut = [];
   for (const m of messages) {
-    if ((m.role !== 'user' && !(includeAssistant && m.role === 'assistant')) || !Array.isArray(m.content)) continue;
-    for (const b of m.content) if (ATTACHMENT_TYPES.has(b.type)) { const { cache_control, ...rest } = b; out.push(rest); }
+    if (!Array.isArray(m.content)) continue;
+    const target = m.role === 'user' ? userOut : (includeAssistant && m.role === 'assistant' ? modelOut : null);
+    if (!target) continue;
+    for (const b of m.content) if (ATTACHMENT_TYPES.has(b.type)) { const { cache_control, ...rest } = b; target.push(rest); }
   }
-  return out;
+  return modelOut.length ? [...userOut, ...modelOut] : userOut;
 }
 
 // Files changed in a span: written by the agent's file tools, or by common shell writes (sed -i, redirection, tee).
