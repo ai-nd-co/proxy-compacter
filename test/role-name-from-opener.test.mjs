@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { RuleStore, Trigger, openerNameOf, roleByHubName } from '../src/trigger.mjs';
+import { RuleStore, Trigger, openerNameOf, resumeNameOf, roleByHubName } from '../src/trigger.mjs';
 import { renderStack } from '../src/compactor.mjs';
 
 const msg = (role, content) => ({ role, content });
@@ -148,4 +148,34 @@ test('trigger: an opener quoted in a later message pins nothing; role dir unset 
   assert.ok(r, logs.join('\n'));
   assert.deepEqual(r.pinned ?? [], [], 'no role dir: off');
   assert.ok(!logs.some((m) => m.includes('opener name')));
+});
+
+// after Claude Code's own compaction the first user message is the continuation summary; a configured lead (here an
+// invented launcher prompt) in a later user message names the track
+const LEAD = 'You were resumed by the night launcher.';
+const CONT = 'This session is being continued from a previous conversation that ran out of context. You are the decoy track in the summary.';
+const resumed = (...later) => ({ messages: [msg('user', [text(CONT)]), msg('assistant', [text('ok')]), ...later] });
+
+test('resumeNameOf: the newest user message starting with a configured lead names the track; nothing without leads', () => {
+  const b = resumed(msg('user', [text(`${LEAD} You are the chatdesk track, and the lead talks to you in its group.`)]), msg('assistant', [text('ok')]),
+    msg('user', [...REMINDERS, text(`${LEAD} You are the \`beaconry\` track.`)]));
+  assert.equal(openerNameOf(b), null, 'the first message is the continuation summary');
+  assert.equal(resumeNameOf(b, [LEAD]), 'beaconry', 'the newest one, after reminders');
+  assert.equal(resumeNameOf(b, []), null, 'no leads configured');
+  assert.equal(resumeNameOf(resumed(msg('user', [text(`Please note: ${LEAD} You are the chatdesk track.`)])), [LEAD]), null, 'the lead must start the typed text');
+  assert.equal(resumeNameOf(resumed(msg('user', [text(`${LEAD} Carry on with the chatdesk track work.`)])), [LEAD]), null, 'the opener must follow the lead');
+  assert.equal(resumeNameOf(resumed(msg('user', [text('<system-reminder>\nunclosed'), text(`${LEAD} You are the decoy track.`)])), [LEAD]), null, 'nothing after an unclosed reminder');
+});
+
+test('roleByHubName: a hub name and a first-message opener win over a resume prompt; the resume prompt finds the role otherwise', () => {
+  const t = ws();
+  const role = t.w('ai/prompts/tracks/chatdesk.md', '# Chatdesk\nrules\n');
+  t.w('ai/prompts/tracks/beaconry.md', '# Beaconry\n');
+  const logs = [];
+  const b = resumed(msg('user', [text(`${LEAD} You are the chatdesk track.`)]));
+  assert.deepEqual(roleByHubName(b, { roleDir: t.tracks, pin: PIN, log: (m) => logs.push(m), openerLeads: [LEAD] }), [role]);
+  assert.ok(logs.includes(`role file by resume prompt: chatdesk -> ${role}`), logs.join('\n'));
+  assert.deepEqual(roleByHubName(b, { roleDir: t.tracks, pin: PIN }), [], 'no leads: no role');
+  const opened = { messages: [msg('user', [text('You are the beaconry track.')]), msg('assistant', [text('ok')]), msg('user', [text(`${LEAD} You are the chatdesk track.`)])] };
+  assert.equal(path.basename(roleByHubName(opened, { roleDir: t.tracks, pin: PIN, openerLeads: [LEAD] })[0]), 'beaconry.md', 'the first-message opener wins');
 });
