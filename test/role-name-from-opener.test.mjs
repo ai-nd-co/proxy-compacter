@@ -164,6 +164,7 @@ test('resumeNameOf: the newest user message starting with a configured lead name
   assert.equal(resumeNameOf(b, []), null, 'no leads configured');
   assert.equal(resumeNameOf(resumed(msg('user', [text(`Please note: ${LEAD} You are the chatdesk track.`)])), [LEAD]), null, 'the lead must start the typed text');
   assert.equal(resumeNameOf(resumed(msg('user', [text(`${LEAD} Carry on with the chatdesk track work.`)])), [LEAD]), null, 'the opener must follow the lead');
+  assert.equal(resumeNameOf(resumed(msg('user', [text('<system-reminder>\nunclosed'), text(`${LEAD} You are the decoy track.`)])), [LEAD]), null, 'nothing after an unclosed reminder');
 });
 
 test('roleByHubName: a hub name and a first-message opener win over a resume prompt; the resume prompt finds the role otherwise', () => {

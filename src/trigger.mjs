@@ -870,6 +870,7 @@ export function resumeNameOf(body, leads = []) {
   for (let i = users.length - 1; i >= 0; i--) {
     for (const t of textsOf(users[i].content)) {
       const typed = typedAfterReminders(t);
+      if (typed === null) break;   // an unclosed reminder: nothing after it in this message is typed text
       if (!typed) continue;
       for (const lead of ls) {
         if (!typed.startsWith(lead)) continue;
