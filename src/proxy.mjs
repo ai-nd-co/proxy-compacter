@@ -12,7 +12,7 @@ import zlib from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 import { alignedEnv, applyRule, envKey, hasThinking, replayPlan, sha, stripAllThinking, stripThinkingWhere, thinkingKey } from './substitute.mjs';
 import { applyGeminiRule, geminiErrorType, geminiSessionKey, geminiToCanonical, geminiUsageToStandard, isGeminiGeneratePath, isGeminiMainThread, isGeminiSideRequest } from './gemini.mjs';
-import { RuleStore, Trigger, isMainThread, parseGraftList, readRootsOf, requestEstimate, rereadSettings, ruleIdOf, sessionKey, usesHourCache } from './trigger.mjs';
+import { RuleStore, Trigger, isMainThread, parseGraftList, requestEstimate, rereadSettings, ruleIdOf, sessionKey, usesHourCache } from './trigger.mjs';
 import { appendPrivate, checkTrustedFile, ensurePrivate, writeFileAtomic } from './safefs.mjs';
 
 const PORT = Number(process.env.PORT || 8788);
@@ -138,8 +138,8 @@ const trigger = store && new Trigger({
   // COMPACT_ROLE_DIR) and named workspaces for read-first paths (COMPACT_READ_FIRST_ROOTS). Unset = off.
   roleDir: reread.roleDir,
   roots: reread.roots,
-  // every re-read, pinned and captured-skill file must lie inside one of these directories (COMPACT_READ_ROOTS)
-  readRoots: reread.readRoots ?? (process.platform === 'linux' ? readRootsOf() : []),
+  // every re-read and pinned file must lie inside one of these directories (COMPACT_READ_ROOTS; rereadSettings)
+  readRoots: reread.readRoots,
   // Do not start a background compaction for less than this many estimated tokens (0 = no floor).
   minSpan: Number(process.env.COMPACT_MIN_SPAN || 40_000),
   // Layout 3 writes the full original of each compacted part here, for the agent to read back.
@@ -327,14 +327,14 @@ function geminiUsageTee(res, meta, onUsage) {
   if (ce === 'gzip' || ce === 'x-gzip') stream = res.pipe(zlib.createGunzip());
   else if (ce === 'deflate') stream = res.pipe(zlib.createInflate());
   else if (ce === 'br') stream = res.pipe(zlib.createBrotliDecompress());
-  if (stream !== res) stream.on('error', () => {});
-
   let buf = '';
   let errBuf = '';
   let eventLines = [];
   let eventBytes = 0;
+  let eventOverflow = false;
   let lastUsage = null;
   let lastError = null;
+  let finalized = false;
   const takeEvent = (ev) => {
     const um = ev?.response?.usageMetadata || ev?.usageMetadata;
     const u = geminiUsageToStandard(um);
@@ -345,20 +345,35 @@ function geminiUsageTee(res, meta, onUsage) {
     }
   };
   const flushEvent = () => {
+    const overflow = eventOverflow;
+    eventOverflow = false;
     if (!eventLines.length) return;
-    const payload = eventLines.join('\n');
+    const payload = overflow ? '' : eventLines.join('\n');
     eventLines = [];
     eventBytes = 0;
+    if (!payload) return;
     try { takeEvent(JSON.parse(payload)); } catch {}
   };
   const consumeLine = (rawLine) => {
     const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
     if (!line) { flushEvent(); return; }
     if (line.startsWith('data:')) {
+      if (eventOverflow) return;
       const d = line.slice(5).trimStart();
-      if (eventBytes + d.length <= JSON_MAX) { eventLines.push(d); eventBytes += d.length; }
+      if (eventBytes + d.length + 1 > JSON_MAX) { eventOverflow = true; eventLines = []; eventBytes = 0; return; }
+      eventLines.push(d);
+      eventBytes += d.length + 1;
     }
   };
+  const finalize = () => {
+    if (finalized) return;
+    finalized = true;
+    const error = res.statusCode >= 400 ? (lastError || geminiErrorType(errBuf || buf)) : undefined;
+    if (error) console.error(`ERROR #${meta.n} ${res.statusCode}: ${error}`);
+    if (USAGE_LOG) { try { appendPrivate(USAGE_LOG, JSON.stringify({ ...meta, status: res.statusCode, usage: usageNumbers(lastUsage || {}), error }) + '\n'); } catch (e) { console.error(`usage log write failed: ${e.code || e.message}`); } }
+    if (res.statusCode === 200 && lastUsage) { try { onUsage?.(lastUsage); } catch (e) { console.error(`usage handling failed #${meta.n}: ${e.message}`); } }
+  };
+  if (stream !== res) stream.on('error', () => finalize());
   stream.on('data', (c) => {
     const text = c.toString('utf8');
     if (res.statusCode >= 400 && errBuf.length < ERR_MAX) errBuf += text.slice(0, ERR_MAX - errBuf.length);
@@ -368,6 +383,7 @@ function geminiUsageTee(res, meta, onUsage) {
       buf = '';
       eventLines = [];
       eventBytes = 0;
+      eventOverflow = true;
       return;
     }
     buf += text;
@@ -388,10 +404,7 @@ function geminiUsageTee(res, meta, onUsage) {
         else takeEvent(parsed);
       } catch {}
     }
-    const error = res.statusCode >= 400 ? (lastError || geminiErrorType(errBuf || buf)) : undefined;
-    if (error) console.error(`ERROR #${meta.n} ${res.statusCode}: ${error}`);
-    if (USAGE_LOG) { try { appendPrivate(USAGE_LOG, JSON.stringify({ ...meta, status: res.statusCode, usage: usageNumbers(lastUsage || {}), error }) + '\n'); } catch (e) { console.error(`usage log write failed: ${e.code || e.message}`); } }
-    if (res.statusCode === 200 && lastUsage) { try { onUsage?.(lastUsage); } catch (e) { console.error(`usage handling failed #${meta.n}: ${e.message}`); } }
+    finalize();
   });
 }
 
@@ -611,7 +624,8 @@ function handle(req, res, kind) {
         const geminiSide = isGemini && isGeminiSideRequest(rawParsed);
         parsed = isGemini ? geminiToCanonical(rawParsed) : rawParsed;
         if (!parsed) throw new Error('invalid request body');
-        session = isGemini ? geminiSessionKey(rawParsed, parsed) : sessionKey(parsed);
+        const geminiCred = isGemini ? String(req.headers['x-goog-api-key'] || req.headers.authorization || new URL(req.url, 'http://localhost').searchParams.get('key') || '') : '';
+        session = isGemini ? geminiSessionKey(rawParsed, parsed, geminiCred) : sessionKey(parsed);
         main = isGemini ? isGeminiMainThread(rawParsed) : (!isCount && isMainThread(parsed));
         if (!geminiSide) {
           const betas = isGemini ? [] : String(req.headers['anthropic-beta'] || '').split(',').map((b) => b.trim());

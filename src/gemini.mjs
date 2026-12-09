@@ -14,6 +14,7 @@
 //  - byte-identical substituted prefix achieves ~85% implicit prefix cache hits (cachedContentTokenCount)
 import { canon, READS_NOTE, renderChangedFiles, renderSkillsText, sha } from './substitute.mjs';
 
+export const GEMINI_PROTOCOL = Symbol('proxy-compacter.gemini');
 export const GEMINI_SKIP_THOUGHT_SIGNATURE = 'skip_thought_signature_validator';
 export const GEMINI_READS_CALL_ID = 'call_proxycompacter_read_';
 
@@ -80,24 +81,26 @@ const AGY_USER_TAGS = [
   { open: '<SYSTEM_MESSAGE>', close: '</SYSTEM_MESSAGE>', kind: 'notification' },
 ];
 
-// Find the closing tag at a line boundary when available (\n</TAG> followed by \n or EOF, or </TAG> at bodyStart),
-// falling back to the next exact close tag so pasted inline mentions of </USER_REQUEST> don't split the envelope.
-function findEnvelopeClose(text, closeTag, bodyStart) {
-  if (text.startsWith(closeTag, bodyStart)) {
+// Find the closing tag within [bodyStart, limit) preferring a line-delimited close (\n</TAG> followed by \n or EOF),
+// falling back to the first exact close within [bodyStart, limit) so searching stays O(n) and never merges envelopes.
+function findEnvelopeClose(text, closeTag, bodyStart, limit) {
+  const sliceEnd = Math.min(text.length, limit);
+  if (bodyStart + closeTag.length <= sliceEnd && text.startsWith(closeTag, bodyStart)) {
     const after = bodyStart + closeTag.length;
-    if (after === text.length || text[after] === '\n' || text[after] === '\r') return bodyStart;
+    if (after === sliceEnd || text[after] === '\n' || text[after] === '\r') return bodyStart;
   }
   const nlClose = `\n${closeTag}`;
   let searchFrom = bodyStart;
-  while (searchFrom < text.length) {
+  while (searchFrom < sliceEnd) {
     const idx = text.indexOf(nlClose, searchFrom);
-    if (idx < 0) break;
+    if (idx < 0 || idx + 1 + closeTag.length > sliceEnd) break;
     const tagStart = idx + 1;
     const after = tagStart + closeTag.length;
-    if (after === text.length || text[after] === '\n' || text[after] === '\r') return tagStart;
+    if (after === sliceEnd || text[after] === '\n' || text[after] === '\r') return tagStart;
     searchFrom = tagStart + closeTag.length;
   }
-  return text.indexOf(closeTag, bodyStart);
+  const raw = text.indexOf(closeTag, bodyStart);
+  return raw >= 0 && raw + closeTag.length <= sliceEnd ? raw : -1;
 }
 
 function stripEnvelopeNewlines(s) {
@@ -130,7 +133,14 @@ export function unwrapAgyUserText(text) {
     if (before.trim()) blocks.push({ type: 'text', text: stripEnvelopeNewlines(before) });
     const spec = AGY_USER_TAGS[bestK];
     const bodyStart = bestPos + spec.open.length;
-    const closeIdx = findEnvelopeClose(text, spec.close, bodyStart);
+    // Bound close search to the next known envelope tag so an unclosed tag never merges neighboring envelopes (O(n)).
+    let nextOpen = text.length;
+    for (let k = 0; k < AGY_USER_TAGS.length; k++) {
+      let cand = nextIdx[k];
+      if (cand >= 0 && cand < bodyStart) cand = text.indexOf(AGY_USER_TAGS[k].open, bodyStart);
+      if (cand >= 0 && cand < nextOpen) nextOpen = cand;
+    }
+    const closeIdx = findEnvelopeClose(text, spec.close, bodyStart, nextOpen);
     if (closeIdx < 0) {
       const rest = text.slice(bestPos);
       if (rest.trim()) blocks.push({ type: 'text', text: rest });
@@ -188,25 +198,28 @@ function functionResponseContent(fr) {
   if (typeof resp === 'string') text = resp;
   else if (resp && typeof resp === 'object' && !Array.isArray(resp)) {
     const keys = Object.keys(resp);
+    // Preserve exact key distinction: only single-key { output: "..." } (AGY's standard shape) unwraps directly;
+    // any other object shape serializes as JSON so { output: "x" } and { result: "x" } never hash identically.
     if (keys.length === 1 && typeof resp.output === 'string') text = resp.output;
-    else if (keys.length === 1 && typeof resp.result === 'string') text = resp.result;
-    else if (keys.length === 1 && typeof resp.error === 'string') text = resp.error;
     else { try { text = JSON.stringify(resp); } catch { text = ''; } }
   } else if (resp != null) {
     text = String(resp);
   }
   const extraParts = Array.isArray(fr?.parts) ? fr.parts : [];
-  if (!extraParts.length) return text;
+  if (!extraParts.length) return { content: text, media: [] };
   const blocks = [];
+  const media = [];
   if (text) blocks.push({ type: 'text', text });
   for (const ep of extraParts) {
     if (!ep || typeof ep !== 'object') continue;
-    const media = mediaPartToCanonical(ep);
-    if (media) blocks.push(media);
-    else if (typeof ep.text === 'string') blocks.push({ type: 'text', text: ep.text });
+    const m = mediaPartToCanonical(ep);
+    if (m) {
+      media.push(m);
+      blocks.push({ type: 'text', text: `[tool media: ${m.source?.media_type || m.type}]` });
+    } else if (typeof ep.text === 'string') blocks.push({ type: 'text', text: ep.text });
     else { try { blocks.push({ type: 'text', text: JSON.stringify(ep) }); } catch {} }
   }
-  return blocks.length ? blocks : text;
+  return { content: blocks.length ? blocks : text, media };
 }
 
 // Convert one Gemini Content entry to one canonical Anthropic-shaped message.
@@ -226,24 +239,28 @@ function contentToCanonical(c, index, { isCCPA, pendingCalls, nextSeq }) {
     if (p.functionResponse) {
       const fr = p.functionResponse;
       const fname = typeof fr.name === 'string' ? fr.name : 'tool';
-      let callId = fr.id ? String(fr.id) : '';
+      // Disjoint namespaces ('id:' vs 'gen:') so generated FIFO IDs can never collide with upstream IDs.
+      let callId = fr.id ? `id:${String(fr.id)}` : '';
       if (!callId) {
         const q = pendingCalls.get(fname);
-        callId = q && q.length ? q.shift() : `fr_orphan_${fname}_${index}_${pi}`;
+        callId = q && q.length ? q.shift() : `gen:orphan_${fname}_${index}_${pi}`;
       }
       const isError = Boolean(fr.response && typeof fr.response === 'object' && fr.response.error);
+      const { content: frContent, media: frMedia } = functionResponseContent(fr);
       blocks.push({
         type: 'tool_result',
         tool_use_id: callId,
-        content: functionResponseContent(fr),
+        content: frContent,
         ...(isError ? { is_error: true } : {}),
       });
+      // Promote multimodal tool-response parts to top-level user media so spanAttachments & applyGeminiRule carry them.
+      for (const m of frMedia) blocks.push(m);
     } else if (p.functionCall) {
       const fc = p.functionCall;
       const fname = typeof fc.name === 'string' ? fc.name : 'unknown';
-      let callId = fc.id ? String(fc.id) : '';
+      let callId = fc.id ? `id:${String(fc.id)}` : '';
       if (!callId) {
-        callId = `fc_${fname}_${nextSeq()}`;
+        callId = `gen:${fname}_${nextSeq()}`;
         if (!pendingCalls.has(fname)) pendingCalls.set(fname, []);
         pendingCalls.get(fname).push(callId);
       }
@@ -263,7 +280,9 @@ function contentToCanonical(c, index, { isCCPA, pendingCalls, nextSeq }) {
         else blocks.push({ type: 'text', text: p.text });
       } else if (hasFuncResp && rawRole === 'model') {
         // Model text sharing a Content with functionResponse must never be attributed to the user/owner.
-        blocks.push({ type: 'text', text: `<system-reminder>\n${p.text}\n</system-reminder>` });
+        // Neutralize any literal closing tag so it cannot escape the reminder wrapper.
+        const safeText = p.text.replace(/<\/system-reminder>/gi, '< /system-reminder>');
+        blocks.push({ type: 'text', text: `<system-reminder>\n${safeText}\n</system-reminder>` });
       } else {
         blocks.push({ type: 'text', text: p.text });
       }
@@ -297,26 +316,17 @@ export function geminiToCanonical(parsed) {
     system,
     tools,
     messages,
-    _protocol: 'gemini',
   };
-  // Attach raw envelope non-enumerably so rule publication projection (projected()) can measure exact Gemini output.
+  // Attach trusted Symbol protocol marker and raw envelope non-enumerably (unforgeable by caller JSON).
+  Object.defineProperty(body, GEMINI_PROTOCOL, { value: true, enumerable: false });
   Object.defineProperty(body, '_geminiRaw', { value: parsed, enumerable: false, configurable: true });
   return body;
 }
 
-// Hash only non-reminder parts of messages[0] when available, so volatile harness metadata cannot rotate the key.
-function stableOpenerDigest(m0) {
-  if (!m0) return sha('').slice(0, 10);
-  if (Array.isArray(m0.content)) {
-    const nonMeta = m0.content.filter((b) => !(b?.type === 'text' && typeof b.text === 'string' && b.text.startsWith('<system-reminder>\n')));
-    if (nonMeta.length) return sha(canon({ ...m0, content: nonMeta })).slice(0, 10);
-  }
-  return sha(canon(m0)).slice(0, 10);
-}
-
-// Partition Gemini rules and trigger state strictly by protocol ('gemini-'), upstream project/mode, and conversation id.
-// Direct requests without a session id get 'gemini-direct-anon-' (never borrows/aligns across anonymous callers).
-export function geminiSessionKey(parsed, canonical) {
+// Partition Gemini rules and trigger state strictly by protocol ('gemini-'), upstream project/credential, and conversation id.
+// Direct requests without a session id include a hash of the upstream credential header (never logged) so distinct accounts
+// never share trigger state or rules.
+export function geminiSessionKey(parsed, canonical, credTag = '') {
   const { inner, isCCPA } = geminiInner(parsed);
   let id = null;
   const candidates = [
@@ -327,15 +337,16 @@ export function geminiSessionKey(parsed, canonical) {
   for (const c of candidates) {
     if (typeof c === 'string' && SAFE_ID_RE.test(c)) { id = c; break; }
   }
-  const m0Hash = Array.isArray(canonical?.messages) && canonical.messages.length ? stableOpenerDigest(canonical.messages[0]) : sha('').slice(0, 10);
+  const m0Hash = Array.isArray(canonical?.messages) && canonical.messages.length ? sha(canon(canonical.messages[0])).slice(0, 10) : sha('').slice(0, 10);
+  const acct = credTag ? sha(String(credTag)).slice(0, 8) : 'nocred';
   if (isCCPA) {
     const proj = typeof parsed?.project === 'string' && parsed.project ? sha(parsed.project).slice(0, 8) : 'noproj';
-    return `gemini-ccpa-${proj}-${id || 'anon'}-${m0Hash}`;
+    return `gemini-ccpa-${proj}-${id || `anon_${acct}`}-${m0Hash}`;
   }
-  return `gemini-direct-${id || 'anon'}-${m0Hash}`;
+  return `gemini-direct-${acct}-${id || 'anon'}-${m0Hash}`;
 }
 
-export const isAnonymousGeminiSession = (session) => typeof session === 'string' && /^gemini-(?:ccpa-[^-]+-|direct-)anon-/.test(session);
+export const isAnonymousGeminiSession = (session) => typeof session === 'string' && /^gemini-(?:ccpa-[^-]+-anon_|direct-[^-]+-anon-)/.test(session);
 
 // Render re-read/pinned files as plain text fallback (used on direct Gemini API or when read_file is absent).
 function renderReadsAsText(reads) {
@@ -400,9 +411,14 @@ export function applyGeminiRule(parsed, rule) {
         { text: READS_NOTE },
         ...rule.reads.map((r, i) => {
           const args = { Path: r.input?.file_path || '' };
-          if (Number.isInteger(r.input?.offset) && r.input.offset > 0) {
+          const hasOffset = Number.isInteger(r.input?.offset) && r.input.offset > 0;
+          const hasLimit = Number.isInteger(r.input?.limit) && r.input.limit > 0;
+          if (hasLimit) {
+            const start = hasOffset ? r.input.offset : 1;
+            args.StartLine = start;
+            args.EndLine = start + r.input.limit - 1;
+          } else if (hasOffset) {
             args.StartLine = r.input.offset;
-            if (Number.isInteger(r.input?.limit) && r.input.limit > 0) args.EndLine = r.input.offset + r.input.limit - 1;
           }
           return {
             functionCall: { id: `${GEMINI_READS_CALL_ID}${i + 1}`, name: 'read_file', args },

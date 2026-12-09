@@ -666,7 +666,7 @@ export function estTokensOf(value) {
     case 'thinking': return Math.ceil((value.thinking || '').length / 3.5) + Math.max(0, Math.ceil(((value.signature || '').length - SIG_BASE) / SIG_BYTES_PER_TOKEN));
     case 'redacted_thinking': return Math.max(0, Math.ceil(((value.data || '').length - SIG_BASE) / SIG_BYTES_PER_TOKEN));
     case 'image': return value.source?.type === 'base64' ? 1600 : 100;
-    case 'document': return value.source?.type === 'base64' ? Math.ceil((value.source.data || '').length * 0.75 / 4) : estTokensOf(value.source?.content ?? value.source?.data ?? '');
+    case 'document': return value.source?.type === 'base64' ? Math.ceil((value.source.data || '').length * 0.75 / 4) : value.source?.type === 'gemini_file_data' ? 1600 : estTokensOf(value.source?.content ?? value.source?.data ?? '');
     case 'tool_result': return 8 + estTokensOf(value.content ?? '');
     case 'tool_use': return 8 + Math.ceil(JSON.stringify(value.input ?? {}).length / 3.5);
     case 'text': return Math.ceil((value.text || '').length / 3.5);
