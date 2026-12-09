@@ -8,10 +8,11 @@ import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 import { alignedEnv, applyRule, envKey, hasThinking, replayPlan, sha, stripAllThinking, stripThinkingWhere, thinkingKey } from './substitute.mjs';
-import { applyGeminiRule, geminiErrorType, geminiSessionKey, geminiToCanonical, geminiUsageToStandard, isGeminiGeneratePath, isGeminiMainThread } from './gemini.mjs';
-import { RuleStore, Trigger, isMainThread, parseGraftList, requestEstimate, rereadSettings, ruleIdOf, sessionKey, usesHourCache } from './trigger.mjs';
+import { applyGeminiRule, geminiErrorType, geminiSessionKey, geminiToCanonical, geminiUsageToStandard, isGeminiGeneratePath, isGeminiMainThread, isGeminiSideRequest } from './gemini.mjs';
+import { RuleStore, Trigger, isMainThread, parseGraftList, readRootsOf, requestEstimate, rereadSettings, ruleIdOf, sessionKey, usesHourCache } from './trigger.mjs';
 import { appendPrivate, checkTrustedFile, ensurePrivate, writeFileAtomic } from './safefs.mjs';
 
 const PORT = Number(process.env.PORT || 8788);
@@ -137,8 +138,8 @@ const trigger = store && new Trigger({
   // COMPACT_ROLE_DIR) and named workspaces for read-first paths (COMPACT_READ_FIRST_ROOTS). Unset = off.
   roleDir: reread.roleDir,
   roots: reread.roots,
-  // every re-read and pinned file must lie inside one of these directories (COMPACT_READ_ROOTS; rereadSettings)
-  readRoots: reread.readRoots,
+  // every re-read, pinned and captured-skill file must lie inside one of these directories (COMPACT_READ_ROOTS)
+  readRoots: reread.readRoots ?? (process.platform === 'linux' ? readRootsOf() : []),
   // Do not start a background compaction for less than this many estimated tokens (0 = no floor).
   minSpan: Number(process.env.COMPACT_MIN_SPAN || 40_000),
   // Layout 3 writes the full original of each compacted part here, for the agent to read back.
@@ -315,35 +316,79 @@ function usageTee(res, meta, onUsage, onThinking) {
 }
 
 // Reads a Gemini/CCPA SSE or JSON response as it streams through, translating usageMetadata to standard usage fields.
+// Decodes compressed responses on the tee copy only (never altering bytes piped to the client), parses complete SSE
+// events across multi-line data blocks, bounds all buffers, and preserves error status text for >= 400 responses.
 function geminiUsageTee(res, meta, onUsage) {
-  let buf = '';
   const sse = String(res.headers?.['content-type'] || '').includes('text/event-stream');
   const JSON_MAX = 32 * 1024 * 1024;
+  const ERR_MAX = 65_536;
+  const ce = String(res.headers?.['content-encoding'] || '').trim().toLowerCase();
+  let stream = res;
+  if (ce === 'gzip' || ce === 'x-gzip') stream = res.pipe(zlib.createGunzip());
+  else if (ce === 'deflate') stream = res.pipe(zlib.createInflate());
+  else if (ce === 'br') stream = res.pipe(zlib.createBrotliDecompress());
+  if (stream !== res) stream.on('error', () => {});
+
+  let buf = '';
+  let errBuf = '';
+  let eventLines = [];
+  let eventBytes = 0;
   let lastUsage = null;
-  const takeUsage = (ev) => {
+  let lastError = null;
+  const takeEvent = (ev) => {
     const um = ev?.response?.usageMetadata || ev?.usageMetadata;
     const u = geminiUsageToStandard(um);
     if (u) lastUsage = u;
+    if (res.statusCode >= 400 && !lastError && ev?.error) {
+      const e = geminiErrorType(JSON.stringify(ev));
+      if (e !== 'unknown') lastError = e;
+    }
   };
-  res.on('data', (c) => {
-    if (!sse) { if (buf.length < JSON_MAX) buf += c.toString('utf8'); return; }
-    buf += c.toString('utf8');
+  const flushEvent = () => {
+    if (!eventLines.length) return;
+    const payload = eventLines.join('\n');
+    eventLines = [];
+    eventBytes = 0;
+    try { takeEvent(JSON.parse(payload)); } catch {}
+  };
+  const consumeLine = (rawLine) => {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (!line) { flushEvent(); return; }
+    if (line.startsWith('data:')) {
+      const d = line.slice(5).trimStart();
+      if (eventBytes + d.length <= JSON_MAX) { eventLines.push(d); eventBytes += d.length; }
+    }
+  };
+  stream.on('data', (c) => {
+    const text = c.toString('utf8');
+    if (res.statusCode >= 400 && errBuf.length < ERR_MAX) errBuf += text.slice(0, ERR_MAX - errBuf.length);
+    if (!sse) { if (buf.length < JSON_MAX) buf += text.slice(0, JSON_MAX - buf.length); return; }
+    if (buf.length + text.length > JSON_MAX) {
+      // Bound partial line buffer so an oversized non-newline frame cannot exhaust memory.
+      buf = '';
+      eventLines = [];
+      eventBytes = 0;
+      return;
+    }
+    buf += text;
     let i;
     while ((i = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, i); buf = buf.slice(i + 1);
-      if (!line.startsWith('data:')) continue;
-      try { takeUsage(JSON.parse(line.slice(5))); } catch {}
+      consumeLine(buf.slice(0, i));
+      buf = buf.slice(i + 1);
     }
   });
-  res.on('end', () => {
-    if (!lastUsage && !sse) {
+  stream.on('end', () => {
+    if (sse) {
+      if (buf) consumeLine(buf);
+      flushEvent();
+    } else if (!lastUsage && buf) {
       try {
         const parsed = JSON.parse(buf);
-        if (Array.isArray(parsed)) parsed.forEach(takeUsage);
-        else takeUsage(parsed);
+        if (Array.isArray(parsed)) parsed.forEach(takeEvent);
+        else takeEvent(parsed);
       } catch {}
     }
-    const error = res.statusCode >= 400 ? geminiErrorType(buf) : undefined;
+    const error = res.statusCode >= 400 ? (lastError || geminiErrorType(errBuf || buf)) : undefined;
     if (error) console.error(`ERROR #${meta.n} ${res.statusCode}: ${error}`);
     if (USAGE_LOG) { try { appendPrivate(USAGE_LOG, JSON.stringify({ ...meta, status: res.statusCode, usage: usageNumbers(lastUsage || {}), error }) + '\n'); } catch (e) { console.error(`usage log write failed: ${e.code || e.message}`); } }
     if (res.statusCode === 200 && lastUsage) { try { onUsage?.(lastUsage); } catch (e) { console.error(`usage handling failed #${meta.n}: ${e.message}`); } }
@@ -558,83 +603,87 @@ function handle(req, res, kind) {
     const messagePath = req.method === 'POST' && /^\/v1\/messages(\/count_tokens)?(?:\?|$)/.exec(req.url);
     const isMsg = Boolean(messagePath);
     const isCount = Boolean(messagePath?.[1]);
-    const isGemini = !isMsg && req.method === 'POST' && isGeminiGeneratePath(req.url) && !req.headers['content-encoding'];
+    const reqCE = String(req.headers['content-encoding'] || '').trim().toLowerCase();
+    const isGemini = !isMsg && req.method === 'POST' && isGeminiGeneratePath(req.url) && (!reqCE || reqCE === 'identity');
     if ((isMsg || isGemini) && body.length) {
       try {
         const rawParsed = JSON.parse(body);
+        const geminiSide = isGemini && isGeminiSideRequest(rawParsed);
         parsed = isGemini ? geminiToCanonical(rawParsed) : rawParsed;
         if (!parsed) throw new Error('invalid request body');
         session = isGemini ? geminiSessionKey(rawParsed, parsed) : sessionKey(parsed);
         main = isGemini ? isGeminiMainThread(rawParsed) : (!isCount && isMainThread(parsed));
-        const betas = isGemini ? [] : String(req.headers['anthropic-beta'] || '').split(',').map((b) => b.trim());
-        const matched = () => store && Array.isArray(parsed.messages) ? store.matchAny(parsed.messages, session)?.rule || null : null;
-        let prepared, preparedFor;
-        const prepare = (candidate) => {
-          if (prepared && candidate === preparedFor) return prepared;
-          if (isGemini) {
-            if (!store || !candidate) {
+        if (!geminiSide) {
+          const betas = isGemini ? [] : String(req.headers['anthropic-beta'] || '').split(',').map((b) => b.trim());
+          const matched = () => store && Array.isArray(parsed.messages) ? store.matchAny(parsed.messages, session)?.rule || null : null;
+          let prepared, preparedFor;
+          const prepare = (candidate) => {
+            if (prepared && candidate === preparedFor) return prepared;
+            if (isGemini) {
+              if (!store || !candidate) {
+                preparedFor = candidate;
+                prepared = { body: received, applied: null, rule: null, env: null, binding: false, estimate: trigger ? requestEstimate(parsed) : 0 };
+                return prepared;
+              }
+              const appliedObj = applyGeminiRule(rawParsed, candidate);
+              const appliedCanon = geminiToCanonical(appliedObj);
               preparedFor = candidate;
-              prepared = { body: received, applied: null, rule: null, env: null, binding: false, estimate: trigger ? requestEstimate(parsed) : 0 };
+              prepared = {
+                body: Buffer.from(JSON.stringify(appliedObj)),
+                applied: candidate.prefixHash.slice(0, 12),
+                rule: candidate,
+                env: null,
+                binding: false,
+                estimate: trigger && appliedCanon ? requestEstimate(appliedCanon) : 0,
+              };
               return prepared;
             }
-            const appliedObj = applyGeminiRule(rawParsed, candidate);
-            const appliedCanon = geminiToCanonical(appliedObj);
+            const next = substitute(received, parsed, session, betas, candidate);
             preparedFor = candidate;
-            prepared = {
-              body: Buffer.from(JSON.stringify(appliedObj)),
-              applied: candidate.prefixHash.slice(0, 12),
-              rule: candidate,
-              env: null,
-              binding: false,
-              estimate: trigger && appliedCanon ? requestEstimate(appliedCanon) : 0,
-            };
+            prepared = { ...next, estimate: !isCount && trigger ? requestEstimate(next.body === received ? parsed : JSON.parse(next.body)) : 0 };
             return prepared;
-          }
-          const next = substitute(received, parsed, session, betas, candidate);
-          preparedFor = candidate;
-          prepared = { ...next, estimate: !isCount && trigger ? requestEstimate(next.body === received ? parsed : JSON.parse(next.body)) : 0 };
-          return prepared;
-        };
-        if (!isCount && compact && Array.isArray(parsed.tools) && parsed.tools.length && Array.isArray(parsed.messages) && parsed.messages.length) {
-          requestAt = trigger.onRequest(session, parsed, false);
-        }
-        let next = prepare(matched());
-        // the hold applies to every main request of a conversation whose idle-wake compaction is running
-        if (main && compact && trigger.idleMinTokens && (isGemini || usesHourCache(parsed) || trigger.st(session).idleWake)) {
-          // Nothing goes upstream until an idle-wake compaction of this conversation has settled (owner: "Don't let
-          // request reach Claude"). The context is the last answered request's real usage under the rule this request
-          // gets (persisted across a restart); with none (a newer rule since) the calibrated estimate.
-          const idleMs = trigger.touchSeen(session, requestAt ?? Date.now());
-          const context = () => {
-            const st = trigger.st(session), u = st.usageSample;
-            return u && u.appliedHash === ruleIdOf(next.rule) ? { tokens: u.total, source: 'usage' } : { tokens: next.estimate * st.scale, source: 'estimate' };
           };
-          // one hold budget (COMPACT_TOTAL_TIMEOUT_MS) for the idle wake and a hard-cap compaction after it
-          const deadline = performance.now() + trigger.blockingMs;
-          const woke = await trigger.idleWake(session, parsed, { idleMs, context, deadline })
-            .catch((e) => { console.error(`#${n} idle-wake compaction failed: ${e.message}; forwarded uncompacted`); return null; });
-          if (woke) {
-            holdDeadline = deadline;
-            if (clientGone || released) { console.error(`#${n} caller disconnected during idle-wake compaction; not forwarded`); return; }
+          if (!isCount && compact && Array.isArray(parsed.messages) && parsed.messages.length && (isGemini || (Array.isArray(parsed.tools) && parsed.tools.length))) {
+            requestAt = trigger.onRequest(session, parsed, false);
+          }
+          let next = prepare(matched());
+          // the hold applies to every main request of a conversation whose idle-wake compaction is running
+          if (main && compact && trigger.idleMinTokens && (isGemini || usesHourCache(parsed) || trigger.st(session).idleWake)) {
+            // Nothing goes upstream until an idle-wake compaction of this conversation has settled (owner: "Don't let
+            // request reach Claude"). The context is the last answered request's real usage under the rule this request
+            // gets (persisted across a restart); with none (a newer rule since) the calibrated estimate.
+            const idleMs = trigger.touchSeen(session, requestAt ?? Date.now());
+            const context = () => {
+              const st = trigger.st(session), u = st.usageSample;
+              return u && u.appliedHash === ruleIdOf(next.rule) ? { tokens: u.total, source: 'usage' } : { tokens: next.estimate * st.scale, source: 'estimate' };
+            };
+            // one hold budget (COMPACT_TOTAL_TIMEOUT_MS) for the idle wake and a hard-cap compaction after it
+            const deadline = performance.now() + trigger.blockingMs;
+            const woke = await trigger.idleWake(session, parsed, { idleMs, context, deadline })
+              .catch((e) => { console.error(`#${n} idle-wake compaction failed: ${e.message}; forwarded uncompacted`); return null; });
+            if (woke) {
+              holdDeadline = deadline;
+              if (clientGone || released) { console.error(`#${n} caller disconnected during idle-wake compaction; not forwarded`); return; }
+              prepared = undefined;
+              next = prepare(matched());
+            }
+            idleTracked = true;
+          }
+          if (main && compact && next.estimate * trigger.st(session).scale > trigger.hardCap) {
+            await trigger.ensureUnder(session, parsed, (candidate) => prepare(candidate).estimate, holdDeadline)
+              .catch((e) => console.error(`#${n} blocking compaction failed: ${e.message}`));
+            // The caller may have given up (timeout) while this request waited on a blocking compaction. Forwarding it
+            // now would be a full-size call whose answer nobody receives; its retry gets the new rule instead.
+            if (clientGone || released) { console.error(`#${n} caller disconnected during compaction; not forwarded`); return; }
+            // Rules and thinking journals may have changed while the request was waiting.
             prepared = undefined;
             next = prepare(matched());
           }
-          idleTracked = true;
+          ({ body, applied, rule, env = null, binding = false, estimate: fwdEst } = next);
+          if (rule && !refuse()) store.markSubstituted(session);
+          // log only: why a conversation that has rules (or whose session has) matched none
+          if (main && !rule && trigger) { try { const d = trigger.diagnoseMiss(session, parsed.messages); if (d) console.error(`note #${n} ${d}`); } catch (e) { console.error(`note #${n} miss diagnostic failed: ${e.message}`); } }
         }
-        if (main && compact && next.estimate * trigger.st(session).scale > trigger.hardCap) {
-          await trigger.ensureUnder(session, parsed, (candidate) => prepare(candidate).estimate, holdDeadline)
-            .catch((e) => console.error(`#${n} blocking compaction failed: ${e.message}`));
-          // The caller may have given up (timeout) while this request waited on a blocking compaction. Forwarding it
-          // now would be a full-size call whose answer nobody receives; its retry gets the new rule instead.
-          if (clientGone || released) { console.error(`#${n} caller disconnected during compaction; not forwarded`); return; }
-          // Rules and thinking journals may have changed while the request was waiting.
-          prepared = undefined;
-          next = prepare(matched());
-        }
-        ({ body, applied, rule, env = null, binding = false, estimate: fwdEst } = next);
-        if (rule && !refuse()) store.markSubstituted(session);
-        // log only: why a conversation that has rules (or whose session has) matched none
-        if (main && !rule && trigger) { try { const d = trigger.diagnoseMiss(session, parsed.messages); if (d) console.error(`note #${n} ${d}`); } catch (e) { console.error(`note #${n} miss diagnostic failed: ${e.message}`); } }
       } catch (e) {
         // Never forward thinking that may be bound to a summary (Anthropic): strip all of it (reasoning lost, request valid).
         // by its kind only: a parse error's message quotes the request
@@ -668,7 +717,7 @@ function handle(req, res, kind) {
         fs.mkdirSync(CAPTURE_DIR, { recursive: true, mode: 0o700 });
         const stem = path.join(CAPTURE_DIR, `${String(n).padStart(4, '0')}${isCount ? '-ct' : ''}`);
         fs.writeFileSync(`${stem}.json`, body, { mode: 0o600 });
-        fs.writeFileSync(`${stem}.meta.json`, JSON.stringify({ url: pathOnly(req.url), beta: req.headers['anthropic-beta'], session, main, applied, protocol: isGemini ? 'gemini' : 'anthropic' }, null, 1), { mode: 0o600 });
+        fs.writeFileSync(`${stem}.meta.json`, JSON.stringify({ url: pathOnly(req.url), beta: req.headers['anthropic-beta'], session, main, applied, ...(isGemini ? { protocol: 'gemini' } : {}) }, null, 1), { mode: 0o600 });
       } catch (e) { console.error(`capture write failed: ${e.code || e.message}`); }
       console.error(`#${n} ${pathOnly(req.url)} ${body.length}B session=${session} main=${main} applied=${applied}`);
     }
