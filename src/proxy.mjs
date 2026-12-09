@@ -10,6 +10,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { alignedEnv, applyRule, envKey, hasThinking, replayPlan, sha, stripAllThinking, stripThinkingWhere, thinkingKey } from './substitute.mjs';
+import { applyGeminiRule, geminiErrorType, geminiSessionKey, geminiToCanonical, geminiUsageToStandard, isGeminiGeneratePath, isGeminiMainThread } from './gemini.mjs';
 import { RuleStore, Trigger, isMainThread, parseGraftList, requestEstimate, rereadSettings, ruleIdOf, sessionKey, usesHourCache } from './trigger.mjs';
 import { appendPrivate, checkTrustedFile, ensurePrivate, writeFileAtomic } from './safefs.mjs';
 
@@ -313,6 +314,42 @@ function usageTee(res, meta, onUsage, onThinking) {
   });
 }
 
+// Reads a Gemini/CCPA SSE or JSON response as it streams through, translating usageMetadata to standard usage fields.
+function geminiUsageTee(res, meta, onUsage) {
+  let buf = '';
+  const sse = String(res.headers?.['content-type'] || '').includes('text/event-stream');
+  const JSON_MAX = 32 * 1024 * 1024;
+  let lastUsage = null;
+  const takeUsage = (ev) => {
+    const um = ev?.response?.usageMetadata || ev?.usageMetadata;
+    const u = geminiUsageToStandard(um);
+    if (u) lastUsage = u;
+  };
+  res.on('data', (c) => {
+    if (!sse) { if (buf.length < JSON_MAX) buf += c.toString('utf8'); return; }
+    buf += c.toString('utf8');
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i); buf = buf.slice(i + 1);
+      if (!line.startsWith('data:')) continue;
+      try { takeUsage(JSON.parse(line.slice(5))); } catch {}
+    }
+  });
+  res.on('end', () => {
+    if (!lastUsage && !sse) {
+      try {
+        const parsed = JSON.parse(buf);
+        if (Array.isArray(parsed)) parsed.forEach(takeUsage);
+        else takeUsage(parsed);
+      } catch {}
+    }
+    const error = res.statusCode >= 400 ? geminiErrorType(buf) : undefined;
+    if (error) console.error(`ERROR #${meta.n} ${res.statusCode}: ${error}`);
+    if (USAGE_LOG) { try { appendPrivate(USAGE_LOG, JSON.stringify({ ...meta, status: res.statusCode, usage: usageNumbers(lastUsage || {}), error }) + '\n'); } catch (e) { console.error(`usage log write failed: ${e.code || e.message}`); } }
+    if (res.statusCode === 200 && lastUsage) { try { onUsage?.(lastUsage); } catch (e) { console.error(`usage handling failed #${meta.n}: ${e.message}`); } }
+  });
+}
+
 // Graceful stop: on SIGTERM/SIGINT no new connections, every open request finishes (streams included), then exit 0.
 // Past the drain deadline (below systemd's 90 s stop timeout) the stragglers' sockets are destroyed.
 const DRAIN_MS = /^\d+$/.test(process.env.COMPACT_DRAIN_MS || '') ? Math.min(2 ** 31 - 1, Number(process.env.COMPACT_DRAIN_MS)) : 75_000;
@@ -521,16 +558,38 @@ function handle(req, res, kind) {
     const messagePath = req.method === 'POST' && /^\/v1\/messages(\/count_tokens)?(?:\?|$)/.exec(req.url);
     const isMsg = Boolean(messagePath);
     const isCount = Boolean(messagePath?.[1]);
-    if (isMsg && body.length) {
+    const isGemini = !isMsg && req.method === 'POST' && isGeminiGeneratePath(req.url) && !req.headers['content-encoding'];
+    if ((isMsg || isGemini) && body.length) {
       try {
-        parsed = JSON.parse(body);
-        session = sessionKey(parsed);
-        main = !isCount && isMainThread(parsed);
-        const betas = String(req.headers['anthropic-beta'] || '').split(',').map((b) => b.trim());
+        const rawParsed = JSON.parse(body);
+        parsed = isGemini ? geminiToCanonical(rawParsed) : rawParsed;
+        if (!parsed) throw new Error('invalid request body');
+        session = isGemini ? geminiSessionKey(rawParsed, parsed) : sessionKey(parsed);
+        main = isGemini ? isGeminiMainThread(rawParsed) : (!isCount && isMainThread(parsed));
+        const betas = isGemini ? [] : String(req.headers['anthropic-beta'] || '').split(',').map((b) => b.trim());
         const matched = () => store && Array.isArray(parsed.messages) ? store.matchAny(parsed.messages, session)?.rule || null : null;
         let prepared, preparedFor;
         const prepare = (candidate) => {
           if (prepared && candidate === preparedFor) return prepared;
+          if (isGemini) {
+            if (!store || !candidate) {
+              preparedFor = candidate;
+              prepared = { body: received, applied: null, rule: null, env: null, binding: false, estimate: trigger ? requestEstimate(parsed) : 0 };
+              return prepared;
+            }
+            const appliedObj = applyGeminiRule(rawParsed, candidate);
+            const appliedCanon = geminiToCanonical(appliedObj);
+            preparedFor = candidate;
+            prepared = {
+              body: Buffer.from(JSON.stringify(appliedObj)),
+              applied: candidate.prefixHash.slice(0, 12),
+              rule: candidate,
+              env: null,
+              binding: false,
+              estimate: trigger && appliedCanon ? requestEstimate(appliedCanon) : 0,
+            };
+            return prepared;
+          }
           const next = substitute(received, parsed, session, betas, candidate);
           preparedFor = candidate;
           prepared = { ...next, estimate: !isCount && trigger ? requestEstimate(next.body === received ? parsed : JSON.parse(next.body)) : 0 };
@@ -541,7 +600,7 @@ function handle(req, res, kind) {
         }
         let next = prepare(matched());
         // the hold applies to every main request of a conversation whose idle-wake compaction is running
-        if (main && compact && trigger.idleMinTokens && (usesHourCache(parsed) || trigger.st(session).idleWake)) {
+        if (main && compact && trigger.idleMinTokens && (isGemini || usesHourCache(parsed) || trigger.st(session).idleWake)) {
           // Nothing goes upstream until an idle-wake compaction of this conversation has settled (owner: "Don't let
           // request reach Claude"). The context is the last answered request's real usage under the rule this request
           // gets (persisted across a restart); with none (a newer rule since) the calibrated estimate.
@@ -577,23 +636,30 @@ function handle(req, res, kind) {
         // log only: why a conversation that has rules (or whose session has) matched none
         if (main && !rule && trigger) { try { const d = trigger.diagnoseMiss(session, parsed.messages); if (d) console.error(`note #${n} ${d}`); } catch (e) { console.error(`note #${n} miss diagnostic failed: ${e.message}`); } }
       } catch (e) {
-        // Never forward thinking that may be bound to a summary: strip all of it (reasoning lost, request valid).
+        // Never forward thinking that may be bound to a summary (Anthropic): strip all of it (reasoning lost, request valid).
         // by its kind only: a parse error's message quotes the request
-        console.error(`ALARM #${n} substitute failed (${/^[A-Za-z]{1,40}$/.test(e?.name || '') ? e.name : 'error'}); stripping all thinking from the original`);
+        console.error(`ALARM #${n} substitute failed (${/^[A-Za-z]{1,40}$/.test(e?.name || '') ? e.name : 'error'}); ${isGemini ? 'forwarding original' : 'stripping all thinking from the original'}`);
         body = received; applied = null; rule = null; binding = false; substitutionFailed = true;
-        try { const o = JSON.parse(body); if (Array.isArray(o.messages)) { o.messages = stripAllThinking(o.messages); body = Buffer.from(JSON.stringify(o)); } } catch {}
+        if (!isGemini) {
+          try { const o = JSON.parse(body); if (Array.isArray(o.messages)) { o.messages = stripAllThinking(o.messages); body = Buffer.from(JSON.stringify(o)); } } catch {}
+        }
         if (!isCount && parsed && trigger) {
-          try { fwdEst = requestEstimate(body === received ? parsed : JSON.parse(body)); } catch { fwdEst = 0; }
+          try { fwdEst = requestEstimate(isGemini ? parsed : (body === received ? parsed : JSON.parse(body))); } catch { fwdEst = 0; }
         }
       }
       if (!isCount && parsed && trigger) {
         const scaled = fwdEst * trigger.st(session).scale;
-        // Over the hard cap the request is forwarded as before: Claude Code's own compaction is the safety net.
+        // Over the hard cap the request is forwarded as before: the client's own compaction is the safety net.
         if (refuse()) {
-          console.error(`#${n} ${session}: forwarded estimate ~${Math.ceil(scaled)} over context limit ${trigger.contextLimit} while a compaction runs; 529`);
+          console.error(`#${n} ${session}: forwarded estimate ~${Math.ceil(scaled)} over context limit ${trigger.contextLimit} while a compaction runs; ${isGemini ? 429 : 529}`);
           trigger.st(session).refusedUnder = ruleIdOf(rule);
-          res.writeHead(529, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'Context remains over the model context limit after compaction. Retry the request.' } }));
+          if (isGemini) {
+            res.writeHead(429, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Context remains over the model context limit after compaction. Retry the request.' } }));
+          } else {
+            res.writeHead(529, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'Context remains over the model context limit after compaction. Retry the request.' } }));
+          }
           return;
         }
         if (scaled > trigger.hardCap) console.error(`#${n} ${session}: forwarded estimate ~${Math.ceil(scaled)} over hard cap ${trigger.hardCap}${scaled > trigger.contextLimit ? ` and context limit ${trigger.contextLimit}` : ''} after compaction; forwarding — client compaction is the safety net`);
@@ -602,7 +668,7 @@ function handle(req, res, kind) {
         fs.mkdirSync(CAPTURE_DIR, { recursive: true, mode: 0o700 });
         const stem = path.join(CAPTURE_DIR, `${String(n).padStart(4, '0')}${isCount ? '-ct' : ''}`);
         fs.writeFileSync(`${stem}.json`, body, { mode: 0o600 });
-        fs.writeFileSync(`${stem}.meta.json`, JSON.stringify({ url: pathOnly(req.url), beta: req.headers['anthropic-beta'], session, main, applied }, null, 1), { mode: 0o600 });
+        fs.writeFileSync(`${stem}.meta.json`, JSON.stringify({ url: pathOnly(req.url), beta: req.headers['anthropic-beta'], session, main, applied, protocol: isGemini ? 'gemini' : 'anthropic' }, null, 1), { mode: 0o600 });
       } catch (e) { console.error(`capture write failed: ${e.code || e.message}`); }
       console.error(`#${n} ${pathOnly(req.url)} ${body.length}B session=${session} main=${main} applied=${applied}`);
     }
@@ -624,6 +690,10 @@ function handle(req, res, kind) {
           trigger.onUsage(session, u, parsed, fwdEst, ruleIdOf(rule), { requestAt, lastCompactionMs: rule?.made?.ms, start: !stopping });
         } : null,
         rule ? (k) => store.addSig(rule, `${k}:${env}`) : null);
+      else if (isGemini) geminiUsageTee(ur, { n, url: pathOnly(req.url), session, main, applied, substitutionFailed, bytes: body.length, t: new Date().toISOString() },
+        main && trigger ? (u) => {
+          trigger.onUsage(session, u, parsed, fwdEst, ruleIdOf(rule), { requestAt, lastCompactionMs: rule?.made?.ms, start: !stopping });
+        } : null);
       // The upstream can die after its headers (a reset mid-stream). Unhandled, that 'error' on the response stream
       // takes the whole process down; handled, only this answer is cut and the client retries it.
       ur.on('error', (e) => { console.error(`upstream response error #${n}: ${e.code || e.message}`); res.destroy(); });
