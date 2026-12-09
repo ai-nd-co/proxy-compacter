@@ -327,11 +327,13 @@ function geminiUsageTee(res, meta, onUsage) {
   if (ce === 'gzip' || ce === 'x-gzip') stream = res.pipe(zlib.createGunzip());
   else if (ce === 'deflate') stream = res.pipe(zlib.createInflate());
   else if (ce === 'br') stream = res.pipe(zlib.createBrotliDecompress());
+  const EVENT_LINES_MAX = 16_384;
   let buf = '';
   let errBuf = '';
   let eventLines = [];
   let eventBytes = 0;
   let eventOverflow = false;
+  let lineOverflow = false;
   let lastUsage = null;
   let lastError = null;
   let finalized = false;
@@ -360,7 +362,12 @@ function geminiUsageTee(res, meta, onUsage) {
     if (line.startsWith('data:')) {
       if (eventOverflow) return;
       const d = line.slice(5).trimStart();
-      if (eventBytes + d.length + 1 > JSON_MAX) { eventOverflow = true; eventLines = []; eventBytes = 0; return; }
+      if (eventLines.length >= EVENT_LINES_MAX || eventBytes + d.length + 1 > JSON_MAX) {
+        eventOverflow = true;
+        eventLines = [];
+        eventBytes = 0;
+        return;
+      }
       eventLines.push(d);
       eventBytes += d.length + 1;
     }
@@ -378,19 +385,37 @@ function geminiUsageTee(res, meta, onUsage) {
     const text = c.toString('utf8');
     if (res.statusCode >= 400 && errBuf.length < ERR_MAX) errBuf += text.slice(0, ERR_MAX - errBuf.length);
     if (!sse) { if (buf.length < JSON_MAX) buf += text.slice(0, JSON_MAX - buf.length); return; }
-    if (buf.length + text.length > JSON_MAX) {
-      // Bound partial line buffer so an oversized non-newline frame cannot exhaust memory.
-      buf = '';
-      eventLines = [];
-      eventBytes = 0;
-      eventOverflow = true;
-      return;
-    }
-    buf += text;
-    let i;
-    while ((i = buf.indexOf('\n')) >= 0) {
-      consumeLine(buf.slice(0, i));
-      buf = buf.slice(i + 1);
+    let pos = 0;
+    while (pos < text.length) {
+      const nl = text.indexOf('\n', pos);
+      if (nl < 0) {
+        if (!lineOverflow) {
+          if (buf.length + (text.length - pos) > JSON_MAX) {
+            buf = '';
+            lineOverflow = true;
+            eventOverflow = true;
+            eventLines = [];
+            eventBytes = 0;
+          } else {
+            buf += text.slice(pos);
+          }
+        }
+        break;
+      }
+      if (lineOverflow) {
+        lineOverflow = false;
+        buf = '';
+      } else if (buf.length + (nl - pos) > JSON_MAX) {
+        buf = '';
+        eventOverflow = true;
+        eventLines = [];
+        eventBytes = 0;
+      } else {
+        const line = buf ? buf + text.slice(pos, nl) : text.slice(pos, nl);
+        buf = '';
+        consumeLine(line);
+      }
+      pos = nl + 1;
     }
   });
   stream.on('end', () => {

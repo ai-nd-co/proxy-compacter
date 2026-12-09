@@ -17,8 +17,8 @@ export function sessionKey(body) {
   let id = 'default';
   try {
     const s = JSON.parse(body.metadata?.user_id || '{}').session_id;
-    // Keep Anthropic session keys disjoint from the internal `gemini-` namespace.
-    if (typeof s === 'string' && /^[A-Za-z0-9-]{1,80}$/.test(s) && !s.startsWith('gemini-')) id = s;
+    // Keep Anthropic session keys disjoint from the internal `gemini-` namespace (case-insensitive for macOS/Windows).
+    if (typeof s === 'string' && /^[A-Za-z0-9-]{1,80}$/.test(s) && !/^gemini-/i.test(s)) id = s;
   } catch {}
   const m0 = Array.isArray(body.messages) && body.messages.length ? canon(body.messages[0]) : '';
   return `${id}-${sha(m0).slice(0, 10)}`;
@@ -1346,12 +1346,12 @@ export class RuleStore {
   // Media that became Claude Code's marker is accepted only under this conversation's own key, and never under the
   // shared `default-` key of requests without a session id: a marker cannot tell which history's attachment it replaced.
   matchAny(messages, session) {
-    const isGeminiSess = typeof session === 'string' && session.startsWith('gemini-');
+    const isGeminiSess = typeof session === 'string' && /^gemini-/i.test(session);
     const isAnon = isGeminiSess ? isAnonymousGeminiSession(session) : session.startsWith('default-');
     // Gemini rules are strictly scoped to their own protocol + project + conversation session (never borrowed across
     // sessions or protocols). Anthropic keeps cross-session lookup but never scans Gemini rule directories.
     const others = isGeminiSess ? [] : (fs.existsSync(this.dir)
-      ? fs.readdirSync(this.dir, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name !== session && !e.name.startsWith('gemini-')).map((e) => e.name).sort()
+      ? fs.readdirSync(this.dir, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name !== session && !/^gemini-/i.test(e.name)).map((e) => e.name).sort()
       : []);
     const sessions = [session, ...others];
     let best = null;

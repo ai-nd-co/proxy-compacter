@@ -82,25 +82,28 @@ const AGY_USER_TAGS = [
 ];
 
 // Find the closing tag within [bodyStart, limit) preferring a line-delimited close (\n</TAG> followed by \n or EOF),
-// falling back to the first exact close within [bodyStart, limit) so searching stays O(n) and never merges envelopes.
+// falling back to the first exact close within [bodyStart, limit). Slices to [bodyStart, limit) first so indexOf never
+// scans past limit (guaranteed O(n) across the whole message).
 function findEnvelopeClose(text, closeTag, bodyStart, limit) {
   const sliceEnd = Math.min(text.length, limit);
-  if (bodyStart + closeTag.length <= sliceEnd && text.startsWith(closeTag, bodyStart)) {
-    const after = bodyStart + closeTag.length;
-    if (after === sliceEnd || text[after] === '\n' || text[after] === '\r') return bodyStart;
+  if (bodyStart >= sliceEnd) return -1;
+  const sub = text.slice(bodyStart, sliceEnd);
+  if (sub.startsWith(closeTag)) {
+    const after = closeTag.length;
+    if (after === sub.length || sub[after] === '\n' || sub[after] === '\r') return bodyStart;
   }
   const nlClose = `\n${closeTag}`;
-  let searchFrom = bodyStart;
-  while (searchFrom < sliceEnd) {
-    const idx = text.indexOf(nlClose, searchFrom);
-    if (idx < 0 || idx + 1 + closeTag.length > sliceEnd) break;
+  let searchFrom = 0;
+  while (searchFrom < sub.length) {
+    const idx = sub.indexOf(nlClose, searchFrom);
+    if (idx < 0) break;
     const tagStart = idx + 1;
     const after = tagStart + closeTag.length;
-    if (after === sliceEnd || text[after] === '\n' || text[after] === '\r') return tagStart;
-    searchFrom = tagStart + closeTag.length;
+    if (after === sub.length || sub[after] === '\n' || sub[after] === '\r') return bodyStart + tagStart;
+    searchFrom = after;
   }
-  const raw = text.indexOf(closeTag, bodyStart);
-  return raw >= 0 && raw + closeTag.length <= sliceEnd ? raw : -1;
+  const raw = sub.indexOf(closeTag);
+  return raw >= 0 ? bodyStart + raw : -1;
 }
 
 function stripEnvelopeNewlines(s) {
@@ -133,11 +136,15 @@ export function unwrapAgyUserText(text) {
     if (before.trim()) blocks.push({ type: 'text', text: stripEnvelopeNewlines(before) });
     const spec = AGY_USER_TAGS[bestK];
     const bodyStart = bestPos + spec.open.length;
-    // Bound close search to the next known envelope tag so an unclosed tag never merges neighboring envelopes (O(n)).
+    // Bound close search to the next line-start envelope tag so an unclosed tag never merges neighboring envelopes,
+    // while inline prose mentions of <SYSTEM_MESSAGE> inside a user prompt don't truncate the outer envelope.
     let nextOpen = text.length;
     for (let k = 0; k < AGY_USER_TAGS.length; k++) {
       let cand = nextIdx[k];
       if (cand >= 0 && cand < bodyStart) cand = text.indexOf(AGY_USER_TAGS[k].open, bodyStart);
+      while (cand >= 0 && cand > 0 && text[cand - 1] !== '\n' && text[cand - 1] !== '\r') {
+        cand = text.indexOf(AGY_USER_TAGS[k].open, cand + AGY_USER_TAGS[k].open.length);
+      }
       if (cand >= 0 && cand < nextOpen) nextOpen = cand;
     }
     const closeIdx = findEnvelopeClose(text, spec.close, bodyStart, nextOpen);
@@ -222,6 +229,16 @@ function functionResponseContent(fr) {
   return { content: blocks.length ? blocks : text, media };
 }
 
+// Disjoint, Anthropic-schema-valid (^[A-Za-z0-9_-]+$) canonical call IDs:
+// explicit upstream IDs map to u_<raw> (or uh_<hash> if containing disallowed chars),
+// while generated FIFO/orphan IDs map to g_ / go_. None can collide with another.
+const SAFE_CALL_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const explicitCallId = (raw) => {
+  const s = String(raw);
+  return SAFE_CALL_ID_RE.test(s) ? `u_${s}` : `uh_${sha(s).slice(0, 20)}`;
+};
+const safeToolSlug = (name) => String(name || 'tool').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 32) || 'tool';
+
 // Convert one Gemini Content entry to one canonical Anthropic-shaped message.
 // Strict 1-to-1 correspondence: canonical.messages[i] always corresponds to inner.contents[i].
 // `pendingCalls` pairs ID-less Gemini functionCall/functionResponse entries by name in FIFO order.
@@ -239,11 +256,10 @@ function contentToCanonical(c, index, { isCCPA, pendingCalls, nextSeq }) {
     if (p.functionResponse) {
       const fr = p.functionResponse;
       const fname = typeof fr.name === 'string' ? fr.name : 'tool';
-      // Disjoint namespaces ('id:' vs 'gen:') so generated FIFO IDs can never collide with upstream IDs.
-      let callId = fr.id ? `id:${String(fr.id)}` : '';
+      let callId = fr.id ? explicitCallId(fr.id) : '';
       if (!callId) {
         const q = pendingCalls.get(fname);
-        callId = q && q.length ? q.shift() : `gen:orphan_${fname}_${index}_${pi}`;
+        callId = q && q.length ? q.shift() : `go_${safeToolSlug(fname)}_${index}_${pi}`;
       }
       const isError = Boolean(fr.response && typeof fr.response === 'object' && fr.response.error);
       const { content: frContent, media: frMedia } = functionResponseContent(fr);
@@ -258,9 +274,9 @@ function contentToCanonical(c, index, { isCCPA, pendingCalls, nextSeq }) {
     } else if (p.functionCall) {
       const fc = p.functionCall;
       const fname = typeof fc.name === 'string' ? fc.name : 'unknown';
-      let callId = fc.id ? `id:${String(fc.id)}` : '';
+      let callId = fc.id ? explicitCallId(fc.id) : '';
       if (!callId) {
-        callId = `gen:${fname}_${nextSeq()}`;
+        callId = `g_${safeToolSlug(fname)}_${nextSeq()}`;
         if (!pendingCalls.has(fname)) pendingCalls.set(fname, []);
         pendingCalls.get(fname).push(callId);
       }
@@ -280,8 +296,8 @@ function contentToCanonical(c, index, { isCCPA, pendingCalls, nextSeq }) {
         else blocks.push({ type: 'text', text: p.text });
       } else if (hasFuncResp && rawRole === 'model') {
         // Model text sharing a Content with functionResponse must never be attributed to the user/owner.
-        // Neutralize any literal closing tag so it cannot escape the reminder wrapper.
-        const safeText = p.text.replace(/<\/system-reminder>/gi, '< /system-reminder>');
+        // Neutralize any opening or closing system-reminder tag (including whitespace variants) so it stays enclosed.
+        const safeText = p.text.replace(/<(\/?)\s*system-reminder\b/gi, '< $1system-reminder');
         blocks.push({ type: 'text', text: `<system-reminder>\n${safeText}\n</system-reminder>` });
       } else {
         blocks.push({ type: 'text', text: p.text });
