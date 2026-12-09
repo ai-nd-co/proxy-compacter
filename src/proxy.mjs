@@ -151,6 +151,9 @@ const trigger = store && new Trigger({
   // before its next request goes out; that request waits. COMPACT_IDLE_MIN_TOKENS unset = off.
   idleSecs: positive(process.env.COMPACT_IDLE_SECS) ?? 3600,
   idleMinTokens: positive(process.env.COMPACT_IDLE_MIN_TOKENS) ?? 0,
+  // Fixed texts a later user message may start with before "You are the <name> track" (e.g. a launcher's resume prompt),
+  // separated by "|": the role file by that name when the first message is no longer the opener. Unset = none.
+  openerLeads: String(process.env.COMPACT_OPENER_LEADS || '').split('|').map((x) => x.trim()).filter(Boolean),
 });
 
 let seq = 0;

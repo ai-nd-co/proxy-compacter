@@ -859,12 +859,36 @@ export function openerNameOf(body) {
 // Role by name: for a conversation with no role file pinned, `<roleDir>/<name>.md` when it exists and
 // passes the pin rules (it is then carried like any pin). The name is the hub name; only when the conversation has no
 // hub text, the one its opening prompt gives. [] otherwise.
-export function roleByHubName(body, { roleDir, pin, log = () => {}, readRoots = null } = {}) {
+// The name a later user message gives, for a conversation whose first message is no longer its opener (after Claude
+// Code's own compaction it is the continuation summary): the newest user message whose typed text (after reminders)
+// starts with one of `leads` immediately followed by "You are the <name> track". A lead is fixed text an operator
+// configures (COMPACT_OPENER_LEADS), e.g. the prompt a launcher sends when it resumes a session; with none, null.
+export function resumeNameOf(body, leads = []) {
+  const ls = (Array.isArray(leads) ? leads : []).filter((x) => typeof x === 'string' && x.trim());
+  if (!ls.length) return null;
+  const users = (Array.isArray(body?.messages) ? body.messages : []).filter((m) => m?.role === 'user');
+  for (let i = users.length - 1; i >= 0; i--) {
+    for (const t of textsOf(users[i].content)) {
+      const typed = typedAfterReminders(t);
+      if (!typed) continue;
+      for (const lead of ls) {
+        if (!typed.startsWith(lead)) continue;
+        const name = OPENER.exec(typed.slice(lead.length).trimStart())?.[1];
+        if (name) return name;
+      }
+      break;   // the first typed text of a message decides
+    }
+  }
+  return null;
+}
+export function roleByHubName(body, { roleDir, pin, log = () => {}, readRoots = null, openerLeads = [] } = {}) {
   if (!roleDir || !(pin instanceof RegExp)) return [];
   const hub = hubNameOf(body);
-  const name = hub ?? openerNameOf(body);
+  const opener = hub ? null : openerNameOf(body);
+  const resumed = hub || opener ? null : resumeNameOf(body, openerLeads);
+  const name = hub ?? opener ?? resumed;
   if (!name) return [];
-  const by = hub ? 'hub name' : 'opener name';
+  const by = hub ? 'hub name' : opener ? 'opener name' : 'resume prompt';
   const p = path.join(roleDir, `${name}.md`);
   const r = realOf(p);
   if (!isFileAt(r) || !isRoleFile(r) || !pin.test(r) || !listablePath(r) || secretPath(r) || secretPath(p) || !insideRoots(p, readRoots) || !insideRoots(r, readRoots)) { log(`no role file for ${by} ${name}`); return []; }
@@ -1546,7 +1570,8 @@ export class Trigger {
   // over it is refused by the API anyway, so the proxy answers it with a retryable 529 instead of forwarding it.
   // `graft` (optional, parseGraftList): the one-time graft list (COMPACT_GRAFT); `validate`: the compactor's
   // validateBlocks, applied to an old rule's blocks and to the grafted stack.
-  constructor({ store, compact, recompact = null, pointers = null, render = null, dedupe = null, trigger = 400_000, triggerFloor = trigger, fraction = 0.5, hardCap = 900_000, contextLimit = 1_000_000, blockingMs = 1_500_000, summaryBudget = 150_000, retryMs = 600_000, changedFiles = false, reads = 0, pin = null, roleDir = null, roots = {}, readRoots = null, minSpan = 0, archiveDir = null, graft = null, validate = null, idleSecs = 3600, idleMinTokens = 0, log = console.error }) {
+  constructor({ store, compact, recompact = null, pointers = null, render = null, dedupe = null, trigger = 400_000, triggerFloor = trigger, fraction = 0.5, hardCap = 900_000, contextLimit = 1_000_000, blockingMs = 1_500_000, summaryBudget = 150_000, retryMs = 600_000, changedFiles = false, reads = 0, pin = null, roleDir = null, roots = {}, readRoots = null, minSpan = 0, archiveDir = null, graft = null, validate = null, idleSecs = 3600, idleMinTokens = 0, openerLeads = [], log = console.error }) {
+    this.openerLeads = Array.isArray(openerLeads) ? openerLeads : [];
     Object.assign(this, { store, compact, recompact, pointers, render, dedupe, trigger, triggerFloor, fraction, hardCap, blockingMs, summaryBudget, retryMs, changedFiles, reads, pin, roleDir, roots, readRoots, minSpan, archiveDir, validate, log });
     // Idle-wake compaction: off unless `idleMinTokens` > 0 (then nothing below reads or writes the last-seen file).
     this.idleMs = Number(idleSecs) > 0 ? Number(idleSecs) * 1000 : 3_600_000;
@@ -2335,7 +2360,7 @@ export class Trigger {
       }
     }
     // the hub role last: the carried cap evicts the oldest entries, never it
-    if (this.pin && !pinned.some(isRoleFile)) pinned = collapsePins([...pinned, ...roleByHubName(body, { roleDir: this.roleDir, pin: this.pin, log: logPin, readRoots: this.readRoots })], { ...collapse, limit: PIN_PATHS });
+    if (this.pin && !pinned.some(isRoleFile)) pinned = collapsePins([...pinned, ...roleByHubName(body, { roleDir: this.roleDir, pin: this.pin, log: logPin, readRoots: this.readRoots, openerLeads: this.openerLeads })], { ...collapse, limit: PIN_PATHS });
     const plan = this.pin ? expandPinned(pinned, { pin: this.pin, roots: this.roots, exclude: collapse.dropped, log: logPin, readRoots: this.readRoots }) : { files: pinned, roles: pinned, skills: [] };
     // after the role files: the files the replayed skills say to read first (their own budget). A function of the
     // skills, so a graft deferred below can capture again for the skills that stay (`quiet`: no second set of lines).
