@@ -58,10 +58,11 @@ export function isClientContinuation(message, isGemini = false) {
 const ATTACHMENT_TYPES = new Set(['image', 'document']);
 
 // User-supplied attachments in a span: carried forward verbatim next to the summary, since text can't hold them.
-export function spanAttachments(messages) {
+// For Gemini (`includeAssistant`), also carries model-generated media (inlineData/fileData) so later turns can inspect it.
+export function spanAttachments(messages, includeAssistant = false) {
   const out = [];
   for (const m of messages) {
-    if (m.role !== 'user' || !Array.isArray(m.content)) continue;
+    if ((m.role !== 'user' && !(includeAssistant && m.role === 'assistant')) || !Array.isArray(m.content)) continue;
     for (const b of m.content) if (ATTACHMENT_TYPES.has(b.type)) { const { cache_control, ...rest } = b; out.push(rest); }
   }
   return out;
@@ -2437,7 +2438,7 @@ export class Trigger {
       ...(unrecorded ? { unrecordedCompactions: true } : {}),
       ...(blocks.length ? { blocks } : {}),
       ...(legacy ? { legacy } : {}),
-      attachments: [...(prev?.attachments || []), ...spanAttachments(M.slice(c.base, c.cut))],
+      attachments: [...(prev?.attachments || []), ...spanAttachments(M.slice(c.base, c.cut), Boolean(body?.[GEMINI_PROTOCOL]))],
       toolRefs: [...new Set([...(prev ? ruleToolRefs(prev, M) : []), ...spanToolRefs(M.slice(c.base, c.cut))])],
       // tools added mid-conversation and still active at the cut: the previous rule's, then this span's changes
       toolAdds,

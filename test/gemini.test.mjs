@@ -178,9 +178,17 @@ test('geminiToCanonical pairs ID-less tool calls in FIFO order, preserves args/m
     resume2PrefixHash(geminiToCanonical(ccpaReq(contents2)).messages, 6, 1),
   );
 
-  // Direct Gemini text is NOT unwrapped by the AGY XML parser (Codex R1 #9)
-  const directBody = { contents: [{ role: 'user', parts: [{ text: '<USER_REQUEST>\nliteral\n</USER_REQUEST>' }] }] };
-  assert.equal(geminiToCanonical(directBody).messages[0].content[0].text, '<USER_REQUEST>\nliteral\n</USER_REQUEST>');
+  // Direct Gemini text is NOT unwrapped by the AGY XML parser (Codex R1 #9), and model-generated media is carried when includeAssistant=true
+  const directBody = {
+    contents: [
+      { role: 'user', parts: [{ text: '<USER_REQUEST>\nliteral\n</USER_REQUEST>' }] },
+      { role: 'model', parts: [{ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }] },
+    ],
+  };
+  const directCanon = geminiToCanonical(directBody);
+  assert.equal(directCanon.messages[0].content[0].text, '<USER_REQUEST>\nliteral\n</USER_REQUEST>');
+  assert.equal(spanAttachments(directCanon.messages, false).length, 0);
+  assert.equal(spanAttachments(directCanon.messages, true).length, 1);
 
   const cut = chooseCut(canon1.messages, null, 0.5);
   assert.ok(cut && cut.keepHead === 1 && cut.cut >= 1 && cut.cut < contents.length - 1);
