@@ -42,10 +42,10 @@ function conv(sid, first, tag, pad = 0) {
   return { body, key: sessionKey(body(0)) };
 }
 // A proxy process over `dir`: real compactor (layout 3, stub GLM), real renderer, dedupe, validator; the fold as recompact.
-function proxy(dir, { answers, graft = null, logs = [], summaryBudget = 1e9, keepNewest = 1 } = {}) {
+function proxy(dir, { answers, graft = null, logs = [], summaryBudget = 1e9, keepNewest = 1, readRoots = null } = {}) {
   const glm = stubGlm(answers);
   const t = new Trigger({ store: new RuleStore(path.join(dir, 'store'), () => {}), archiveDir: path.join(dir, 'archive'), trigger: 10, fraction: 0.5, hardCap: 1e9, retryMs: 0,
-    log: (m) => logs.push(m), render: renderStack, dedupe: dropSuperseded, validate: validateBlocks, summaryBudget, graft,
+    log: (m) => logs.push(m), render: renderStack, dedupe: dropSuperseded, validate: validateBlocks, summaryBudget, graft, readRoots,
     recompact: ({ blocks, budgetTokens, log }) => foldOldest({ blocks, budgetTokens, log, keepNewest }),
     compact: (a) => compact({ ...a, glm, layout: 3, openMaxAge: 3 }) });
   const round = (c, n) => t.onUsage(c.key, { cache_read_input_tokens: 1e6 }, c.body(n));
@@ -727,7 +727,7 @@ test('graft: a deferred graft keeps the skills this span read as files', { skip:
     return { metadata: { user_id: JSON.stringify({ session_id: SID }) }, tools: [{ name: 'Read' }], messages: m };
   };
   const logs = [];
-  const p = proxy(dir, { answers: [NEW_D, NOTHING], graft: new Map([[SID, file]]), logs });
+  const p = proxy(dir, { answers: [NEW_D, NOTHING], graft: new Map([[SID, file]]), logs, readRoots: [wsd] });
   const r = await p.t.onUsage(sessionKey(body(0)), { cache_read_input_tokens: 1e6 }, body(10));
   assert.ok(r, logs.join('\n'));
   assert.ok(logs.some((l) => /not grafted this round/.test(l)), logs.join('\n'));

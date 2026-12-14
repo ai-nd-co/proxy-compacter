@@ -431,12 +431,18 @@ export function classify(messages, keepHead, cut, { attachmentOffset = 0, skillL
     }
   }
   // one message is one <user-message>: text and attachment placeholders of the same message
-  // stay together, in order
+  // stay together, in order; harness-framed blocks stay separate so each preserves its own framing
   const merged = [];
+  let prevHarness = false;
   for (const it of items) {
     const prev = merged[merged.length - 1];
-    if (prev && it.kind === 'user' && prev.kind === 'user' && prev.msg === it.msg) { prev.text += `\n${it.text}`; prev.poss.push(it.pos); }
-    else merged.push({ ...it, poss: [it.pos] });
+    const itHarness = it.kind === 'user' ? isHarnessUserText(it.text) : false;
+    if (prev && it.kind === 'user' && prev.kind === 'user' && prev.msg === it.msg && !prevHarness && !itHarness) {
+      prev.text += `\n${it.text}`; prev.poss.push(it.pos);
+    } else {
+      merged.push({ ...it, poss: [it.pos] });
+      prevHarness = itHarness;
+    }
   }
   return merged;
 }
@@ -3917,9 +3923,43 @@ export function validateBlocks(blocks) {
 // notifications in the user turn are not. With no ownerMatch, no channel message is the owner's.
 export function ownerKeeper(ownerMatch) {
   const re = ownerMatch ? (ownerMatch instanceof RegExp ? ownerMatch : new RegExp(ownerMatch)) : null;
-  return (it) => (it.kind === 'user' ? !HARNESS_LEAD.test(it.text.trimStart()) : !!re && re.test(it.text));
+  return (it) => (it.kind === 'user' ? !isHarnessUserText(it.text) : !!re && re.test(it.text));
 }
-const HARNESS_LEAD = /^(?:Base directory for this skill: |Another Claude session sent a message:|A peer session sent a message|<teammate-message[\s>]|<task-notification>|This session is being continued from a previous conversation)/;
+const HARNESS_LEAD = /^(?:Base directory for this skill: |Another Claude session sent a message:|A peer session sent a message|<teammate-message[\s>]|<task-notification>|This session is being continued from a previous conversation|The following is a [ \t]*(?:\r?\n+)?<SYSTEM_MESSAGE> not actually sent by the user\.|<SYSTEM_MESSAGE>\r?\n|Error:\s*model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again\.\s*$|<CONTEXT_SUMMARY>\r?\n|\[Message from hub agent "|\[Watcher event from "|\[Batched \d+ watcher events\.|\[Watched Telegram conversation,|\[DM follow-up appended to the active turn\b|\[From the bridge, not a person:)/;
+const HUB_BRIEF_LEAD = /^## You are on the agent hub as "[a-z0-9][a-z0-9-]{0,63}"\r?\n/;
+const BRIDGE_OWNER_LEAD = /^\[(?:Message from |Owner follow-up |call\] )/;
+function stripLeadingReminders(text) {
+  let rest = String(text ?? '').trimStart();
+  while (rest.startsWith('<system-reminder>')) {
+    const end = rest.indexOf('</system-reminder>');
+    if (end < 0) break;
+    rest = rest.slice(end + '</system-reminder>'.length).trimStart();
+  }
+  return rest;
+}
+function isHarnessUserText(text) {
+  const t = String(text ?? '').trimStart();
+  if (HARNESS_LEAD.test(t)) return true;
+  if (HUB_BRIEF_LEAD.test(t)) {
+    // Scan horizontal-rule dividers in order within the briefing window: the first divider followed by a bridge
+    // delivery header decides owner vs non-owner, so neither internal briefing rules nor a `---` inside a peer's
+    // message body can flip attribution.
+    const head = t.slice(0, 16_000);
+    let lastEnd = -1;
+    // Lookahead preserves the trailing newline so consecutive `---` lines each match.
+    for (const m of head.matchAll(/\r?\n---(?=\r?\n)/g)) {
+      const end = m.index + m[0].length;
+      lastEnd = end;
+      const after = stripLeadingReminders(t.slice(end));
+      if (HARNESS_LEAD.test(after)) return true;
+      if (BRIDGE_OWNER_LEAD.test(after)) return false;
+    }
+    if (lastEnd < 0) return true;
+    const after = stripLeadingReminders(t.slice(lastEnd));
+    return !after || HARNESS_LEAD.test(after);
+  }
+  return false;
+}
 
 // --- folding old layout-3 blocks (design decision) ----------------------------
 // Each compaction adds a block and none ever shrank, so the stack grew until Claude Code's own compaction took over
@@ -4156,6 +4196,51 @@ const archiveReader = (archiveDir) => {
 };
 const isPointed = (b) => typeof b.header === 'string' && (b.header.startsWith(HEADER3F_LEAD_POINTERS) || b.header.startsWith(HEADER3F_LEAD_POINTERS_MERGED));
 
+// Verify that `text` is present in an archive string. Exact substring match is the fast path; for older stored blocks
+// where adjacent blocks of one user message were joined with `\n` while renderArchive() joined them with `\n\n`, check
+// user-turn bodies (excluding tool-result spans) with blank-line runs normalized once per archive string.
+const collapseBlankRuns = (s) => s.replace(/\r\n/g, '\n').replace(/\n{2,}/g, '\n');
+function stripSpans(body, spans) {
+  if (!spans.length) return body;
+  let out = '', at = 0;
+  for (const [from, to] of spans) {
+    if (from > at) out += body.slice(at, from);
+    at = Math.max(at, to);
+  }
+  return at < body.length ? out + body.slice(at) : out;
+}
+function archivedTurnBodies(archive, turnsCache) {
+  if (turnsCache?.has(archive)) return turnsCache.get(archive);
+  const turns = archiveTurns(archive);
+  let entry = null;
+  if (turns) {
+    const raw = [];
+    const collapsed = [];
+    for (const t of turns) {
+      if (t.role !== 'user' && t.role !== 'system') continue;
+      const clean = stripSpans(t.body, toolResultSpans(t.body));
+      raw.push(clean);
+      collapsed.push(collapseBlankRuns(clean));
+    }
+    entry = { raw, collapsed };
+  } else if (archive.includes('|---|---|---|---|')) {
+    // Malformed/truncated structured archive must fail closed rather than falling back to unrestricted substring scan.
+    entry = { raw: [], collapsed: [] };
+  }
+  if (turnsCache) turnsCache.set(archive, entry);
+  return entry;
+}
+function archiveContainsText(archive, text, turnsCache = null, { allowNormalized = true } = {}) {
+  if (typeof archive !== 'string' || typeof text !== 'string' || !text.trim()) return false;
+  const entry = archivedTurnBodies(archive, turnsCache);
+  if (!entry) return archive.includes(text);
+  if (entry.raw.some((b) => b.includes(text))) return true;
+  if (!allowNormalized || (!text.includes('\n') && !text.includes('\r'))) return false;
+  const needle = collapseBlankRuns(text);
+  if (!needle.trim()) return false;
+  return entry.collapsed.some((b) => b.includes(needle));
+}
+
 // Every folded layout-3 block older than the newest `keepNewest`: its owner messages (ownerKeeper(ownerMatch)) as
 // pointers where the archive confirms them. Idempotent; the blocks given are not changed. Returns the same array when
 // nothing changed.
@@ -4165,6 +4250,7 @@ export function ownerPointers({ blocks, keepNewest = 3, ownerMatch = null, readF
   if (!Number.isInteger(keepNewest) || keepNewest < 0) throw new Error(`ownerPointers: keepNewest must be a whole number >= 0, got ${keepNewest}`);
   const keep = ownerKeeper(ownerMatch);
   const files = new Map();
+  const turnsCache = new Map();
   const read = (p) => { if (!files.has(p)) files.set(p, typeof p === 'string' && path.isAbsolute(p) ? readFile(p) : null); return files.get(p); };
   const cur = blocks.slice();
   let messages = 0, touched = 0, shortKept = 0;
@@ -4193,7 +4279,8 @@ export function ownerPointers({ blocks, keepNewest = 3, ownerMatch = null, readF
       if (!shorter(it, lineOf(f, shortest))) { short++; return it; }
       const ref = `#${it.n}${f.msg ? ` msg ${f.msg}` : ''}`;
       const texts = paths.map(read);
-      const at = texts.findIndex((x) => typeof x === 'string' && x.includes(it.text));
+      let at = texts.findIndex((x) => archiveContainsText(x, it.text, turnsCache, { allowNormalized: false }));
+      if (at < 0) at = texts.findIndex((x) => archiveContainsText(x, it.text, turnsCache));
       if (at < 0) { (texts.some((x) => typeof x === 'string') ? unconfirmed : missing).push(ref); return it; }
       if (where[at] === null) { unnamed.push(ref); return it; }
       const line = lineOf(f, where[at]);
@@ -4376,7 +4463,7 @@ function archivedTyped(body, wanted, work, spans = []) {
     const next = body.slice(p + 2, p + 2 + 400).trimStart();
     // a skill load's line or text (skillLoadBlocks: re-invocation, stand-in, a skill's own text) too (Codex r4 #1)
     // one end per blank run: the positions inside a longer run give the same text up to whitespace (Codex r5 #1)
-    if (body[p - 1] !== '\n' && (BLOCK_START.test(next) || prosePrefixKind(next) || HARNESS_LEAD.test(next) || mayBeLoad(next))) ends.push(p);
+    if (body[p - 1] !== '\n' && (BLOCK_START.test(next) || prosePrefixKind(next) || isHarnessUserText(next) || mayBeLoad(next))) ends.push(p);
   }
   ends.push(body.length);
   // starts and ends are in order: the first end after each start moves forward only (r2 #3)
@@ -4646,7 +4733,8 @@ export async function ownerDigest({ blocks, keepNewest = 3, ownerMatch = null, r
       }
       texts = r.texts;
     }
-    const unconfirmed = owner.filter((it) => it.pointer !== true && !file.includes(it.text));
+    const turnsCache = new Map();
+    const unconfirmed = owner.filter((it) => it.pointer !== true && !archiveContainsText(file, it.text, turnsCache));
     if (unconfirmed.length) say(`owner digest: block ${i} (${name}) keeps ${unconfirmed.length} message(s) word for word: text not found in the archive (${unconfirmed.map((it) => `#${it.n}`).join(', ')})`);
     const read = owner.filter((it) => !unconfirmed.includes(it)).map((it) => ({ it, m: { ...ownerMessage({ kind: it.kind, n: it.n, text: texts.get(it) ?? it.text }), n: it.n } }));
     const others = read.filter(({ it, m }) => !isOwners({ kind: it.kind, text: texts.get(it) ?? it.text }, m));
