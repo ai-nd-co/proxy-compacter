@@ -111,19 +111,31 @@ const turns = (k) => Array.from({ length: k }, (_, i) => [msg('user', [{ type: '
 const bodyOf = (k, extra) => ({ metadata: { user_id: JSON.stringify({ session_id: 'rfs-1' }) }, tools: [{ name: 'Read' }],
   messages: [msg('user', [{ type: 'text', text: 'USER-OPENING' }]), msg('assistant', [{ type: 'text', text: 'Ready.' }]), ...extra, ...turns(k), msg('user', [{ type: 'text', text: `next ${k}` }])] });
 
-test('trigger: the role file is replayed with its read-first skill file; the stored rule reloads', async () => {
+test('trigger: the role file is replayed with its read-first skill file; a skill already in rule.skills is not duplicated in reads', async () => {
   const t = ws();
   const r = role(t, '`prompts/tracks/_shared-base.md`, `.claude/skills/browser-control/SKILL.md`.');
   const logs = [];
   const tr = new Trigger({ store: new RuleStore(path.join(t.dir, 'store'), () => {}), trigger: 10, fraction: 0.5, hardCap: 1e9,
     log: (x) => logs.push(x), render: renderStack, reads: 3, compact: compactFn, pin: PIN });
-  tr.onRequest('s', bodyOf(12, [...readCall('t1', r), ...readCall('t2', t.skill)]));
+  // When the agent did not read SKILL.md directly (not in rule.skills), the role's read-first pin replays it in reads.
+  tr.onRequest('s', bodyOf(12, [...readCall('t1', r)]));
   const rule = await tr.onUsage('s', { cache_read_input_tokens: 1e6 });
   assert.ok(rule, logs.join('\n'));
   assert.deepEqual(rule.pinned, [r]);
   assert.deepEqual(rule.reads.map((x) => x.path), [r, t.base, t.skill], logs.join('\n'));
   assert.ok(!logs.some((m) => /refused|not replayed/.test(m)), logs.join('\n'));
   assert.equal(new RuleStore(path.join(t.dir, 'store'), () => {}).rules('s').length, 1, 'valid on reload');
+
+  // When the agent DID read SKILL.md directly, rule.skills carries it in full and rule.reads skips the duplicate copy.
+  const logs2 = [];
+  const tr2 = new Trigger({ store: new RuleStore(path.join(t.dir, 'store2'), () => {}), trigger: 10, fraction: 0.5, hardCap: 1e9,
+    log: (x) => logs2.push(x), render: renderStack, reads: 3, compact: compactFn, pin: PIN });
+  tr2.onRequest('s2', bodyOf(12, [...readCall('t1', r), ...readCall('t2', t.skill)]));
+  const rule2 = await tr2.onUsage('s2', { cache_read_input_tokens: 1e6 });
+  assert.ok(rule2, logs2.join('\n'));
+  assert.deepEqual(rule2.skills?.map((k) => k.name), ['browser-control']);
+  assert.deepEqual(rule2.reads.map((x) => x.path), [r, t.base], logs2.join('\n'));
+  assert.ok(logs2.some((m) => m.includes('read-first skipped (already carried as skill)')), logs2.join('\n'));
 });
 
 test('Codex r1: a skill name linked to an ordinary file is refused (#1); a linked root works by either spelling, a root under .claude never (#3)', () => {

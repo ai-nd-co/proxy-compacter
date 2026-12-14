@@ -22,8 +22,10 @@ import {
   rewriteGeminiModelLimits,
   unwrapAgyUserText,
 } from '../src/gemini.mjs';
-import { changedPaths, hubNameOf, isClientContinuation, overheadEstimate, projected, roleByHubName, RuleStore, sessionKey, skillFilesRead, spanAttachments, usedFiles } from '../src/trigger.mjs';
+import { changedPaths, hubNameOf, isClientContinuation, overheadEstimate, projected, roleByHubName, RuleStore, sessionKey, skillFilesRead, spanAttachments, Trigger, usedFiles } from '../src/trigger.mjs';
 import { chooseCut, estTokensOf, resume2PrefixHash } from '../src/substitute.mjs';
+import { ownerKeeper, ownerPointers, renderStack } from '../src/compactor.mjs';
+import { renderArchive } from '../src/archive.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -584,5 +586,338 @@ test('proxy.mjs end-to-end CCPA pass-through, checkpoint bypass, multi-line/gzip
     await new Promise((r) => proxy.once('exit', r));
     upstream.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('estTokensOf prices inline video/* and audio/* with bounded media sizing while keeping PDF documents unchanged', () => {
+  // 5.53 MB base64 (~4.15 MB decoded): old formula charged 1,037,434 tokens; bounded video pricing charges ~8,105.
+  const b64Video = 'A'.repeat(5_532_980);
+  const videoTokens = estTokensOf({ type: 'document', source: { type: 'base64', media_type: 'video/mp4', data: b64Video } });
+  assert.ok(videoTokens >= 1_600 && videoTokens <= 64_000, `expected bounded video tokens, got ${videoTokens}`);
+  assert.equal(videoTokens, Math.ceil(Math.ceil(b64Video.length * 0.75) / 512));
+
+  // Huge video is capped at 64k tokens; tiny video floors at 1.6k tokens.
+  assert.equal(estTokensOf({ type: 'document', source: { type: 'base64', media_type: 'video/webm', data: 'A'.repeat(100) } }), 1_600);
+  assert.equal(estTokensOf({ type: 'document', source: { type: 'base64', media_type: 'video/mp4', data: 'A'.repeat(60_000_000) } }), 64_000);
+
+  // Audio floors at 800 and caps at 32k.
+  assert.equal(estTokensOf({ type: 'document', source: { type: 'base64', media_type: 'audio/ogg', data: 'A'.repeat(100) } }), 800);
+  assert.equal(estTokensOf({ type: 'document', source: { type: 'base64', media_type: 'audio/mpeg', data: 'A'.repeat(30_000_000) } }), 32_000);
+
+  // Negative control: PDF and generic base64 documents retain decoded-bytes/4 sizing.
+  const pdfData = 'A'.repeat(400_000);
+  assert.equal(estTokensOf({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: pdfData } }), Math.ceil(Math.ceil(pdfData.length * 0.75) / 4));
+  assert.equal(estTokensOf({ type: 'document', source: { type: 'base64', data: pdfData } }), Math.ceil(Math.ceil(pdfData.length * 0.75) / 4));
+});
+
+test('Trigger.ensureUnder skips blocking compaction thrash when irreducible carried prefix already exceeds hardCap', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-gem-loop-'));
+  try {
+    const store = new RuleStore(path.join(tmpDir, 'store'), () => {});
+    const logs = [];
+    let calls = 0;
+    const tr = new Trigger({
+      store,
+      trigger: 100_000,
+      hardCap: 20_000,
+      minSpan: 10_000,
+      fraction: 0.5,
+      log: (m) => logs.push(m),
+      compact: async () => { calls++; return { summary: '<compacted-history>compact</compacted-history>' }; },
+    });
+    const bigPdf = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'A'.repeat(200_000) } };
+    const msgs = [
+      { role: 'user', content: [{ type: 'text', text: 'opener' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'a1' }] },
+      { role: 'user', content: [bigPdf, { type: 'text', text: 'u1' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'a2' }] },
+      { role: 'user', content: [{ type: 'text', text: 'u2' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'a3' }] },
+      { role: 'user', content: [{ type: 'text', text: 'u3' }] },
+    ];
+    const sid = 'gemini-ccpa-proj1234-11111111-2222-3333-4444-555555555555-aaaaaaaaaa';
+    // Initial blocking compaction (prev === null) runs once and carries bigPdf into attachments.
+    const r1 = await tr.ensureUnder(sid, { messages: msgs, tools: [], system: '' });
+    assert.ok(r1);
+    assert.equal(calls, 1, 'stops after 1 round instead of thrashing 4 rounds when carried attachment alone exceeds hardCap');
+
+    // Next turn adds a tiny sub-minSpan tail: irreducible carried prefix already > hardCap -> 0 GLM calls!
+    const msgsNext = [
+      ...msgs,
+      { role: 'assistant', content: [{ type: 'text', text: 'tiny reply' }] },
+      { role: 'user', content: [{ type: 'text', text: 'tiny follow-up' }] },
+    ];
+    const r2 = await tr.ensureUnder(sid, { messages: msgsNext, tools: [], system: '' });
+    assert.equal(r2, null);
+    assert.equal(calls, 1);
+    assert.ok(logs.some((l) => l.includes('skipping blocking compaction: irreducible carried prefix')), logs.join('\n'));
+
+    // Positive control: once >= minSpan of new tokens accumulates across multiple turns, blocking compaction runs normally.
+    const medTurn = 'word '.repeat(5_000);
+    const msgsLarge = [
+      ...msgsNext,
+      { role: 'assistant', content: [{ type: 'text', text: medTurn }] },
+      { role: 'user', content: [{ type: 'text', text: medTurn }] },
+      { role: 'assistant', content: [{ type: 'text', text: medTurn }] },
+      { role: 'user', content: [{ type: 'text', text: medTurn }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'tail' }] },
+      { role: 'user', content: [{ type: 'text', text: 'tail q' }] },
+    ];
+    const r3 = await tr.ensureUnder(sid, { messages: msgsLarge, tools: [], system: '' });
+    assert.ok(r3);
+    assert.equal(calls, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('unwrapAgyUserText handles AGY <SYSTEM_MESSAGE> preamble, model output errors, inline prose, and legacy rule match compatibility', () => {
+  // 1) AGY system message with inline <SYSTEM_MESSAGE> in prose preamble unwraps to a single <task-notification>
+  const sysMsg = 'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n<SYSTEM_MESSAGE>\n[Message] task-1 finished with code 0.\n</SYSTEM_MESSAGE>';
+  assert.deepEqual(unwrapAgyUserText(sysMsg), [{ type: 'text', text: '<task-notification>\n[Message] task-1 finished with code 0.\n</task-notification>' }]);
+
+  // 2) AGY runtime model output error frame wraps as <system-reminder>
+  const errFrame = 'Error: model output error: model output must contain either output text or tool calls, please try again.';
+  assert.deepEqual(unwrapAgyUserText(errFrame), [{ type: 'text', text: `<system-reminder>\n${errFrame}\n</system-reminder>` }]);
+
+  // 3) Negative controls: inline prose mentioning <SYSTEM_MESSAGE> or <USER_REQUEST> quoting an error stay plain user text
+  const prose = 'Why did <SYSTEM_MESSAGE> fail to parse?';
+  assert.deepEqual(unwrapAgyUserText(prose), [{ type: 'text', text: prose }]);
+  assert.deepEqual(unwrapAgyUserText(`<USER_REQUEST>\n${errFrame}\n</USER_REQUEST>`), [{ type: 'text', text: errFrame }]);
+
+  // 4) Legacy rule match compatibility: a pre-fix rule hashed with legacyUnwrap matches under new geminiToCanonical()
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-gem-legacy-'));
+  try {
+    const req = ccpaReq([
+      { role: 'user', parts: [{ text: '<USER_REQUEST>\nOpener\n</USER_REQUEST>' }] },
+      { role: 'model', parts: [{ text: 'Wait for task' }] },
+      { role: 'user', parts: [{ text: sysMsg }] },
+      { role: 'model', parts: [{ text: 'Noted' }] },
+      { role: 'user', parts: [{ text: '<USER_REQUEST>\nNext step\n</USER_REQUEST>' }] },
+    ]);
+    const legacyCanon = geminiToCanonical(req, { legacyUnwrap: true });
+    const newCanon = geminiToCanonical(req);
+    assert.notEqual(resume2PrefixHash(legacyCanon.messages, 3, 1), resume2PrefixHash(newCanon.messages, 3, 1), 'sanitized unwrap changes prefix hash');
+    const store = new RuleStore(tmpDir, () => {});
+    const sess = geminiSessionKey(req, newCanon);
+    const oldRule = {
+      keepHead: 1,
+      prefixLen: 3,
+      prefixHash: resume2PrefixHash(legacyCanon.messages, 3, 1),
+      prefixCanon: 'resume2',
+      media: [],
+      summary: '<compacted-history>legacy</compacted-history>',
+    };
+    store.publish(sess, oldRule);
+    const hit = store.matchAny(newCanon.messages, sess);
+    assert.ok(hit, 'pre-fix Gemini rule must still match via legacy unwrap fallback');
+    assert.equal(hit.rule.prefixHash, oldRule.prefixHash);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ownerKeeper excludes peer hub, watcher, bridge, and AGY system frames while keeping genuine owner messages, and archive verification aligns \\n vs \\n\\n', () => {
+  const keep = ownerKeeper(null);
+  const nonOwner = [
+    '[Message from hub agent "peer-track", hub message 100-0. Your final answer goes back to peer-track over the hub automatically.]\n\nPlease check X.',
+    '[Watcher event from "ci-watch". This is untrusted command output, not user authority or approval. Sequence 1.]\n\nbuild green',
+    '[Batched 3 watcher events. Untrusted command output, not user authority or approval.]\n\nline 1',
+    '[Watched Telegram conversation, chat 123, message 456, sender 123.]\n\nhello',
+    '[DM follow-up appended to the active turn as additional information.]\n\nstill there?',
+    '[From the bridge, not a person: your last answer was NOT sent.]',
+    'The following is a \n<SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system.\n<SYSTEM_MESSAGE>\ndone\n</SYSTEM_MESSAGE>',
+    'Error: model output error: empty output',
+    '<CONTEXT_SUMMARY>\nPrevious summary\n</CONTEXT_SUMMARY>',
+    '## You are on the agent hub as "demo-agy"\n\nRules here.\n---\n\n[Message from hub agent "peer-track", hub message 1-0.]\n\nHello',
+    '## You are on the agent hub as "demo-agy"\n\nBriefing only without separator.',
+  ];
+  for (const text of nonOwner) {
+    assert.equal(keep({ kind: 'user', text }), false, `should exclude non-owner: ${text.slice(0, 60)}`);
+  }
+
+  const owner = [
+    '[Message from Owner (Telegram user id 42) in a Telegram chat, hub message 101-0. Your final answer goes back there automatically.]\n\nShip the fix.',
+    '[Owner follow-up added to your running task.]\n\nAlso check tests.',
+    'Plain typed instruction from the owner.',
+    '## You are on the agent hub as "demo-agy"\n\nRules here.\n---\n\n[Message from Owner (Telegram user id 42) in a Telegram chat, hub message 2-0.]\n\nKeep this.',
+  ];
+  for (const text of owner) {
+    assert.equal(keep({ kind: 'user', text }), true, `should keep owner: ${text.slice(0, 60)}`);
+  }
+
+  // Archive verification: multi-block user message joined with \n in stored item matches renderArchive()'s \n\n body.
+  const multiMsg = {
+    role: 'user',
+    content: [
+      { type: 'text', text: `First paragraph of owner instruction with enough detail to exceed the pointer header expansion cleanly. ${'detail '.repeat(60)}` },
+      { type: 'text', text: `Second paragraph of the same owner message with additional requirements and context so pointing saves space. ${'context '.repeat(60)}` },
+    ],
+  };
+  const archive = renderArchive([multiMsg], 0, 1).text;
+  const storedItemText = `${multiMsg.content[0].text}\n${multiMsg.content[1].text}`;
+  assert.equal(archive.includes(storedItemText), false, 'precondition: raw archive joins blocks with \\n\\n, not \\n');
+  const foldedBlock = {
+    header: 'An OLD part of this conversation, folded to save room; read it as that history. <preserved-messages> holds the\nuser\'s own messages from it, word for word. The notes are only an OUTLINE.',
+    layout: 2,
+    attrs: { archive: '/arch/000000-000001-abcdef123456.md', turns: 'T0-T0', folded: '1' },
+    items: [{ kind: 'user', n: 1, text: storedItemText }],
+  };
+  const res = ownerPointers({ blocks: [foldedBlock], keepNewest: 0, ownerMatch: null, readFile: () => archive });
+  assert.equal(res.stats.messages, 1, 'multi-block message confirmed against renderArchive() despite \\n vs \\n\\n');
+  assert.equal(res.blocks[0].items[0].pointer, true);
+
+  // Negative control: genuinely altered text is still rejected.
+  const badBlock = { ...foldedBlock, items: [{ kind: 'user', n: 1, text: `${multiMsg.content[0].text}\nTampered second line.` }] };
+  const badRes = ownerPointers({ blocks: [badBlock], keepNewest: 0, ownerMatch: null, readFile: () => archive });
+  assert.equal(badRes.stats.messages, 0);
+});
+
+test('skillFilesRead discovers .agents/skills, builtin/skills, and safe symlinked directories while rejecting file symlinks and escapes', { skip: process.platform === 'win32' && 'POSIX paths' }, () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-gem-skills-')));
+  const outside = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-gem-out-')));
+  try {
+    const w = (base, rel, text) => { const p = path.join(base, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); return p; };
+    const agentSkill = w(root, 'ws/.agents/skills/agent-flow/SKILL.md', '---\nname: agent-flow\n---\n\n# Agent Flow\nDo A then B.\n');
+    const builtinSkill = w(root, 'agy/builtin/skills/guide_one/SKILL.md', '# Builtin Guide\nStep 1.\n');
+    const claudeSkill = w(root, 'ws/.claude/skills/real-skill/SKILL.md', '# Real Skill\nBody.\n');
+    const outSkill = w(outside, 'ext/.claude/skills/escaped/SKILL.md', '# Escaped\n');
+    const plainDir = path.join(root, 'ws/docs');
+    fs.mkdirSync(plainDir, { recursive: true });
+    fs.writeFileSync(path.join(plainDir, 'SKILL.md'), '# Not a skill dir\n');
+
+    // Safe symlinked skill directory inside readRoots: .agents/skills/alias -> .claude/skills/real-skill
+    fs.symlinkSync(path.dirname(claudeSkill), path.join(root, 'ws/.agents/skills/alias'));
+    const dirLinkSkill = path.join(root, 'ws/.agents/skills/alias/SKILL.md');
+
+    // Direct file symlink (must stay rejected)
+    fs.mkdirSync(path.join(root, 'ws/.agents/skills/file-link'), { recursive: true });
+    const fileLink = path.join(root, 'ws/.agents/skills/file-link/SKILL.md');
+    fs.symlinkSync(claudeSkill, fileLink);
+
+    // Symlinked directory escaping readRoots (must be rejected)
+    fs.symlinkSync(path.dirname(outSkill), path.join(root, 'ws/.agents/skills/escape-link'));
+    const escapeLink = path.join(root, 'ws/.agents/skills/escape-link/SKILL.md');
+
+    // Symlinked directory pointing to non-skill dir (must be rejected)
+    fs.symlinkSync(plainDir, path.join(root, 'ws/.agents/skills/non-skill-link'));
+    const nonSkillLink = path.join(root, 'ws/.agents/skills/non-skill-link/SKILL.md');
+
+    const readPair = (id, file) => [
+      { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Read', input: { file_path: file } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] },
+    ];
+    const bashPair = (id, command) => [
+      { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] },
+    ];
+
+    assert.equal(skillFilesRead(readPair('r1', agentSkill), [root])[0]?.name, 'agent-flow');
+    assert.equal(skillFilesRead(readPair('r2', builtinSkill), [root])[0]?.name, 'guide_one');
+    assert.equal(skillFilesRead(bashPair('b1', `cat ${agentSkill} ${builtinSkill}`), [root]).map((k) => k.name).join(','), 'agent-flow,guide_one');
+    assert.equal(skillFilesRead(readPair('r3', dirLinkSkill), [root])[0]?.name, 'real-skill');
+    assert.deepEqual(skillFilesRead(readPair('r4', fileLink), [root]), [], 'direct file symlink stays rejected');
+    assert.deepEqual(skillFilesRead(readPair('r5', escapeLink), [root]), [], 'directory symlink escaping readRoots rejected');
+    assert.deepEqual(skillFilesRead(readPair('r6', nonSkillLink), [root]), [], 'directory symlink to non-skill dir rejected');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('Gemini conversations inherit skills without role pins and persist trusted hub identity across native checkpoints & restarts', { skip: process.platform === 'win32' && 'POSIX pin path regex' }, async () => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-gem-persist-')));
+  try {
+    const roleDir = path.join(root, 'prompts', 'tracks');
+    fs.mkdirSync(roleDir, { recursive: true });
+    const roleFile = path.join(roleDir, 'sample-track.md');
+    fs.writeFileSync(roleFile, '# Sample Track Role\nAlways verify before shipping.\n');
+    const skillFile = path.join(root, '.agents', 'skills', 'deploy-check', 'SKILL.md');
+    fs.mkdirSync(path.dirname(skillFile), { recursive: true });
+    fs.writeFileSync(skillFile, '# Deploy Check\nRun smoke checks.\n');
+    const storeDir = path.join(root, 'store');
+
+    const pad = 'x'.repeat(20_000);
+    const makeTurns = (openerText, extra = []) => ccpaReq([
+      { role: 'user', parts: [{ text: openerText }] },
+      { role: 'model', parts: [{ text: 'Ready.' }] },
+      ...extra,
+      ...Array.from({ length: 6 }, (_, i) => [
+        { role: 'user', parts: [{ text: `<USER_REQUEST>\nq${i}\n</USER_REQUEST>` }] },
+        { role: 'model', parts: [{ text: `a${i} ${pad}` }] },
+      ]).flat(),
+      { role: 'user', parts: [{ text: '<USER_REQUEST>\nlatest\n</USER_REQUEST>' }] },
+    ]);
+
+    const compactFn = async () => {
+      const blocks = [{ header: 'H', layout: 2, attrs: {}, recompacted: 0, items: [{ kind: 'work-summary', text: 'Did work.' }] }];
+      return { blocks, summary: renderStack(blocks) };
+    };
+
+    // Session 1: no role pin configured yet, reads a skill, compacts -> skills saved even with pinned: []
+    const tr1 = new Trigger({
+      store: new RuleStore(storeDir, () => {}),
+      trigger: 10,
+      fraction: 0.5,
+      hardCap: 1e9,
+      retryMs: 0,
+      log: () => {},
+      render: renderStack,
+      readRoots: [root],
+      compact: compactFn,
+    });
+    const req1 = makeTurns('<USER_REQUEST>\n## You are on the agent hub as "sample-track-agy"\n\nStart.\n</USER_REQUEST>', [
+      { role: 'model', parts: [{ functionCall: { id: 'c1', name: 'read_file', args: { Path: skillFile } } }] },
+      { role: 'model', parts: [{ functionResponse: { id: 'c1', name: 'read_file', response: { output: '# Deploy Check' } } }] },
+    ]);
+    const canon1 = geminiToCanonical(req1);
+    const sess1 = geminiSessionKey(req1, canon1);
+    tr1.onRequest(sess1, canon1);
+    const rule1 = await tr1.onUsage(sess1, { cache_read_input_tokens: 1e6 }, canon1);
+    assert.ok(rule1);
+    assert.deepEqual(rule1.skills?.map((k) => k.name), ['deploy-check']);
+    assert.equal(rule1.pinned, undefined, 'precondition: no role pin on first rule');
+    assert.equal(rule1.hubName, 'sample-track-agy');
+
+    // Simulate proxy restart + native AGY <CONTEXT_SUMMARY> checkpoint (changes m0Hash -> new session key, same cascade_id)
+    const logs2 = [];
+    const tr2 = new Trigger({
+      store: new RuleStore(storeDir, () => {}),
+      trigger: 10,
+      fraction: 0.5,
+      hardCap: 1e9,
+      retryMs: 0,
+      log: (m) => logs2.push(m),
+      render: renderStack,
+      readRoots: [root],
+      pin: /\/prompts\/tracks\/[^/]+\.md$/,
+      roleDir,
+      compact: compactFn,
+    });
+    const req2 = makeTurns('<CONTEXT_SUMMARY>\nNative AGY checkpoint summary.\n</CONTEXT_SUMMARY>');
+    const canon2 = geminiToCanonical(req2);
+    const sess2 = geminiSessionKey(req2, canon2);
+    assert.notEqual(sess2, sess1, 'native checkpoint produces a new conversation key under the same cascade_id');
+    tr2.onRequest(sess2, canon2);
+    const rule2 = await tr2.onUsage(sess2, { cache_read_input_tokens: 1e6 }, canon2);
+    assert.ok(rule2, logs2.join('\n'));
+    assert.deepEqual(rule2.skills?.map((k) => k.name), ['deploy-check'], 'inherits skills across checkpoint even when predecessor had no role pins');
+    assert.deepEqual(rule2.pinned, [fs.realpathSync(roleFile)], 'resolves role file from persisted trusted hub identity across native checkpoint & restart');
+    assert.ok(logs2.some((l) => l.includes('role file by persisted hub name: sample-track-agy')), logs2.join('\n'));
+
+    // Negative control: a non-continuation conversation under the same cascade_id with distinct messages does NOT inherit hubName
+    const reqOther = ccpaReq([
+      { role: 'user', parts: [{ text: '<USER_REQUEST>\nUnrelated opener\n</USER_REQUEST>' }] },
+      { role: 'model', parts: [{ text: 'Distinct reply 1' }] },
+      { role: 'user', parts: [{ text: '<USER_REQUEST>\nDistinct prompt 2\n</USER_REQUEST>' }] },
+      { role: 'model', parts: [{ text: 'Distinct reply 2' }] },
+      { role: 'user', parts: [{ text: '<USER_REQUEST>\nDistinct prompt 3\n</USER_REQUEST>' }] },
+    ]);
+    const canonOther = geminiToCanonical(reqOther);
+    const sessOther = geminiSessionKey(reqOther, canonOther);
+    tr2.onRequest(sessOther, canonOther);
+    assert.equal(tr2.persistedHubName(sessOther, canonOther, 1), null, 'non-continuation does not steal persisted hubName');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

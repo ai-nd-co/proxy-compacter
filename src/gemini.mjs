@@ -155,10 +155,24 @@ function stripEnvelopeNewlines(s) {
   return s.slice(start, end);
 }
 
-export function unwrapAgyUserText(text) {
+const AGY_SYSTEM_MESSAGE_PREAMBLE = /^The following is a <SYSTEM_MESSAGE> not actually sent by the user\.(?:\s*It is provided by the system as important information to pay attention to\.)?$/;
+const AGY_MODEL_OUTPUT_ERROR = /^Error:\s*model output error:/;
+
+// Find the next opening tag at a line-start boundary (index 0 or after \n/\r) so inline prose mentions
+// like "The following is a <SYSTEM_MESSAGE> not actually sent by the user." never prematurely open an envelope.
+function findLineStartOpen(text, openTag, from) {
+  let idx = text.indexOf(openTag, from);
+  while (idx >= 0 && idx > 0 && text[idx - 1] !== '\n' && text[idx - 1] !== '\r') {
+    idx = text.indexOf(openTag, idx + openTag.length);
+  }
+  return idx;
+}
+
+// Legacy unwrapper kept solely so pre-existing Gemini rules hashed before line-start envelope parsing continue
+// matching seamlessly on restart until superseded by a new compaction.
+function legacyUnwrapAgyUserText(text) {
   if (typeof text !== 'string' || !text) return [{ type: 'text', text: '' }];
   const blocks = [];
-  // One advancing search index per tag; -1 means absent in the remaining suffix -> O(n) total work.
   const nextIdx = AGY_USER_TAGS.map((spec) => text.indexOf(spec.open, 0));
   let pos = 0;
   while (pos < text.length) {
@@ -176,8 +190,6 @@ export function unwrapAgyUserText(text) {
     if (before.trim()) blocks.push({ type: 'text', text: stripEnvelopeNewlines(before) });
     const spec = AGY_USER_TAGS[bestK];
     const bodyStart = bestPos + spec.open.length;
-    // Bound close search to the next line-start envelope tag so an unclosed tag never merges neighboring envelopes,
-    // while inline prose mentions of <SYSTEM_MESSAGE> inside a user prompt don't truncate the outer envelope.
     let nextOpen = text.length;
     for (let k = 0; k < AGY_USER_TAGS.length; k++) {
       let cand = nextIdx[k];
@@ -190,6 +202,58 @@ export function unwrapAgyUserText(text) {
     const closeIdx = findEnvelopeClose(text, spec.close, bodyStart, nextOpen);
     if (closeIdx < 0) {
       const rest = text.slice(bestPos);
+      if (rest.trim()) blocks.push({ type: 'text', text: rest });
+      break;
+    }
+    const inner = stripEnvelopeNewlines(text.slice(bodyStart, closeIdx));
+    if (inner.length > 0) {
+      if (spec.kind === 'user') blocks.push({ type: 'text', text: inner });
+      else if (spec.kind === 'reminder') blocks.push({ type: 'text', text: `<system-reminder>\n${inner}\n</system-reminder>` });
+      else if (spec.kind === 'notification') blocks.push({ type: 'text', text: `<task-notification>\n${inner}\n</task-notification>` });
+    }
+    pos = closeIdx + spec.close.length;
+  }
+  return blocks.length ? blocks : [{ type: 'text', text: '' }];
+}
+
+export function unwrapAgyUserText(text) {
+  if (typeof text !== 'string' || !text) return [{ type: 'text', text: '' }];
+  const trimmed = text.trim();
+  if (AGY_MODEL_OUTPUT_ERROR.test(trimmed) && !text.includes('<USER_REQUEST>')) {
+    const safeText = trimmed.replace(/<(\/?)\s*system-reminder\b/gi, '< $1system-reminder');
+    return [{ type: 'text', text: `<system-reminder>\n${safeText}\n</system-reminder>` }];
+  }
+  const blocks = [];
+  // One strictly monotonic line-start cursor per tag -> guaranteed O(n) even on inline tag repetitions.
+  const nextLineOpen = AGY_USER_TAGS.map((spec) => findLineStartOpen(text, spec.open, 0));
+  let pos = 0;
+  while (pos < text.length) {
+    let bestK = -1, bestPos = -1;
+    for (let k = 0; k < AGY_USER_TAGS.length; k++) {
+      if (text.startsWith(AGY_USER_TAGS[k].open, pos)) { bestK = k; bestPos = pos; break; }
+      if (nextLineOpen[k] >= 0 && nextLineOpen[k] < pos) nextLineOpen[k] = findLineStartOpen(text, AGY_USER_TAGS[k].open, pos);
+      if (nextLineOpen[k] >= 0 && (bestPos < 0 || nextLineOpen[k] < bestPos)) { bestPos = nextLineOpen[k]; bestK = k; }
+    }
+    if (bestK < 0) {
+      const tail = text.slice(pos);
+      if (tail.trim()) blocks.push({ type: 'text', text: stripEnvelopeNewlines(tail) });
+      break;
+    }
+    const spec = AGY_USER_TAGS[bestK];
+    const before = text.slice(pos, bestPos);
+    const isSystemPreamble = spec.kind === 'notification' && AGY_SYSTEM_MESSAGE_PREAMBLE.test(before.trim());
+    if (before.trim() && !isSystemPreamble) blocks.push({ type: 'text', text: stripEnvelopeNewlines(before) });
+    const bodyStart = bestPos + spec.open.length;
+    // Bound close search to the next line-start envelope tag so an unclosed tag never merges neighboring envelopes,
+    // while inline prose mentions of <SYSTEM_MESSAGE> inside a user prompt don't truncate the outer envelope.
+    let nextOpen = text.length;
+    for (let k = 0; k < AGY_USER_TAGS.length; k++) {
+      if (nextLineOpen[k] >= 0 && nextLineOpen[k] < bodyStart) nextLineOpen[k] = findLineStartOpen(text, AGY_USER_TAGS[k].open, bodyStart);
+      if (nextLineOpen[k] >= 0 && nextLineOpen[k] < nextOpen) nextOpen = nextLineOpen[k];
+    }
+    const closeIdx = findEnvelopeClose(text, spec.close, bodyStart, nextOpen);
+    if (closeIdx < 0) {
+      const rest = isSystemPreamble ? text.slice(pos) : text.slice(bestPos);
       if (rest.trim()) blocks.push({ type: 'text', text: rest });
       break;
     }
@@ -282,7 +346,7 @@ const safeToolSlug = (name) => String(name || 'tool').replace(/[^A-Za-z0-9_-]/g,
 // Convert one Gemini Content entry to one canonical Anthropic-shaped message.
 // Strict 1-to-1 correspondence: canonical.messages[i] always corresponds to inner.contents[i].
 // `pendingCalls` pairs ID-less Gemini functionCall/functionResponse entries by name in FIFO order.
-function contentToCanonical(c, index, { isCCPA, pendingCalls, nextSeq }) {
+function contentToCanonical(c, index, { isCCPA, pendingCalls, nextSeq, legacyUnwrap = false }) {
   const parts = Array.isArray(c?.parts) ? c.parts : [];
   const hasFuncResp = parts.some((p) => p && typeof p === 'object' && p.functionResponse);
   const rawRole = c?.role === 'model' ? 'model' : 'user';
@@ -332,7 +396,7 @@ function contentToCanonical(c, index, { isCCPA, pendingCalls, nextSeq }) {
       blocks.push({ type: 'thinking', thinking: typeof p.text === 'string' ? p.text : '', signature: typeof p.thoughtSignature === 'string' ? p.thoughtSignature : '' });
     } else if (typeof p.text === 'string') {
       if (role === 'user' && !hasFuncResp) {
-        if (isCCPA) blocks.push(...unwrapAgyUserText(p.text));
+        if (isCCPA) blocks.push(...(legacyUnwrap ? legacyUnwrapAgyUserText(p.text) : unwrapAgyUserText(p.text)));
         else blocks.push({ type: 'text', text: p.text });
       } else if (hasFuncResp && rawRole === 'model') {
         // Model text sharing a Content with functionResponse must never be attributed to the user/owner.
@@ -356,7 +420,20 @@ function contentToCanonical(c, index, { isCCPA, pendingCalls, nextSeq }) {
   return { role, content: blocks.length ? blocks : [{ type: 'text', text: '' }] };
 }
 
-export function geminiToCanonical(parsed) {
+const GEMINI_RAW_BY_MESSAGES = new WeakMap();
+const GEMINI_LEGACY_MESSAGES_CACHE = new WeakMap();
+
+export function legacyGeminiMessages(messages) {
+  if (!messages || typeof messages !== 'object') return null;
+  if (GEMINI_LEGACY_MESSAGES_CACHE.has(messages)) return GEMINI_LEGACY_MESSAGES_CACHE.get(messages);
+  const raw = GEMINI_RAW_BY_MESSAGES.get(messages);
+  if (!raw) return null;
+  const legacy = geminiToCanonical(raw, { legacyUnwrap: true })?.messages ?? null;
+  GEMINI_LEGACY_MESSAGES_CACHE.set(messages, legacy);
+  return legacy;
+}
+
+export function geminiToCanonical(parsed, { legacyUnwrap = false } = {}) {
   const { inner, isCCPA } = geminiInner(parsed);
   if (!inner || !Array.isArray(inner.contents)) return null;
   const sysParts = Array.isArray(inner.systemInstruction?.parts) ? inner.systemInstruction.parts : [];
@@ -366,7 +443,8 @@ export function geminiToCanonical(parsed) {
   const pendingCalls = new Map();
   let seq = 0;
   const nextSeq = () => ++seq;
-  const messages = inner.contents.map((c, i) => contentToCanonical(c, i, { isCCPA, pendingCalls, nextSeq }));
+  const messages = inner.contents.map((c, i) => contentToCanonical(c, i, { isCCPA, pendingCalls, nextSeq, legacyUnwrap }));
+  if (isCCPA && !legacyUnwrap) GEMINI_RAW_BY_MESSAGES.set(messages, parsed);
   const body = {
     model: parsed?.model || '',
     system,

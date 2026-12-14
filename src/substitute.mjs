@@ -655,8 +655,15 @@ export function ruleToolRefs(rule, messages) {
 
 // Token estimate for message content, walking typed blocks (never reinterpreting tool inputs). Thinking is billed
 // as its thinking tokens, not its signature bytes (measured): estimated from the signature's size beyond its fixed
-// part. Base64 images count ~1600 tokens; base64 documents by their decoded size.
+// part. Base64 images count ~1600 tokens; inline video/audio use bounded media sizing; other base64 documents by decoded size.
 const SIG_BASE = 600, SIG_BYTES_PER_TOKEN = 12;
+const estBase64DocumentTokens = (source) => {
+  const bytes = Math.ceil((source.data || '').length * 0.75);
+  const mime = typeof source.media_type === 'string' ? source.media_type.toLowerCase() : '';
+  if (mime.startsWith('video/')) return Math.min(64_000, Math.max(1_600, Math.ceil(bytes / 512)));
+  if (mime.startsWith('audio/')) return Math.min(32_000, Math.max(800, Math.ceil(bytes / 512)));
+  return Math.ceil(bytes / 4);
+};
 export function estTokensOf(value) {
   if (Array.isArray(value)) return value.reduce((n, v) => n + estTokensOf(v), 0);
   if (typeof value === 'string') return Math.ceil(value.length / 3.5);
@@ -666,7 +673,7 @@ export function estTokensOf(value) {
     case 'thinking': return Math.ceil((value.thinking || '').length / 3.5) + Math.max(0, Math.ceil(((value.signature || '').length - SIG_BASE) / SIG_BYTES_PER_TOKEN));
     case 'redacted_thinking': return Math.max(0, Math.ceil(((value.data || '').length - SIG_BASE) / SIG_BYTES_PER_TOKEN));
     case 'image': return value.source?.type === 'base64' ? 1600 : 100;
-    case 'document': return value.source?.type === 'base64' ? Math.ceil((value.source.data || '').length * 0.75 / 4) : value.source?.type === 'gemini_file_data' ? 1600 : estTokensOf(value.source?.content ?? value.source?.data ?? '');
+    case 'document': return value.source?.type === 'base64' ? estBase64DocumentTokens(value.source) : value.source?.type === 'gemini_file_data' ? 1600 : estTokensOf(value.source?.content ?? value.source?.data ?? '');
     case 'tool_result': return 8 + estTokensOf(value.content ?? '');
     case 'tool_use': return 8 + Math.ceil(JSON.stringify(value.input ?? {}).length / 3.5);
     case 'text': return Math.ceil((value.text || '').length / 3.5);

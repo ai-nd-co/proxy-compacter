@@ -3917,9 +3917,21 @@ export function validateBlocks(blocks) {
 // notifications in the user turn are not. With no ownerMatch, no channel message is the owner's.
 export function ownerKeeper(ownerMatch) {
   const re = ownerMatch ? (ownerMatch instanceof RegExp ? ownerMatch : new RegExp(ownerMatch)) : null;
-  return (it) => (it.kind === 'user' ? !HARNESS_LEAD.test(it.text.trimStart()) : !!re && re.test(it.text));
+  return (it) => (it.kind === 'user' ? !isHarnessUserText(it.text) : !!re && re.test(it.text));
 }
-const HARNESS_LEAD = /^(?:Base directory for this skill: |Another Claude session sent a message:|A peer session sent a message|<teammate-message[\s>]|<task-notification>|This session is being continued from a previous conversation)/;
+const HARNESS_LEAD = /^(?:Base directory for this skill: |Another Claude session sent a message:|A peer session sent a message|<teammate-message[\s>]|<task-notification>|This session is being continued from a previous conversation|The following is a [ \t]*(?:\r?\n+)?<SYSTEM_MESSAGE> not actually sent by the user\.|<SYSTEM_MESSAGE>\r?\n|Error:\s*model output error:|<CONTEXT_SUMMARY>\r?\n|\[Message from hub agent "|\[Watcher event from "|\[Batched \d+ watcher events\.|\[Watched Telegram conversation,|\[DM follow-up appended to the active turn\b|\[From the bridge, not a person:)/;
+const HUB_BRIEF_LEAD = /^## You are on the agent hub as "[a-z0-9][a-z0-9-]{0,63}"\r?\n/;
+function isHarnessUserText(text) {
+  const t = String(text ?? '').trimStart();
+  if (HARNESS_LEAD.test(t)) return true;
+  if (HUB_BRIEF_LEAD.test(t)) {
+    const sep = /\r?\n---\r?\n/.exec(t);
+    if (!sep) return true;
+    const after = t.slice(sep.index + sep[0].length).trimStart();
+    return !after || HARNESS_LEAD.test(after);
+  }
+  return false;
+}
 
 // --- folding old layout-3 blocks (design decision) ----------------------------
 // Each compaction adds a block and none ever shrank, so the stack grew until Claude Code's own compaction took over
@@ -4156,6 +4168,26 @@ const archiveReader = (archiveDir) => {
 };
 const isPointed = (b) => typeof b.header === 'string' && (b.header.startsWith(HEADER3F_LEAD_POINTERS) || b.header.startsWith(HEADER3F_LEAD_POINTERS_MERGED));
 
+// Verify that `text` is present in an archive string. Exact substring match is the fast path; for older stored blocks
+// where adjacent blocks of one user message were joined with `\n` while renderArchive() joined them with `\n\n`, check
+// single-turn bodies with consecutive newlines normalized so separator-only differences never block confirmation.
+const collapseBlankRuns = (s) => s.replace(/\n{2,}/g, '\n');
+function archiveContainsText(archive, text, turnsCache = null) {
+  if (typeof archive !== 'string' || typeof text !== 'string') return false;
+  if (archive.includes(text)) return true;
+  if (!text.includes('\n')) return false;
+  let turns;
+  if (turnsCache) {
+    if (!turnsCache.has(archive)) turnsCache.set(archive, archiveTurns(archive));
+    turns = turnsCache.get(archive);
+  } else {
+    turns = archiveTurns(archive);
+  }
+  if (!turns) return false;
+  const needle = collapseBlankRuns(text);
+  return turns.some((t) => (t.role === 'user' || t.role === 'system') && collapseBlankRuns(t.body).includes(needle));
+}
+
 // Every folded layout-3 block older than the newest `keepNewest`: its owner messages (ownerKeeper(ownerMatch)) as
 // pointers where the archive confirms them. Idempotent; the blocks given are not changed. Returns the same array when
 // nothing changed.
@@ -4165,6 +4197,7 @@ export function ownerPointers({ blocks, keepNewest = 3, ownerMatch = null, readF
   if (!Number.isInteger(keepNewest) || keepNewest < 0) throw new Error(`ownerPointers: keepNewest must be a whole number >= 0, got ${keepNewest}`);
   const keep = ownerKeeper(ownerMatch);
   const files = new Map();
+  const turnsCache = new Map();
   const read = (p) => { if (!files.has(p)) files.set(p, typeof p === 'string' && path.isAbsolute(p) ? readFile(p) : null); return files.get(p); };
   const cur = blocks.slice();
   let messages = 0, touched = 0, shortKept = 0;
@@ -4193,7 +4226,7 @@ export function ownerPointers({ blocks, keepNewest = 3, ownerMatch = null, readF
       if (!shorter(it, lineOf(f, shortest))) { short++; return it; }
       const ref = `#${it.n}${f.msg ? ` msg ${f.msg}` : ''}`;
       const texts = paths.map(read);
-      const at = texts.findIndex((x) => typeof x === 'string' && x.includes(it.text));
+      const at = texts.findIndex((x) => archiveContainsText(x, it.text, turnsCache));
       if (at < 0) { (texts.some((x) => typeof x === 'string') ? unconfirmed : missing).push(ref); return it; }
       if (where[at] === null) { unnamed.push(ref); return it; }
       const line = lineOf(f, where[at]);
@@ -4646,7 +4679,8 @@ export async function ownerDigest({ blocks, keepNewest = 3, ownerMatch = null, r
       }
       texts = r.texts;
     }
-    const unconfirmed = owner.filter((it) => it.pointer !== true && !file.includes(it.text));
+    const turnsCache = new Map();
+    const unconfirmed = owner.filter((it) => it.pointer !== true && !archiveContainsText(file, it.text, turnsCache));
     if (unconfirmed.length) say(`owner digest: block ${i} (${name}) keeps ${unconfirmed.length} message(s) word for word: text not found in the archive (${unconfirmed.map((it) => `#${it.n}`).join(', ')})`);
     const read = owner.filter((it) => !unconfirmed.includes(it)).map((it) => ({ it, m: { ...ownerMessage({ kind: it.kind, n: it.n, text: texts.get(it) ?? it.text }), n: it.n } }));
     const others = read.filter(({ it, m }) => !isOwners({ kind: it.kind, text: texts.get(it) ?? it.text }, m));

@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { appendPrivate, readArchiveFile, writeFileAtomic } from './safefs.mjs';
 import { agedOutNote, agedOutOf, renderAgedSection, renderArchive } from './archive.mjs';
-import { applyGeminiRule, GEMINI_PROTOCOL, geminiToCanonical, isAnonymousGeminiSession } from './gemini.mjs';
+import { applyGeminiRule, GEMINI_PROTOCOL, geminiToCanonical, isAnonymousGeminiSession, legacyGeminiMessages } from './gemini.mjs';
 import { applyRule, canon, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isToolChange, matchesPrefixDigests, matchRule, mediaDigests, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking } from './substitute.mjs';
 
 // Conversation key: Claude Code's session id plus a hash of the client's first message. Subagents share the
@@ -759,10 +759,11 @@ const skillReadFirstCue = (s) => {
   }
   return -1;
 };
-// the workspace of a skill in `<ws>/.claude/skills/<name>` (null: another shape, or the home directory's own skills)
+// the workspace of a skill in `<ws>/.claude/skills/<name>` or `<ws>/.agents/skills/<name>` (null: another shape, or the home directory's own skills)
 const skillWorkspaceOf = (dir) => {
   const up = (d, n) => (n ? up(path.dirname(d), n - 1) : d);
-  if (path.basename(up(dir, 1)) !== 'skills' || path.basename(up(dir, 2)) !== '.claude') return null;
+  const parent = path.basename(up(dir, 2));
+  if (path.basename(up(dir, 1)) !== 'skills' || (parent !== '.claude' && parent !== '.agents')) return null;
   const ws = up(dir, 3), home = os.homedir();
   return ws === home || ws === realOf(home) ? null : ws;
 };
@@ -826,6 +827,7 @@ const leadingReminders = (t) => {
   }
   return out;
 };
+const VALID_HUB_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const HUB_BRIEF_HEADER = /^## You are on the agent hub as "([a-z0-9][a-z0-9-]{0,63})"/;
 export function hubNameOf(body) {
   const msgs = Array.isArray(body?.messages) ? body.messages : [];
@@ -903,14 +905,15 @@ export function resumeNameOf(body, leads = []) {
   }
   return null;
 }
-export function roleByHubName(body, { roleDir, pin, log = () => {}, readRoots = null, openerLeads = [] } = {}) {
+export function roleByHubName(body, { roleDir, pin, log = () => {}, readRoots = null, openerLeads = [], fallbackHub = null } = {}) {
   if (!roleDir || !(pin instanceof RegExp)) return [];
   const hub = hubNameOf(body);
   const opener = hub ? null : openerNameOf(body);
   const resumed = hub || opener ? null : resumeNameOf(body, openerLeads);
-  const name = hub ?? opener ?? resumed;
+  const persisted = hub || opener || resumed ? null : (typeof fallbackHub === 'string' && VALID_HUB_NAME.test(fallbackHub) ? fallbackHub : null);
+  const name = hub ?? opener ?? resumed ?? persisted;
   if (!name) return [];
-  const by = hub ? 'hub name' : opener ? 'opener name' : 'resume prompt';
+  const by = hub ? 'hub name' : opener ? 'opener name' : resumed ? 'resume prompt' : 'persisted hub name';
   const names = [name];
   if (body?.[GEMINI_PROTOCOL]) {
     const base = name.replace(/-(?:agy|antigravity)$/, '');
@@ -1004,15 +1007,18 @@ const mergeSkills = (list) => {
 // Skill files a span read directly (live 2026-12-08: a skill of another workspace is "Unknown skill" to the Skill tool, so
 // the agent read its SKILL.md with Read, or with cat/sed/head in Bash, and the replay, which only saw Skill calls, lost
 // it at the next compaction, twice in a day). A successful Read of, or a Bash command naming, an absolute
-// `.../.claude/skills/<name>/SKILL.md` becomes a carried skill: the whole file as it is on disk now (frontmatter left
-// out, as the Skill tool shows it), inside the read roots, a regular file, at most PIN_FILE_CHARS, no credential-like
-// content (SECRET_TEXT, as pins and re-reads). Never a link.
-const SKILL_FILE = /\/\.claude\/skills\/([^/\s'"`;&|<>()]+)\/SKILL\.md$/;
+// `.../.claude/skills/<name>/SKILL.md`, `.../.agents/skills/<name>/SKILL.md`, or `.../builtin/skills/<name>/SKILL.md`
+// becomes a carried skill: the whole file as it is on disk now (frontmatter left out, as the Skill tool shows it),
+// inside the read roots, a regular file (never a direct file symlink, though symlinked skill/workspace directories
+// whose named and real paths both lie inside the read roots and match the skill shape are accepted), at most
+// PIN_FILE_CHARS, no credential-like content (SECRET_TEXT, as pins and re-reads).
+const SKILL_DIR_SEG = String.raw`(?:\/\.(?:claude|agents)\/skills|\/builtin\/skills)`;
+const SKILL_FILE = new RegExp(String.raw`${SKILL_DIR_SEG}\/([^/\s'"` + '`' + String.raw`;&|<>()]+)\/SKILL\.md$`);
 // only a reader that runs unconditionally: first in the command, after a newline or ";", or after a plain "cd <dir> &&"
 // (never after "||" or another "&&", where it may not have run although the whole command succeeded)
 const SKILL_IN_BASH = /(?:^|[\n;])\s*(?:cd\s+[^\s;&|]+\s*&&\s*)?(?:cat|sed|head|tail|less|more|bat|grep)\b([^\n;&|]*)/g;
 // every skill file among one reader's operands
-const SKILL_OPERAND = /(?:^|\s)(['"]?)((?:\/|~)[^\s'"`;&|<>()]*\/\.claude\/skills\/[^/\s'"`;&|<>()]+\/SKILL\.md)\1(?=$|\s)/g;
+const SKILL_OPERAND = new RegExp(String.raw`(?:^|\s)(['"]?)((?:\/|~)[^\s'"` + '`' + String.raw`;&|<>()]*${SKILL_DIR_SEG}\/[^/\s'"` + '`' + String.raw`;&|<>()]+\/SKILL\.md)\1(?=$|\s)`, 'g');
 export function skillFilesRead(span, readRoots = null, home = os.homedir()) {
   const ok = new Set();
   for (const m of span || []) for (const b of Array.isArray(m?.content) ? m.content : []) if (b?.type === 'tool_result' && !b.is_error) ok.add(b.tool_use_id);
@@ -1028,9 +1034,12 @@ export function skillFilesRead(span, readRoots = null, home = os.homedir()) {
     }
   }
   const out = [];
+  const seenReal = new Set();
   for (const p of [...new Set(paths)]) {
-    const real = realOf(p);
-    if (!real || real !== path.resolve(p) || !SKILL_FILE.test(real)) continue;
+    const resolved = path.resolve(p);
+    if (!insideRoots(resolved, readRoots) || !isFileAt(resolved)) continue;
+    const real = realOf(resolved);
+    if (!real || seenReal.has(real) || !insideRoots(real, readRoots) || !SKILL_FILE.test(real)) continue;
     const lines = readTextFile(real, readRoots);
     if (!lines) continue;
     let body = lines.join('\n');
@@ -1039,6 +1048,7 @@ export function skillFilesRead(span, readRoots = null, home = os.homedir()) {
     const fm = /^---\n[\s\S]*?\n---\n+/.exec(body);
     if (fm) body = body.slice(fm[0].length);
     if (!body.trim() || body.length > PIN_FILE_CHARS) continue;
+    seenReal.add(real);
     out.push({ name: SKILL_FILE.exec(real)[1], text: `${SKILL_LEAD}${path.dirname(real)}\n\n${body}` });
   }
   return out;
@@ -1275,7 +1285,8 @@ const validRule = (r) => Number.isInteger(r.keepHead) && r.keepHead >= 1 && Numb
   && (r.reads === undefined || (Array.isArray(r.reads) && r.reads.length <= 10 + PIN_MAX && r.reads.every(validRead)))
   && (r.pinned === undefined || (Array.isArray(r.pinned) && r.pinned.length <= PIN_MAX && r.pinned.every((p) => listablePath(p) && path.isAbsolute(p))))
   && (r.skills === undefined || (Array.isArray(r.skills) && r.skills.every(validSkill)))
-  && (r.headControls === undefined || validHeadControls(r.headControls, r.keepHead));
+  && (r.headControls === undefined || validHeadControls(r.headControls, r.keepHead))
+  && (r.hubName === undefined || (typeof r.hubName === 'string' && VALID_HUB_NAME.test(r.hubName)));
 
 export class RuleStore {
   constructor(dir, log = console.error) {
@@ -1374,6 +1385,20 @@ export class RuleStore {
       const t = this.tolerantMatch(messages, session, best.rule);
       if (t) best = { session, rule: t };
     }
+    // Compatibility fallback for Gemini rules hashed under the legacy AGY envelope unwrapper: only invoked when this
+    // session still holds a stored rule longer than `best`, so newly compacted sessions stay on the fast path.
+    if (isGeminiSess && this.rules(session).some((r) => !best || r.prefixLen > best.rule.prefixLen)) {
+      const legacy = legacyGeminiMessages(messages);
+      if (legacy) {
+        const lr = matchRule(legacy, this.rules(session), { exactMedia: isAnon, onAmbiguous: (a, b) => this.noteAmbiguous(session, a, b), align: !isAnon });
+        let cand = lr ? { session, rule: lr } : null;
+        if (cand && !cand.rule.aligned && !isAnon) {
+          const lt = this.tolerantMatch(legacy, session, cand.rule);
+          if (lt) cand = { session, rule: lt };
+        }
+        if (cand && (!best || cand.rule.prefixLen > best.rule.prefixLen)) best = cand;
+      }
+    }
     if (best?.rule.aligned && !(this.notedAligned ??= new WeakSet()).has(best.rule)) {
       this.notedAligned.add(best.rule);
       const d = best.rule.aligned;
@@ -1465,7 +1490,7 @@ export class RuleStore {
   // `continues(key)`: whether this conversation continues that one (a subagent shares the session id and must not).
   inheritedPins(session, continues = () => true) {
     const sid = session.replace(/-[0-9a-f]{10}$/, '');
-    if (sid === session || sid === 'default' || !fs.existsSync(this.dir)) return null;
+    if (sid === session || sid === 'default' || isAnonymousGeminiSession(session) || !fs.existsSync(this.dir)) return null;
     // the newest pinned rule among them: after successive native compactions (A, then B, then C) B holds the current pins
     let best = null;
     for (const e of fs.readdirSync(this.dir, { withFileTypes: true })) {
@@ -1483,7 +1508,7 @@ export class RuleStore {
   // conversation by its own compaction. null when there is none.
   inheritedSkills(session, continues = () => true) {
     const sid = session.replace(/-[0-9a-f]{10}$/, '');
-    if (sid === session || sid === 'default' || !fs.existsSync(this.dir)) return null;
+    if (sid === session || sid === 'default' || isAnonymousGeminiSession(session) || !fs.existsSync(this.dir)) return null;
     let best = null;
     for (const e of fs.readdirSync(this.dir, { withFileTypes: true })) {
       if (!e.isDirectory() || e.name === session || e.name.replace(/-[0-9a-f]{10}$/, '') !== sid || !continues(e.name)) continue;
@@ -1768,7 +1793,7 @@ export class Trigger {
     if (!this.state.has(session)) {
       // a restart keeps the calibration and the stack to carry on (CALIBRATION_FILE)
       const saved = this.calibration().get(session);
-      this.state.set(session, { session, lock: null, lastBody: null, nextTryAt: 0, scale: saved?.scale ?? 1, applied: saved?.applied ?? null });
+      this.state.set(session, { session, lock: null, lastBody: null, nextTryAt: 0, scale: saved?.scale ?? 1, applied: saved?.applied ?? null, hubName: saved?.hubName ?? null });
       if (saved?.usage) this.state.get(session).usageSample = { ...saved.usage };
     }
     return this.state.get(session);
@@ -1788,10 +1813,11 @@ export class Trigger {
         if (k === '__proto__' || !v || typeof v !== 'object') continue;
         const scale = Number.isFinite(v.scale) && v.scale >= 1 && v.scale <= 4 ? v.scale : 1;
         const applied = typeof v.applied === 'string' && /^[0-9a-f]{64}$/.test(v.applied) ? v.applied : null;
+        const hubName = typeof v.hubName === 'string' && VALID_HUB_NAME.test(v.hubName) ? v.hubName : null;
         const u = v.usage, rule = u?.appliedHash;
         const usage = u && typeof u === 'object' && Number.isFinite(u.total) && u.total > 0 && Number.isFinite(u.at) && u.at > 0
           && (rule === null || (typeof rule === 'string' && /^[0-9a-f]{64}$/.test(rule))) ? { at: u.at, total: u.total, appliedHash: rule } : null;
-        this.calib.set(k, { scale, applied, at: Number.isFinite(v.at) ? v.at : 0, ...(usage ? { usage } : {}) });
+        this.calib.set(k, { scale, applied, at: Number.isFinite(v.at) ? v.at : 0, ...(usage ? { usage } : {}), ...(hubName ? { hubName } : {}) });
       }
     } catch (e) {
       if (e.code !== 'ENOENT') this.log(`ALARM calibration: ${file} unreadable (${e.message}); estimates start unscaled and no applied rule is known`);
@@ -1799,13 +1825,14 @@ export class Trigger {
     return this.calib;
   }
   // Records a conversation's calibration, applied rule and (`usage`, optional) last real context; written at once when
-  // the applied rule changed, otherwise at most once a minute (flush() writes what is still pending at a stop).
-  saveCalibration(session, { scale, applied, usage = null }, at = Date.now()) {
+  // the applied rule or trusted hub identity changed, otherwise at most once a minute (flush() writes what is still pending at a stop).
+  saveCalibration(session, { scale, applied, usage = null, hubName = undefined }, at = Date.now()) {
     const m = this.calibration(), old = m.get(session);
-    m.set(session, { scale, applied, at, ...(usage ? { usage: { ...usage } } : {}) });
+    const keepHub = hubName !== undefined ? (typeof hubName === 'string' && VALID_HUB_NAME.test(hubName) ? hubName : null) : (old?.hubName ?? null);
+    m.set(session, { scale, applied, at, ...(usage ? { usage: { ...usage } } : {}), ...(keepHub ? { hubName: keepHub } : {}) });
     this.calibDirty = true;
     // a failed write is tried again on the next answer
-    const urgent = (old?.applied ?? null) !== applied || this.calibFailed;
+    const urgent = (old?.applied ?? null) !== applied || (old?.hubName ?? null) !== keepHub || this.calibFailed;
     if (!urgent && at - (this.calibWrittenAt ?? 0) < CALIBRATION_WRITE_MS) return;
     this.writeCalibration(at);
   }
@@ -1842,7 +1869,13 @@ export class Trigger {
     const s = this.st(session);
     if (rememberBody) s.lastBody = body;
     const sid = session.replace(/-[0-9a-f]{10}$/, '');
-    if (!s.latestPrefix && sid !== session && sid !== 'default' && !isAnonymousGeminiSession(session) && isClientContinuation(body.messages[0], Boolean(body?.[GEMINI_PROTOCOL]))) {
+    const namedSession = sid !== session && sid !== 'default' && !isAnonymousGeminiSession(session);
+    const hub = namedSession ? hubNameOf(body) : null;
+    if (hub && VALID_HUB_NAME.test(hub) && s.hubName !== hub) {
+      s.hubName = hub;
+      this.saveCalibration(session, { scale: s.scale, applied: s.applied, usage: s.usageSample || null, hubName: hub }, at);
+    }
+    if (!s.latestPrefix && namedSession && isClientContinuation(body.messages[0], Boolean(body?.[GEMINI_PROTOCOL]))) {
       // Native compaction changes the conversation key. Ordinary forks and subagents have different keys too,
       // so only the client's continuation message supersedes the earlier histories under this session ID.
       for (const [key, state] of this.state) {
@@ -1854,6 +1887,30 @@ export class Trigger {
     s.latestPrefix = body.messages.map(messageDigest);
     s.latestThinking = Uint8Array.from(body.messages, (m) => (m?.role === 'assistant' && Array.isArray(m.content) ? Math.min(255, m.content.filter((b) => b?.type === 'thinking' || b?.type === 'redacted_thinking').length) : 0));
     return at;
+  }
+
+  // Trusted hub identity previously observed on this conversation's opener (or on an earlier conversation key of the
+  // same non-anonymous session continued across a native checkpoint). Never derived from arbitrary quoted user text.
+  persistedHubName(session, body, keepHead) {
+    const sid = session.replace(/-[0-9a-f]{10}$/, '');
+    if (sid === session || sid === 'default' || isAnonymousGeminiSession(session)) return null;
+    const own = this.st(session).hubName;
+    if (own && VALID_HUB_NAME.test(own)) return own;
+    const cont = isClientContinuation(body?.messages?.[0], Boolean(body?.[GEMINI_PROTOCOL]));
+    const allowed = (k) => k !== session && k.replace(/-[0-9a-f]{10}$/, '') === sid && (cont || this.continues(session, k, keepHead));
+    let best = null;
+    const consider = (name, at) => {
+      if (typeof name === 'string' && VALID_HUB_NAME.test(name) && (!best || at >= best.at)) best = { name, at };
+    };
+    for (const [k, st] of this.state) if (allowed(k) && st.hubName) consider(st.hubName, st.appliedAt ?? 0);
+    for (const [k, v] of this.calibration()) if (allowed(k) && v.hubName) consider(v.hubName, v.at ?? 0);
+    if (this.store?.dir && fs.existsSync(this.store.dir)) {
+      for (const e of fs.readdirSync(this.store.dir, { withFileTypes: true })) {
+        if (!e.isDirectory() || !allowed(e.name)) continue;
+        for (const r of this.store.rules(e.name)) if (r.hubName) consider(r.hubName, Date.parse(r.made?.at || '') || 0);
+      }
+    }
+    return best?.name ?? null;
   }
 
   // Log only (no content): a conversation with rules whose request matches none of them. Compared with this
@@ -2045,9 +2102,12 @@ export class Trigger {
     if (size() <= this.hardCap) return null;
     const work = this.locked(session, async () => {
       let last = null;
+      let prevTotal = Infinity;
       for (let i = 0; i < 4 && body && performance.now() < deadline; i++) {
         const total = size();
         if (total <= this.hardCap || performance.now() >= deadline) break;
+        if (i > 0 && total >= prevTotal) break;
+        prevTotal = total;
         this.log(`[compact] ${session}: blocking compaction, forwarded estimate over hard cap ${this.hardCap}`);
         const r = await this.run(session, body, total, true, deadline);
         if (!r) break;
@@ -2234,7 +2294,8 @@ export class Trigger {
         prev = own;
       }
     }
-    if (ref && !carriesStack(prev, ref, byId) && holdsHistoryOf(M, ref)) {
+    const holdsRef = (ref) => holdsHistoryOf(M, ref) || (Boolean(body?.[GEMINI_PROTOCOL]) && Boolean(legacyGeminiMessages(M)) && holdsHistoryOf(legacyGeminiMessages(M), ref));
+    if (ref && !carriesStack(prev, ref, byId) && holdsRef(ref)) {
       this.log(`ALARM [compact] ${session}: not compacting: the stack this conversation was forwarded under (prefixLen=${ref.prefixLen} hash=${ref.prefixHash.slice(0, 12)}, ${ref.blocks?.length ?? 0} block(s)) ${prev ? `is not carried by the rule that matches now (prefixLen=${prev.prefixLen} hash=${prev.prefixHash.slice(0, 12)})` : 'matches no longer, and no rule matches'}, while the request still holds its history; a new rule would drop it; ${historyDiff(M, ref)}`);
       this.st(session).nextTryAt = Date.now() + this.retryMs;
       return null;
@@ -2245,11 +2306,19 @@ export class Trigger {
     // little: the size is back over the trigger within minutes and the next round takes the recent work too (live,
     // 2026-10-13: five rounds, the last two freeing 12% and 6%). Below `minSpan` estimated tokens the background
     // trigger waits instead; the conversation grows until the client's own compaction takes over. The blocking path
-    // (hard cap) is not held back.
-    if (!blocking && this.minSpan > 0 && c.spanTokens < this.minSpan) {
-      this.log(`[compact] ${session}: only ~${c.spanTokens} est tokens left to compact (under ${this.minSpan}); not compacting, retrying later`);
-      this.st(session).nextTryAt = Date.now() + this.retryMs;
-      return null;
+    // (hard cap) is not held back unless an already-applied rule's irreducible carried prefix alone exceeds the hard
+    // cap, where compacting a tiny sub-minSpan tail cannot resolve the excess and would thrash on every turn.
+    if (this.minSpan > 0 && c.spanTokens < this.minSpan) {
+      if (!blocking) {
+        this.log(`[compact] ${session}: only ~${c.spanTokens} est tokens left to compact (under ${this.minSpan}); not compacting, retrying later`);
+        this.st(session).nextTryAt = Date.now() + this.retryMs;
+        return null;
+      }
+      const fixed = total - estTokensOf(M.slice(c.base)) * this.st(session).scale;
+      if (prev && fixed > this.hardCap) {
+        this.log(`[compact] ${session}: skipping blocking compaction: irreducible carried prefix (~${Math.round(fixed)} est tokens) already exceeds hard cap ${this.hardCap} and only ~${c.spanTokens} est tokens left to compact (under ${this.minSpan})`);
+        return null;
+      }
     }
     const t0 = Date.now();
     this.log(`[compact] ${session}: start at ~${total} tokens, span messages ${c.base}..${c.cut} (~${c.spanTokens} est, ${c.boundary}), keep ~${c.tailTokens}`);
@@ -2375,9 +2444,13 @@ export class Trigger {
     // of the session's conversation it continues (Claude Code's own compaction or trimming starts a new one)
     const skillRoots = body?.[GEMINI_PROTOCOL] ? (this.readRoots ?? (process.platform === 'linux' ? readRootsOf() : [])) : this.readRoots;
     const readSkills = skillFilesRead(M.slice(c.base, c.cut), skillRoots);
-    // (from the conversation that holds the session's role pins, the main thread: a subagent shares the session id)
-    const inhFrom = !prev && !session.startsWith('default-') ? this.store.inheritedPins(session, (key) => this.continues(session, key, c.keepHead))?.from : null;
-    const inheritedSkills = inhFrom ? (this.store.inheritedSkills?.(session, (key) => key === inhFrom) || null) : null;
+    // Prefer the role-pinned predecessor when one exists (so Claude subagents sharing a session id cannot override
+    // the main thread), but still inherit skills when no predecessor has role pins.
+    const canInherit = !prev && !session.startsWith('default-') && !isAnonymousGeminiSession(session);
+    const inhFrom = canInherit ? this.store.inheritedPins(session, (key) => this.continues(session, key, c.keepHead))?.from : null;
+    const inheritedSkills = canInherit
+      ? (this.store.inheritedSkills?.(session, inhFrom ? (key) => key === inhFrom : (key) => this.continues(session, key, c.keepHead)) || null)
+      : null;
     if (readSkills.length) this.log(`[compact] ${session}: skills read as files: ${readSkills.map((k) => k.name).join(', ')}`);
     if (inheritedSkills?.skills.length) this.log(`[compact] ${session}: ${inheritedSkills.skills.length} skill(s) taken from the session's conversation ${inheritedSkills.from}`);
     const skills = mergeSkills([...graftSkills, ...(inheritedSkills?.skills || []), ...(prev?.skills || []), ...readSkills, ...blocks.flatMap((b) => (b?.items || []).filter((it) => it?.kind === 'skill')
@@ -2402,19 +2475,39 @@ export class Trigger {
       }
     }
     // the hub role last: the carried cap evicts the oldest entries, never it
-    if (this.pin && !pinned.some(isRoleFile)) pinned = collapsePins([...pinned, ...roleByHubName(body, { roleDir: this.roleDir, pin: this.pin, log: logPin, readRoots: this.readRoots, openerLeads: this.openerLeads })], { ...collapse, limit: PIN_PATHS });
+    const trustedHub = hubNameOf(body) || this.persistedHubName(session, body, c.keepHead);
+    if (this.pin && !pinned.some(isRoleFile)) pinned = collapsePins([...pinned, ...roleByHubName(body, { roleDir: this.roleDir, pin: this.pin, log: logPin, readRoots: this.readRoots, openerLeads: this.openerLeads, fallbackHub: trustedHub })], { ...collapse, limit: PIN_PATHS });
     const plan = this.pin ? expandPinned(pinned, { pin: this.pin, roots: this.roots, exclude: collapse.dropped, log: logPin, readRoots: this.readRoots }) : { files: pinned, roles: pinned, skills: [] };
     // after the role files: the files the replayed skills say to read first (their own budget). A function of the
     // skills, so a graft deferred below can capture again for the skills that stay (`quiet`: no second set of lines).
     let pinnedCount = 0;
     const replayReads = (list, quiet = false) => {
+      const carriedSkillFiles = new Set();
+      for (const k of list) {
+        if (!validSkill(k)) continue;
+        const d = skillDir(k.text);
+        if (!path.isAbsolute(d)) continue;
+        const p = path.normalize(path.join(d, 'SKILL.md'));
+        carriedSkillFiles.add(p);
+        const r = realOf(p);
+        if (r) carriedSkillFiles.add(r);
+      }
       const sk = this.pin ? expandSkillReadFirst(list, { pin: this.pin, roots: this.roots, files: plan.files, exclude: [...collapse.dropped, ...(plan.twins || [])], log: quiet ? () => {} : logPin, readRoots: this.readRoots,
         workspaces: plan.roles.map(workspaceOf).filter(Boolean) }) : null;
-      const pinFiles = sk ? [...plan.files, ...sk.files] : plan.files;
+      const rawPinFiles = sk ? [...plan.files, ...sk.files] : plan.files;
+      const pinFiles = [];
+      for (const p of rawPinFiles) {
+        if (carriedSkillFiles.has(p)) {
+          if (!quiet) logPin(`read-first skipped (already carried as skill): ${p}`);
+          continue;
+        }
+        pinFiles.push(p);
+      }
       const pinSkipped = [];
       const pinReads = capturePinned(pinFiles, { skipped: pinSkipped, first: plan.roles, bases: plan.bases, readFirst: plan.readFirst, max: PIN_MAX, skills: sk ? [...plan.skills, ...sk.skills] : plan.skills, readRoots: this.readRoots, ...(sk ? { skillReadFirst: sk.files } : {}) });
       if (!quiet) {
         for (const p of sk?.files || []) {
+          if (carriedSkillFiles.has(p)) continue;
           const r = pinReads.find((x) => x.path === p);
           const why = r ? null : (pinSkipped.find((e) => e.startsWith(`${p} (`)) || '').slice(p.length + 2, -1);
           logPin(r ? `skill read-first: ${sk.from.get(p)} -> ${p} (${r.text.length} chars)`
@@ -2425,7 +2518,7 @@ export class Trigger {
       // a pinned file, or a copy collapsed into one, is replayed whole or not at all: never as an ordinary (possibly cut)
       // re-read
       pinnedCount = pinReads.length;
-      return [...pinReads, ...(this.reads > 0 ? captureReads(M.slice(c.base, c.cut), { max: this.reads, picks, exclude: [...pinFiles, ...(collapse?.dropped || []), ...(plan.twins || [])], readRoots: this.readRoots }) : [])];
+      return [...pinReads, ...(this.reads > 0 ? captureReads(M.slice(c.base, c.cut), { max: this.reads, picks, exclude: [...rawPinFiles, ...carriedSkillFiles, ...(collapse?.dropped || []), ...(plan.twins || [])], readRoots: this.readRoots }) : [])];
     };
     const reads = replayReads(skills);
     // the whole state or no compaction: dropping one tool would bring back the very 400 this replay prevents
@@ -2450,6 +2543,7 @@ export class Trigger {
       ...(reads.length ? { reads } : {}),
       ...(pinned.length ? { pinned } : {}),
       ...(skills.length ? { skills } : {}),
+      ...(trustedHub ? { hubName: trustedHub } : {}),
       made: { at, atTokens: total, messages: M.length, base: c.base, ...(prev ? { from: ruleId(prev) } : {}), spanTokensEst: c.spanTokens, boundary: c.boundary, ms: Date.now() - t0 },
     };
     // A replacement that makes the request larger is not published: a span of mostly preserved messages
