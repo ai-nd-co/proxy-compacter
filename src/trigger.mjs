@@ -2355,16 +2355,23 @@ export class Trigger {
         const pinnedSet = new Set(prev.pinned || []);
         const reducibleReads = (prev.reads || []).filter((r) => !pinnedSet.has(r.path)).reduce((a, r) => a + 16 + Math.ceil(r.text.length / 3.5), 0);
         const summaryEst = Math.ceil(prev.summary.length / 3.5);
-        const canFoldSummary = Boolean(this.recompact) && Array.isArray(prev.blocks) && prev.blocks.length >= 1 && summaryEst > this.summaryBudget;
-        const pointersEnvOff = (this.pointers?.name === 'ownerMessagesWithEnv' || this.pointers?.name === 'ownerPointersWithEnv')
-          && process.env.COMPACT_OWNER_POINTERS !== '1' && process.env.COMPACT_OWNER_DIGEST !== '1';
-        const hasPointableFolded = Array.isArray(prev.blocks) && prev.blocks.some((b) => b?.attrs?.folded === '1'
+        const hasBlocks = Array.isArray(prev.blocks) && prev.blocks.length >= 1;
+        const pointersActive = Boolean(this.pointers) && (
+          this.pointers.name === 'ownerPointersWithEnv'
+            ? process.env.COMPACT_OWNER_POINTERS === '1'
+            : this.pointers.name === 'ownerMessagesWithEnv'
+              ? (process.env.COMPACT_OWNER_POINTERS === '1' || process.env.COMPACT_OWNER_DIGEST === '1')
+              : true
+        );
+        const canFoldSummary = Boolean(this.recompact) && hasBlocks && summaryEst > this.summaryBudget;
+        const hasPointableFolded = hasBlocks && prev.blocks.some((b) => b?.attrs?.folded === '1'
           && typeof b?.attrs?.archive === 'string'
           && Array.isArray(b.items) && b.items.some((it) => (it?.kind === 'user' || it?.kind === 'channel') && it?.pointer !== true)
           && !b.items.some((it) => it?.kind === 'owner-digest'));
-        const canPointSummary = Boolean(this.pointers) && !pointersEnvOff && hasPointableFolded;
         // Only treat summary tokens as irreducible when neither folding nor active owner pointers/digests can shrink them.
-        const reducibleSummary = canPointSummary ? summaryEst : (canFoldSummary ? summaryEst - this.summaryBudget : 0);
+        const reducibleSummary = pointersActive && (hasPointableFolded || canFoldSummary)
+          ? summaryEst
+          : (canFoldSummary ? summaryEst - this.summaryBudget : 0);
         const fixed = total - (estTokensOf(M.slice(c.base)) + reducibleReads + reducibleSummary) * this.st(session).scale;
         if (fixed > this.hardCap) {
           this.log(`[compact] ${session}: skipping blocking compaction: irreducible carried prefix (~${Math.round(fixed)} est tokens) already exceeds hard cap ${this.hardCap} and only ~${c.spanTokens} est tokens left to compact (under ${this.minSpan})`);
