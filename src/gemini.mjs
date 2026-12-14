@@ -121,29 +121,23 @@ const AGY_USER_TAGS = [
   { open: '<SYSTEM_MESSAGE>', close: '</SYSTEM_MESSAGE>', kind: 'notification' },
 ];
 
-// Find the closing tag within [bodyStart, limit) preferring a line-delimited close (\n</TAG> followed by \n or EOF),
-// falling back to the first exact close within [bodyStart, limit). Slices to [bodyStart, limit) first so indexOf never
-// scans past limit (guaranteed O(n) across the whole message).
-function findEnvelopeClose(text, closeTag, bodyStart, limit) {
-  const sliceEnd = Math.min(text.length, limit);
-  if (bodyStart >= sliceEnd) return -1;
-  const sub = text.slice(bodyStart, sliceEnd);
-  if (sub.startsWith(closeTag)) {
+// Find the next line-delimited closing tag (at index 0 or right after \n, followed by \n, \r, or EOF) starting at `from`.
+function findLineDelimitedClose(text, closeTag, from) {
+  let pos = from;
+  if (pos === 0 && text.startsWith(closeTag, 0)) {
     const after = closeTag.length;
-    if (after === sub.length || sub[after] === '\n' || sub[after] === '\r') return bodyStart;
+    if (after === text.length || text[after] === '\n' || text[after] === '\r') return 0;
+    pos = after;
   }
   const nlClose = `\n${closeTag}`;
-  let searchFrom = 0;
-  while (searchFrom < sub.length) {
-    const idx = sub.indexOf(nlClose, searchFrom);
-    if (idx < 0) break;
+  let idx = text.indexOf(nlClose, Math.max(0, pos - 1));
+  while (idx >= 0) {
     const tagStart = idx + 1;
     const after = tagStart + closeTag.length;
-    if (after === sub.length || sub[after] === '\n' || sub[after] === '\r') return bodyStart + tagStart;
-    searchFrom = after;
+    if (tagStart >= from && (after === text.length || text[after] === '\n' || text[after] === '\r')) return tagStart;
+    idx = text.indexOf(nlClose, after);
   }
-  const raw = sub.indexOf(closeTag);
-  return raw >= 0 ? bodyStart + raw : -1;
+  return -1;
 }
 
 function stripEnvelopeNewlines(s) {
@@ -168,71 +162,38 @@ function findLineStartOpen(text, openTag, from) {
   return idx;
 }
 
-// Legacy unwrapper kept solely so pre-existing Gemini rules hashed before line-start envelope parsing continue
-// matching seamlessly on restart until superseded by a new compaction.
-function legacyUnwrapAgyUserText(text) {
+// Shared strictly O(n) envelope unwrapper backed by monotonic per-tag opening and closing cursors.
+// `legacy = true` preserves pre-fix inline-open behavior solely so existing Gemini rules hashed before line-start
+// envelope parsing continue matching seamlessly on restart until superseded by a new compaction.
+function unwrapAgyCore(text, legacy) {
   if (typeof text !== 'string' || !text) return [{ type: 'text', text: '' }];
-  const blocks = [];
-  const nextIdx = AGY_USER_TAGS.map((spec) => text.indexOf(spec.open, 0));
-  let pos = 0;
-  while (pos < text.length) {
-    let bestK = -1, bestPos = -1;
-    for (let k = 0; k < AGY_USER_TAGS.length; k++) {
-      if (nextIdx[k] >= 0 && nextIdx[k] < pos) nextIdx[k] = text.indexOf(AGY_USER_TAGS[k].open, pos);
-      if (nextIdx[k] >= 0 && (bestPos < 0 || nextIdx[k] < bestPos)) { bestPos = nextIdx[k]; bestK = k; }
+  if (!legacy) {
+    const trimmed = text.trim();
+    if (AGY_MODEL_OUTPUT_ERROR.test(trimmed) && !text.includes('<USER_REQUEST>')) {
+      const safeText = trimmed.replace(/<(\/?)\s*system-reminder\b/gi, '< $1system-reminder');
+      return [{ type: 'text', text: `<system-reminder>\n${safeText}\n</system-reminder>` }];
     }
-    if (bestK < 0) {
-      const tail = text.slice(pos);
-      if (tail.trim()) blocks.push({ type: 'text', text: stripEnvelopeNewlines(tail) });
-      break;
-    }
-    const before = text.slice(pos, bestPos);
-    if (before.trim()) blocks.push({ type: 'text', text: stripEnvelopeNewlines(before) });
-    const spec = AGY_USER_TAGS[bestK];
-    const bodyStart = bestPos + spec.open.length;
-    let nextOpen = text.length;
-    for (let k = 0; k < AGY_USER_TAGS.length; k++) {
-      let cand = nextIdx[k];
-      if (cand >= 0 && cand < bodyStart) cand = text.indexOf(AGY_USER_TAGS[k].open, bodyStart);
-      while (cand >= 0 && cand > 0 && text[cand - 1] !== '\n' && text[cand - 1] !== '\r') {
-        cand = text.indexOf(AGY_USER_TAGS[k].open, cand + AGY_USER_TAGS[k].open.length);
-      }
-      if (cand >= 0 && cand < nextOpen) nextOpen = cand;
-    }
-    const closeIdx = findEnvelopeClose(text, spec.close, bodyStart, nextOpen);
-    if (closeIdx < 0) {
-      const rest = text.slice(bestPos);
-      if (rest.trim()) blocks.push({ type: 'text', text: rest });
-      break;
-    }
-    const inner = stripEnvelopeNewlines(text.slice(bodyStart, closeIdx));
-    if (inner.length > 0) {
-      if (spec.kind === 'user') blocks.push({ type: 'text', text: inner });
-      else if (spec.kind === 'reminder') blocks.push({ type: 'text', text: `<system-reminder>\n${inner}\n</system-reminder>` });
-      else if (spec.kind === 'notification') blocks.push({ type: 'text', text: `<task-notification>\n${inner}\n</task-notification>` });
-    }
-    pos = closeIdx + spec.close.length;
-  }
-  return blocks.length ? blocks : [{ type: 'text', text: '' }];
-}
-
-export function unwrapAgyUserText(text) {
-  if (typeof text !== 'string' || !text) return [{ type: 'text', text: '' }];
-  const trimmed = text.trim();
-  if (AGY_MODEL_OUTPUT_ERROR.test(trimmed) && !text.includes('<USER_REQUEST>')) {
-    const safeText = trimmed.replace(/<(\/?)\s*system-reminder\b/gi, '< $1system-reminder');
-    return [{ type: 'text', text: `<system-reminder>\n${safeText}\n</system-reminder>` }];
   }
   const blocks = [];
-  // One strictly monotonic line-start cursor per tag -> guaranteed O(n) even on inline tag repetitions.
+  const nextRawOpen = legacy ? AGY_USER_TAGS.map((spec) => text.indexOf(spec.open, 0)) : null;
   const nextLineOpen = AGY_USER_TAGS.map((spec) => findLineStartOpen(text, spec.open, 0));
+  const nextLineClose = AGY_USER_TAGS.map((spec) => findLineDelimitedClose(text, spec.close, 0));
+  const nextRawClose = AGY_USER_TAGS.map((spec) => text.indexOf(spec.close, 0));
   let pos = 0;
   while (pos < text.length) {
     let bestK = -1, bestPos = -1;
     for (let k = 0; k < AGY_USER_TAGS.length; k++) {
-      if (text.startsWith(AGY_USER_TAGS[k].open, pos)) { bestK = k; bestPos = pos; break; }
-      if (nextLineOpen[k] >= 0 && nextLineOpen[k] < pos) nextLineOpen[k] = findLineStartOpen(text, AGY_USER_TAGS[k].open, pos);
-      if (nextLineOpen[k] >= 0 && (bestPos < 0 || nextLineOpen[k] < bestPos)) { bestPos = nextLineOpen[k]; bestK = k; }
+      let cand;
+      if (legacy) {
+        if (nextRawOpen[k] >= 0 && nextRawOpen[k] < pos) nextRawOpen[k] = text.indexOf(AGY_USER_TAGS[k].open, pos);
+        cand = nextRawOpen[k];
+      } else if (text.startsWith(AGY_USER_TAGS[k].open, pos)) {
+        bestK = k; bestPos = pos; break;
+      } else {
+        if (nextLineOpen[k] >= 0 && nextLineOpen[k] < pos) nextLineOpen[k] = findLineStartOpen(text, AGY_USER_TAGS[k].open, pos);
+        cand = nextLineOpen[k];
+      }
+      if (cand >= 0 && (bestPos < 0 || cand < bestPos)) { bestPos = cand; bestK = k; }
     }
     if (bestK < 0) {
       const tail = text.slice(pos);
@@ -241,7 +202,7 @@ export function unwrapAgyUserText(text) {
     }
     const spec = AGY_USER_TAGS[bestK];
     const before = text.slice(pos, bestPos);
-    const isSystemPreamble = spec.kind === 'notification' && AGY_SYSTEM_MESSAGE_PREAMBLE.test(before.trim());
+    const isSystemPreamble = !legacy && spec.kind === 'notification' && AGY_SYSTEM_MESSAGE_PREAMBLE.test(before.trim());
     if (before.trim() && !isSystemPreamble) blocks.push({ type: 'text', text: stripEnvelopeNewlines(before) });
     const bodyStart = bestPos + spec.open.length;
     // Bound close search to the next line-start envelope tag so an unclosed tag never merges neighboring envelopes,
@@ -251,7 +212,21 @@ export function unwrapAgyUserText(text) {
       if (nextLineOpen[k] >= 0 && nextLineOpen[k] < bodyStart) nextLineOpen[k] = findLineStartOpen(text, AGY_USER_TAGS[k].open, bodyStart);
       if (nextLineOpen[k] >= 0 && nextLineOpen[k] < nextOpen) nextOpen = nextLineOpen[k];
     }
-    const closeIdx = findEnvelopeClose(text, spec.close, bodyStart, nextOpen);
+    // Prefer a line-delimited close within [bodyStart, nextOpen), else the first raw close within [bodyStart, nextOpen).
+    // Note: an immediately adjacent close at bodyStart (e.g. `<USER_REQUEST></USER_REQUEST>\n`) counts as line-delimited.
+    let closeIdx = -1;
+    if (text.startsWith(spec.close, bodyStart)) {
+      const after = bodyStart + spec.close.length;
+      if (after <= nextOpen && (after === text.length || text[after] === '\n' || text[after] === '\r')) closeIdx = bodyStart;
+    }
+    if (closeIdx < 0) {
+      if (nextLineClose[bestK] >= 0 && nextLineClose[bestK] < bodyStart) nextLineClose[bestK] = findLineDelimitedClose(text, spec.close, bodyStart);
+      if (nextLineClose[bestK] >= 0 && nextLineClose[bestK] + spec.close.length <= nextOpen) closeIdx = nextLineClose[bestK];
+    }
+    if (closeIdx < 0) {
+      if (nextRawClose[bestK] >= 0 && nextRawClose[bestK] < bodyStart) nextRawClose[bestK] = text.indexOf(spec.close, bodyStart);
+      if (nextRawClose[bestK] >= 0 && nextRawClose[bestK] + spec.close.length <= nextOpen) closeIdx = nextRawClose[bestK];
+    }
     if (closeIdx < 0) {
       const rest = isSystemPreamble ? text.slice(pos) : text.slice(bestPos);
       if (rest.trim()) blocks.push({ type: 'text', text: rest });
@@ -267,6 +242,9 @@ export function unwrapAgyUserText(text) {
   }
   return blocks.length ? blocks : [{ type: 'text', text: '' }];
 }
+
+const legacyUnwrapAgyUserText = (text) => unwrapAgyCore(text, true);
+export const unwrapAgyUserText = (text) => unwrapAgyCore(text, false);
 
 function mapToolCallToCanonical(fc, isCCPA) {
   const name = typeof fc?.name === 'string' ? fc.name : 'unknown';

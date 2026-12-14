@@ -12,7 +12,7 @@ import zlib from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 import { alignedEnv, applyRule, envKey, hasThinking, replayPlan, sha, stripAllThinking, stripThinkingWhere, thinkingKey } from './substitute.mjs';
 import { applyGeminiRule, geminiErrorType, geminiSessionKey, geminiToCanonical, geminiUsageToStandard, isGeminiGeneratePath, isGeminiMainThread, isGeminiModelsPath, isGeminiSideRequest, rewriteGeminiModelLimits } from './gemini.mjs';
-import { RuleStore, Trigger, isMainThread, parseGraftList, requestEstimate, rereadSettings, ruleIdOf, sessionKey, usesHourCache } from './trigger.mjs';
+import { RuleStore, Trigger, isMainThread, parseGraftList, readRootsOf, requestEstimate, rereadSettings, ruleIdOf, sessionKey, usesHourCache } from './trigger.mjs';
 import { appendPrivate, checkTrustedFile, ensurePrivate, writeFileAtomic } from './safefs.mjs';
 
 const PORT = Number(process.env.PORT || 8788);
@@ -141,8 +141,8 @@ const trigger = store && new Trigger({
   // COMPACT_ROLE_DIR) and named workspaces for read-first paths (COMPACT_READ_FIRST_ROOTS). Unset = off.
   roleDir: reread.roleDir,
   roots: reread.roots,
-  // every re-read and pinned file must lie inside one of these directories (COMPACT_READ_ROOTS; rereadSettings)
-  readRoots: reread.readRoots,
+  // every re-read, pinned file, and disk skill read must lie inside these directories (never unrestricted)
+  readRoots: reread.readRoots ?? (process.platform === 'linux' ? readRootsOf() : []),
   // Do not start a background compaction for less than this many estimated tokens (0 = no floor).
   minSpan: Number(process.env.COMPACT_MIN_SPAN || 40_000),
   // Layout 3 writes the full original of each compacted part here, for the agent to read back.

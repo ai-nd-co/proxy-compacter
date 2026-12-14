@@ -658,8 +658,10 @@ export function ruleToolRefs(rule, messages) {
 // part. Base64 images count ~1600 tokens; inline video/audio use bounded media sizing; other base64 documents by decoded size.
 const SIG_BASE = 600, SIG_BYTES_PER_TOKEN = 12;
 const estBase64DocumentTokens = (source) => {
-  const bytes = Math.ceil((source.data || '').length * 0.75);
-  const mime = typeof source.media_type === 'string' ? source.media_type.toLowerCase() : '';
+  const raw = typeof source.data === 'string' ? source.data : '';
+  if (!raw) return 0;
+  const bytes = Math.ceil(raw.length * 0.75);
+  const mime = typeof source.media_type === 'string' ? source.media_type.trim().toLowerCase() : '';
   if (mime.startsWith('video/')) return Math.min(64_000, Math.max(1_600, Math.ceil(bytes / 512)));
   if (mime.startsWith('audio/')) return Math.min(32_000, Math.max(800, Math.ceil(bytes / 512)));
   return Math.ceil(bytes / 4);
