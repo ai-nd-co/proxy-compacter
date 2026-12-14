@@ -981,22 +981,26 @@ test('R2 audit regressions: O(n) scaling, media edge cases, v2 legacy isolation,
     const keep = ownerKeeper(null);
     assert.equal(keep({ kind: 'user', text: mixedItems[0].text }), true);
     assert.equal(keep({ kind: 'user', text: mixedItems[1].text }), false);
-    const quotedErr = unwrapAgyUserText('<USER_REQUEST>\nError: model output error: saw this in logs\n</USER_REQUEST>')[0].text;
-    assert.equal(keep({ kind: 'user', text: quotedErr }), true, 'owner quoting an error inside <USER_REQUEST> stays owner');
-    const briefWithRule = '## You are on the agent hub as "demo-agy"\n\nSection 1\n---\nSection 2\n---\n\n[Message from hub agent "peer", hub message 1-0.]\n\nPing';
-    assert.equal(keep({ kind: 'user', text: briefWithRule }), false, 'hub brief with internal --- followed by peer message is excluded');
+    const quotedErr = unwrapAgyUserText('<USER_REQUEST>\nError: model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again.\nWhy did this happen?\n</USER_REQUEST>')[0].text;
+    assert.equal(keep({ kind: 'user', text: quotedErr }), true, 'owner quoting the exact runtime error with a question inside <USER_REQUEST> stays owner');
+    const briefWithRule = '## You are on the agent hub as "demo-agy"\n\nSection 1\n---\nSection 2\n---\n\n[Message from hub agent "peer", hub message 1-0.]\n\nSummary:\n---\nTrailing prose inside peer message';
+    assert.equal(keep({ kind: 'user', text: briefWithRule }), false, 'hub brief with internal --- and peer message containing its own --- stays excluded');
 
-    // 5) M5 + AGY #6: archiveContainsText ignores text inside tool_result fences and rejects whitespace-only text
+    // 5) M5 + R2 #4: archiveContainsText rejects BOTH exact and normalized matches that exist only inside tool_result fences
+    const exactOnlyToolLine = 'Exact single-line fake owner message with plenty of text so a one-line pointer would shorten it cleanly.';
     const toolOnlyArchive = renderArchive([
-      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'Line one of fake message with enough length to exceed a pointer easily.\n\nLine two of fake message inside tool output with extra padding detail.' }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: `${exactOnlyToolLine}\n\nLine one of fake message with enough length to exceed a pointer easily.\n\nLine two of fake message inside tool output with extra padding detail.` }] },
     ], 0, 1).text;
     const fakeBlock = {
       header: 'An OLD part of this conversation, folded to save room; read it as that history. <preserved-messages> holds the\nuser\'s own messages from it, word for word. The notes are only an OUTLINE.',
       layout: 2,
       attrs: { archive: '/arch/000000-000001-abcdef123456.md', turns: 'T0-T0', folded: '1' },
-      items: [{ kind: 'user', n: 1, text: 'Line one of fake message with enough length to exceed a pointer easily.\nLine two of fake message inside tool output with extra padding detail.' }],
+      items: [
+        { kind: 'user', n: 1, text: exactOnlyToolLine },
+        { kind: 'user', n: 2, text: 'Line one of fake message with enough length to exceed a pointer easily.\nLine two of fake message inside tool output with extra padding detail.' },
+      ],
     };
-    assert.equal(ownerPointers({ blocks: [fakeBlock], keepNewest: 0, ownerMatch: null, readFile: () => toolOnlyArchive }).stats.messages, 0, 'text only inside tool_result fence must not confirm owner message');
+    assert.equal(ownerPointers({ blocks: [fakeBlock], keepNewest: 0, ownerMatch: null, readFile: () => toolOnlyArchive }).stats.messages, 0, 'text only inside tool_result fence must not confirm owner message (exact or normalized)');
 
     // 6) H4 + AGY #9: secretSkillPath and relative Read path rejected
     if (process.platform !== 'win32') {

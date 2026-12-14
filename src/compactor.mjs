@@ -433,11 +433,16 @@ export function classify(messages, keepHead, cut, { attachmentOffset = 0, skillL
   // one message is one <user-message>: text and attachment placeholders of the same message
   // stay together, in order, never merging a harness-framed block with genuine owner text
   const merged = [];
+  let prevHarness = false;
   for (const it of items) {
     const prev = merged[merged.length - 1];
-    if (prev && it.kind === 'user' && prev.kind === 'user' && prev.msg === it.msg
-      && isHarnessUserText(prev.text) === isHarnessUserText(it.text)) { prev.text += `\n${it.text}`; prev.poss.push(it.pos); }
-    else merged.push({ ...it, poss: [it.pos] });
+    const itHarness = it.kind === 'user' ? isHarnessUserText(it.text) : false;
+    if (prev && it.kind === 'user' && prev.kind === 'user' && prev.msg === it.msg && prevHarness === itHarness) {
+      prev.text += `\n${it.text}`; prev.poss.push(it.pos);
+    } else {
+      merged.push({ ...it, poss: [it.pos] });
+      prevHarness = itHarness;
+    }
   }
   return merged;
 }
@@ -3920,8 +3925,9 @@ export function ownerKeeper(ownerMatch) {
   const re = ownerMatch ? (ownerMatch instanceof RegExp ? ownerMatch : new RegExp(ownerMatch)) : null;
   return (it) => (it.kind === 'user' ? !isHarnessUserText(it.text) : !!re && re.test(it.text));
 }
-const HARNESS_LEAD = /^(?:Base directory for this skill: |Another Claude session sent a message:|A peer session sent a message|<teammate-message[\s>]|<task-notification>|This session is being continued from a previous conversation|The following is a [ \t]*(?:\r?\n+)?<SYSTEM_MESSAGE> not actually sent by the user\.|<SYSTEM_MESSAGE>\r?\n|Error:\s*model output error: model output must contain either output text or tool calls\b|<CONTEXT_SUMMARY>\r?\n|\[Message from hub agent "|\[Watcher event from "|\[Batched \d+ watcher events\.|\[Watched Telegram conversation,|\[DM follow-up appended to the active turn\b|\[From the bridge, not a person:)/;
+const HARNESS_LEAD = /^(?:Base directory for this skill: |Another Claude session sent a message:|A peer session sent a message|<teammate-message[\s>]|<task-notification>|This session is being continued from a previous conversation|The following is a [ \t]*(?:\r?\n+)?<SYSTEM_MESSAGE> not actually sent by the user\.|<SYSTEM_MESSAGE>\r?\n|Error:\s*model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again\.\s*$|<CONTEXT_SUMMARY>\r?\n|\[Message from hub agent "|\[Watcher event from "|\[Batched \d+ watcher events\.|\[Watched Telegram conversation,|\[DM follow-up appended to the active turn\b|\[From the bridge, not a person:)/;
 const HUB_BRIEF_LEAD = /^## You are on the agent hub as "[a-z0-9][a-z0-9-]{0,63}"\r?\n/;
+const BRIDGE_OWNER_LEAD = /^\[(?:Message from |Owner follow-up |call\] )/;
 function stripLeadingReminders(text) {
   let rest = String(text ?? '').trimStart();
   while (rest.startsWith('<system-reminder>')) {
@@ -3935,11 +3941,18 @@ function isHarnessUserText(text) {
   const t = String(text ?? '').trimStart();
   if (HARNESS_LEAD.test(t)) return true;
   if (HUB_BRIEF_LEAD.test(t)) {
-    // Check the last horizontal-rule divider in the briefing window (a hub brief is ~8-12 KB and may contain internal
-    // rules before the bridge's final `---` separator ahead of the actual delivered message).
+    // Scan horizontal-rule dividers in order within the briefing window: the first divider followed by a bridge
+    // delivery header decides owner vs non-owner, so neither internal briefing rules nor a `---` inside a peer's
+    // message body can flip attribution.
     const head = t.slice(0, 16_000);
     let lastEnd = -1;
-    for (const m of head.matchAll(/\r?\n---\r?\n/g)) lastEnd = m.index + m[0].length;
+    for (const m of head.matchAll(/\r?\n---\r?\n/g)) {
+      const end = m.index + m[0].length;
+      lastEnd = end;
+      const after = stripLeadingReminders(t.slice(end));
+      if (HARNESS_LEAD.test(after)) return true;
+      if (BRIDGE_OWNER_LEAD.test(after)) return false;
+    }
     if (lastEnd < 0) return true;
     const after = stripLeadingReminders(t.slice(lastEnd));
     return !after || HARNESS_LEAD.test(after);
@@ -4195,23 +4208,33 @@ function stripSpans(body, spans) {
   }
   return at < body.length ? out + body.slice(at) : out;
 }
-function collapsedUserBodies(archive, turnsCache) {
+function archivedTurnBodies(archive, turnsCache) {
   if (turnsCache?.has(archive)) return turnsCache.get(archive);
   const turns = archiveTurns(archive);
-  const bodies = turns
-    ? turns.filter((t) => t.role === 'user').map((t) => collapseBlankRuns(stripSpans(t.body, toolResultSpans(t.body))))
-    : null;
-  if (turnsCache) turnsCache.set(archive, bodies);
-  return bodies;
+  let entry = null;
+  if (turns) {
+    const raw = [];
+    const collapsed = [];
+    for (const t of turns) {
+      if (t.role !== 'user' && t.role !== 'system') continue;
+      const clean = stripSpans(t.body, toolResultSpans(t.body));
+      raw.push(clean);
+      if (t.role === 'user') collapsed.push(collapseBlankRuns(clean));
+    }
+    entry = { raw, collapsed };
+  }
+  if (turnsCache) turnsCache.set(archive, entry);
+  return entry;
 }
 function archiveContainsText(archive, text, turnsCache = null, { allowNormalized = true } = {}) {
   if (typeof archive !== 'string' || typeof text !== 'string' || !text.trim()) return false;
-  if (archive.includes(text)) return true;
+  const entry = archivedTurnBodies(archive, turnsCache);
+  if (!entry) return archive.includes(text);
+  if (entry.raw.some((b) => b.includes(text))) return true;
   if (!allowNormalized || (!text.includes('\n') && !text.includes('\r'))) return false;
   const needle = collapseBlankRuns(text);
   if (!needle.trim()) return false;
-  const bodies = collapsedUserBodies(archive, turnsCache);
-  return Array.isArray(bodies) && bodies.some((b) => b.includes(needle));
+  return entry.collapsed.some((b) => b.includes(needle));
 }
 
 // Every folded layout-3 block older than the newest `keepNewest`: its owner messages (ownerKeeper(ownerMatch)) as

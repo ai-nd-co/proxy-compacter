@@ -1038,6 +1038,7 @@ export function skillFilesRead(span, readRoots = null, home = os.homedir()) {
   const out = [];
   const seenReal = new Set();
   for (const p of [...new Set(paths)]) {
+    if (p.split('/').includes('..')) continue;
     const resolved = path.resolve(p);
     if (!insideRoots(resolved, readRoots) || secretSkillPath(resolved) || !isFileAt(resolved)) continue;
     const real = realOf(resolved);
@@ -1398,18 +1399,26 @@ export class RuleStore {
     }
     // Compatibility fallback for pre-v2 Gemini rules hashed under the legacy AGY envelope unwrapper: only checks rules
     // written without `geminiCanon: 2` that are longer than `best`, so newly written rules can never be matched by it.
+    // If legacy unwrapping also changed messages[0], check that legacy session key under the same non-anonymous sid.
     let matchedMessages = messages;
-    const legacyRules = isGeminiSess ? this.rules(session).filter((r) => !r.geminiCanon && (!best || r.prefixLen > best.rule.prefixLen)) : [];
-    if (legacyRules.length) {
+    if (isGeminiSess) {
       const legacy = legacyGeminiMessages(messages);
       if (legacy) {
-        const lr = matchRule(legacy, legacyRules, { exactMedia: isAnon, onAmbiguous: (a, b) => this.noteAmbiguous(session, a, b), align: !isAnon });
-        let cand = lr ? { session, rule: lr } : null;
-        if (cand && !cand.rule.aligned && !isAnon) {
-          const lt = this.tolerantMatch(legacy, session, cand.rule, (r) => !r.geminiCanon);
-          if (lt) cand = { session, rule: lt };
+        const legacyKey = !isAnon && legacy.length
+          ? session.replace(/-[0-9a-f]{10}$/, `-${sha(canon(legacy[0])).slice(0, 10)}`)
+          : session;
+        const scanKeys = legacyKey !== session ? [session, legacyKey] : [session];
+        for (const sk of scanKeys) {
+          const legacyRules = this.rules(sk).filter((r) => !r.geminiCanon && (!best || r.prefixLen > best.rule.prefixLen));
+          if (!legacyRules.length) continue;
+          const lr = matchRule(legacy, legacyRules, { exactMedia: isAnon, onAmbiguous: (a, b) => this.noteAmbiguous(sk, a, b), align: !isAnon });
+          let cand = lr ? { session: sk, rule: lr } : null;
+          if (cand && !cand.rule.aligned && !isAnon) {
+            const lt = this.tolerantMatch(legacy, sk, cand.rule, (r) => !r.geminiCanon);
+            if (lt) cand = { session: sk, rule: lt };
+          }
+          if (cand && (!best || cand.rule.prefixLen > best.rule.prefixLen)) { best = cand; matchedMessages = legacy; }
         }
-        if (cand && (!best || cand.rule.prefixLen > best.rule.prefixLen)) { best = cand; matchedMessages = legacy; }
       }
     }
     if (best?.rule.aligned && !(this.notedAligned ??= new WeakSet()).has(best.rule)) {
@@ -2346,8 +2355,9 @@ export class Trigger {
         const pinnedSet = new Set(prev.pinned || []);
         const reducibleReads = (prev.reads || []).filter((r) => !pinnedSet.has(r.path)).reduce((a, r) => a + 16 + Math.ceil(r.text.length / 3.5), 0);
         const summaryEst = Math.ceil(prev.summary.length / 3.5);
-        const canShrinkSummary = Boolean(this.recompact || this.pointers) && Array.isArray(prev.blocks) && prev.blocks.length >= 1;
-        const reducibleSummary = canShrinkSummary && summaryEst > this.summaryBudget ? summaryEst - this.summaryBudget : 0;
+        const canFoldSummary = Boolean(this.recompact) && Array.isArray(prev.blocks) && prev.blocks.length >= 1 && summaryEst > this.summaryBudget;
+        const canPointSummary = Boolean(this.pointers) && Array.isArray(prev.blocks) && prev.blocks.length >= 1;
+        const reducibleSummary = Math.max(canFoldSummary ? summaryEst - this.summaryBudget : 0, canPointSummary ? Math.floor(summaryEst * 0.5) : 0);
         const fixed = total - (estTokensOf(M.slice(c.base)) + reducibleReads + reducibleSummary) * this.st(session).scale;
         if (fixed > this.hardCap) {
           this.log(`[compact] ${session}: skipping blocking compaction: irreducible carried prefix (~${Math.round(fixed)} est tokens) already exceeds hard cap ${this.hardCap} and only ~${c.spanTokens} est tokens left to compact (under ${this.minSpan})`);

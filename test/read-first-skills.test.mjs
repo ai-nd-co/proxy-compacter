@@ -116,7 +116,7 @@ test('trigger: the role file is replayed with its read-first skill file; a skill
   const r = role(t, '`prompts/tracks/_shared-base.md`, `.claude/skills/browser-control/SKILL.md`.');
   const logs = [];
   const tr = new Trigger({ store: new RuleStore(path.join(t.dir, 'store'), () => {}), trigger: 10, fraction: 0.5, hardCap: 1e9,
-    log: (x) => logs.push(x), render: renderStack, reads: 3, compact: compactFn, pin: PIN });
+    log: (x) => logs.push(x), render: renderStack, reads: 3, readRoots: [t.dir], compact: compactFn, pin: PIN });
   // When the agent did not read SKILL.md directly (not in rule.skills), the role's read-first pin replays it in reads.
   tr.onRequest('s', bodyOf(12, [...readCall('t1', r)]));
   const rule = await tr.onUsage('s', { cache_read_input_tokens: 1e6 });
@@ -129,7 +129,7 @@ test('trigger: the role file is replayed with its read-first skill file; a skill
   // When the agent DID read SKILL.md directly, rule.skills carries it in full and rule.reads skips the duplicate copy.
   const logs2 = [];
   const tr2 = new Trigger({ store: new RuleStore(path.join(t.dir, 'store2'), () => {}), trigger: 10, fraction: 0.5, hardCap: 1e9,
-    log: (x) => logs2.push(x), render: renderStack, reads: 3, compact: compactFn, pin: PIN });
+    log: (x) => logs2.push(x), render: renderStack, reads: 3, readRoots: [t.dir], compact: compactFn, pin: PIN });
   tr2.onRequest('s2', bodyOf(12, [...readCall('t1', r), ...readCall('t2', t.skill)]));
   const rule2 = await tr2.onUsage('s2', { cache_read_input_tokens: 1e6 });
   assert.ok(rule2, logs2.join('\n'));
