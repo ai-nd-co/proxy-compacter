@@ -431,13 +431,13 @@ export function classify(messages, keepHead, cut, { attachmentOffset = 0, skillL
     }
   }
   // one message is one <user-message>: text and attachment placeholders of the same message
-  // stay together, in order, never merging a harness-framed block with genuine owner text
+  // stay together, in order; harness-framed blocks stay separate so each preserves its own framing
   const merged = [];
   let prevHarness = false;
   for (const it of items) {
     const prev = merged[merged.length - 1];
     const itHarness = it.kind === 'user' ? isHarnessUserText(it.text) : false;
-    if (prev && it.kind === 'user' && prev.kind === 'user' && prev.msg === it.msg && prevHarness === itHarness) {
+    if (prev && it.kind === 'user' && prev.kind === 'user' && prev.msg === it.msg && !prevHarness && !itHarness) {
       prev.text += `\n${it.text}`; prev.poss.push(it.pos);
     } else {
       merged.push({ ...it, poss: [it.pos] });
@@ -3946,7 +3946,8 @@ function isHarnessUserText(text) {
     // message body can flip attribution.
     const head = t.slice(0, 16_000);
     let lastEnd = -1;
-    for (const m of head.matchAll(/\r?\n---\r?\n/g)) {
+    // Lookahead preserves the trailing newline so consecutive `---` lines each match.
+    for (const m of head.matchAll(/\r?\n---(?=\r?\n)/g)) {
       const end = m.index + m[0].length;
       lastEnd = end;
       const after = stripLeadingReminders(t.slice(end));
@@ -4219,9 +4220,12 @@ function archivedTurnBodies(archive, turnsCache) {
       if (t.role !== 'user' && t.role !== 'system') continue;
       const clean = stripSpans(t.body, toolResultSpans(t.body));
       raw.push(clean);
-      if (t.role === 'user') collapsed.push(collapseBlankRuns(clean));
+      collapsed.push(collapseBlankRuns(clean));
     }
     entry = { raw, collapsed };
+  } else if (archive.includes('|---|---|---|---|')) {
+    // Malformed/truncated structured archive must fail closed rather than falling back to unrestricted substring scan.
+    entry = { raw: [], collapsed: [] };
   }
   if (turnsCache) turnsCache.set(archive, entry);
   return entry;

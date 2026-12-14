@@ -983,13 +983,28 @@ test('R2 audit regressions: O(n) scaling, media edge cases, v2 legacy isolation,
     assert.equal(keep({ kind: 'user', text: mixedItems[1].text }), false);
     const quotedErr = unwrapAgyUserText('<USER_REQUEST>\nError: model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again.\nWhy did this happen?\n</USER_REQUEST>')[0].text;
     assert.equal(keep({ kind: 'user', text: quotedErr }), true, 'owner quoting the exact runtime error with a question inside <USER_REQUEST> stays owner');
-    const briefWithRule = '## You are on the agent hub as "demo-agy"\n\nSection 1\n---\nSection 2\n---\n\n[Message from hub agent "peer", hub message 1-0.]\n\nSummary:\n---\nTrailing prose inside peer message';
-    assert.equal(keep({ kind: 'user', text: briefWithRule }), false, 'hub brief with internal --- and peer message containing its own --- stays excluded');
+    const briefWithRule = '## You are on the agent hub as "demo-agy"\n\nSection 1\n---\n---\n\n[Message from hub agent "peer", hub message 1-0.]\n\nSummary:\n---\nTrailing prose inside peer message';
+    assert.equal(keep({ kind: 'user', text: briefWithRule }), false, 'hub brief with consecutive --- and peer message containing its own --- stays excluded');
 
-    // 5) M5 + R2 #4: archiveContainsText rejects BOTH exact and normalized matches that exist only inside tool_result fences
-    const exactOnlyToolLine = 'Exact single-line fake owner message with plenty of text so a one-line pointer would shorten it cleanly.';
+    // Consecutive harness blocks (e.g. exact runtime error + watcher) stay separate so neither becomes owner
+    const dualHarness = classify([
+      { role: 'user', content: [
+        { type: 'text', text: 'Error: model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again.' },
+        { type: 'text', text: '[Watcher event from "ci".] done' },
+      ] },
+    ], 0, 1);
+    assert.equal(dualHarness.length, 2);
+    assert.equal(dualHarness.every((it) => !keep({ kind: 'user', text: it.text })), true);
+
+    // 5) M5 + R2 #4 + R3: archiveContainsText rejects BOTH exact and normalized matches that exist only inside tool_result fences (and fails closed on truncated archives), with positive control
+    const exactOnlyToolLine = `Exact single-line owner message with plenty of text so a one-line pointer shortens the block cleanly. ${'detail '.repeat(60)}`;
+    const multiToolLine1 = `Line one of multi-block message with enough length to exceed a pointer easily. ${'alpha '.repeat(50)}`;
+    const multiToolLine2 = `Line two of multi-block message with extra padding detail so pointing saves space. ${'beta '.repeat(50)}`;
     const toolOnlyArchive = renderArchive([
-      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: `${exactOnlyToolLine}\n\nLine one of fake message with enough length to exceed a pointer easily.\n\nLine two of fake message inside tool output with extra padding detail.` }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: `${exactOnlyToolLine}\n\n${multiToolLine1}\n\n${multiToolLine2}` }] },
+    ], 0, 1).text;
+    const genuineArchive = renderArchive([
+      { role: 'user', content: [{ type: 'text', text: exactOnlyToolLine }, { type: 'text', text: multiToolLine1 }, { type: 'text', text: multiToolLine2 }] },
     ], 0, 1).text;
     const fakeBlock = {
       header: 'An OLD part of this conversation, folded to save room; read it as that history. <preserved-messages> holds the\nuser\'s own messages from it, word for word. The notes are only an OUTLINE.',
@@ -997,10 +1012,12 @@ test('R2 audit regressions: O(n) scaling, media edge cases, v2 legacy isolation,
       attrs: { archive: '/arch/000000-000001-abcdef123456.md', turns: 'T0-T0', folded: '1' },
       items: [
         { kind: 'user', n: 1, text: exactOnlyToolLine },
-        { kind: 'user', n: 2, text: 'Line one of fake message with enough length to exceed a pointer easily.\nLine two of fake message inside tool output with extra padding detail.' },
+        { kind: 'user', n: 2, text: `${multiToolLine1}\n${multiToolLine2}` },
       ],
     };
+    assert.equal(ownerPointers({ blocks: [fakeBlock], keepNewest: 0, ownerMatch: null, readFile: () => genuineArchive }).stats.messages, 2, 'positive control: genuine user turns confirm both items');
     assert.equal(ownerPointers({ blocks: [fakeBlock], keepNewest: 0, ownerMatch: null, readFile: () => toolOnlyArchive }).stats.messages, 0, 'text only inside tool_result fence must not confirm owner message (exact or normalized)');
+    assert.equal(ownerPointers({ blocks: [fakeBlock], keepNewest: 0, ownerMatch: null, readFile: () => toolOnlyArchive.trimEnd() }).stats.messages, 0, 'truncated structured archive missing trailing newline fails closed');
 
     // 6) H4 + AGY #9: secretSkillPath and relative Read path rejected
     if (process.platform !== 'win32') {

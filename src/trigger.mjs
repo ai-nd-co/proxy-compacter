@@ -2357,7 +2357,8 @@ export class Trigger {
         const summaryEst = Math.ceil(prev.summary.length / 3.5);
         const canFoldSummary = Boolean(this.recompact) && Array.isArray(prev.blocks) && prev.blocks.length >= 1 && summaryEst > this.summaryBudget;
         const canPointSummary = Boolean(this.pointers) && Array.isArray(prev.blocks) && prev.blocks.length >= 1;
-        const reducibleSummary = Math.max(canFoldSummary ? summaryEst - this.summaryBudget : 0, canPointSummary ? Math.floor(summaryEst * 0.5) : 0);
+        // Only treat summary tokens as irreducible when neither folding nor owner pointers/digests can shrink them.
+        const reducibleSummary = canPointSummary ? summaryEst : (canFoldSummary ? summaryEst - this.summaryBudget : 0);
         const fixed = total - (estTokensOf(M.slice(c.base)) + reducibleReads + reducibleSummary) * this.st(session).scale;
         if (fixed > this.hardCap) {
           this.log(`[compact] ${session}: skipping blocking compaction: irreducible carried prefix (~${Math.round(fixed)} est tokens) already exceeds hard cap ${this.hardCap} and only ~${c.spanTokens} est tokens left to compact (under ${this.minSpan})`);
