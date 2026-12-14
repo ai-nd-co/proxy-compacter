@@ -2356,8 +2356,14 @@ export class Trigger {
         const reducibleReads = (prev.reads || []).filter((r) => !pinnedSet.has(r.path)).reduce((a, r) => a + 16 + Math.ceil(r.text.length / 3.5), 0);
         const summaryEst = Math.ceil(prev.summary.length / 3.5);
         const canFoldSummary = Boolean(this.recompact) && Array.isArray(prev.blocks) && prev.blocks.length >= 1 && summaryEst > this.summaryBudget;
-        const canPointSummary = Boolean(this.pointers) && Array.isArray(prev.blocks) && prev.blocks.length >= 1;
-        // Only treat summary tokens as irreducible when neither folding nor owner pointers/digests can shrink them.
+        const pointersEnvOff = (this.pointers?.name === 'ownerMessagesWithEnv' || this.pointers?.name === 'ownerPointersWithEnv')
+          && process.env.COMPACT_OWNER_POINTERS !== '1' && process.env.COMPACT_OWNER_DIGEST !== '1';
+        const hasPointableFolded = Array.isArray(prev.blocks) && prev.blocks.some((b) => b?.attrs?.folded === '1'
+          && typeof b?.attrs?.archive === 'string'
+          && Array.isArray(b.items) && b.items.some((it) => (it?.kind === 'user' || it?.kind === 'channel') && it?.pointer !== true)
+          && !b.items.some((it) => it?.kind === 'owner-digest'));
+        const canPointSummary = Boolean(this.pointers) && !pointersEnvOff && hasPointableFolded;
+        // Only treat summary tokens as irreducible when neither folding nor active owner pointers/digests can shrink them.
         const reducibleSummary = canPointSummary ? summaryEst : (canFoldSummary ? summaryEst - this.summaryBudget : 0);
         const fixed = total - (estTokensOf(M.slice(c.base)) + reducibleReads + reducibleSummary) * this.st(session).scale;
         if (fixed > this.hardCap) {
