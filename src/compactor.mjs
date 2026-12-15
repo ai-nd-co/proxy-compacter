@@ -3910,6 +3910,9 @@ export function validateBlocks(blocks) {
       if (it.pointer !== undefined && (it.pointer !== true || (it.kind !== 'user' && it.kind !== 'channel') || !Number.isInteger(it.n) || !isOneLine(it.text))) {
         throw new Error(`block ${i} item ${j}: a pointer is one line, on a numbered user or channel item`);
       }
+      if (it.sha !== undefined && (it.pointer !== true || typeof it.sha !== 'string' || !/^[0-9a-f]{16}$/.test(it.sha))) {
+        throw new Error(`block ${i} item ${j}: pointer sha must be 16 lowercase hex chars on a pointer item`);
+      }
       if (it.kind === 'owner-digest' && !digestFits(b, it)) throw new Error(`block ${i} item ${j}: malformed owner digest`);
     });
   });
@@ -3925,7 +3928,7 @@ export function ownerKeeper(ownerMatch) {
   const re = ownerMatch ? (ownerMatch instanceof RegExp ? ownerMatch : new RegExp(ownerMatch)) : null;
   return (it) => (it.kind === 'user' ? !isHarnessUserText(it.text) : !!re && re.test(it.text));
 }
-const HARNESS_LEAD = /^(?:Base directory for this skill: |Another Claude session sent a message:|A peer session sent a message|<teammate-message[\s>]|<task-notification>|This session is being continued from a previous conversation|The following is a [ \t]*(?:\r?\n+)?<SYSTEM_MESSAGE> not actually sent by the user\.|<SYSTEM_MESSAGE>\r?\n|Error:\s*model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again\.\s*$|<CONTEXT_SUMMARY>\r?\n|\[Message from hub agent "|\[Watcher event from "|\[Batched \d+ watcher events\.|\[Watched Telegram conversation,|\[DM follow-up appended to the active turn\b|\[From the bridge, not a person:)/;
+const HARNESS_LEAD = /^(?:Base directory for this skill: |Another Claude session sent a message:|A peer session sent a message|<teammate-message[\s>]|<task-notification>|This session is being continued from a previous conversation|The following is a [ \t]*(?:\r?\n+)?<SYSTEM_MESSAGE> not actually sent by the user\.|<SYSTEM_MESSAGE>\r?\n|Error:\s*model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again\.?\s*$|<CONTEXT_SUMMARY>\r?\n|\[Message from hub agent "|\[Watcher event from "|\[Batched \d+ watcher events\.|\[Watched Telegram conversation,|\[DM follow-up appended to the active turn\b|\[From the bridge, not a person:)/;
 const HUB_BRIEF_LEAD = /^## You are on the agent hub as "[a-z0-9][a-z0-9-]{0,63}"\r?\n/;
 const BRIDGE_OWNER_LEAD = /^\[(?:Message from |Owner follow-up |call\] )/;
 function stripLeadingReminders(text) {
@@ -4241,6 +4244,44 @@ function archiveContainsText(archive, text, turnsCache = null, { allowNormalized
   return entry.collapsed.some((b) => b.includes(needle));
 }
 
+const sha16 = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 16);
+
+// Remove misattributed legacy harness `kind: 'user'` items from archived layout-3 blocks only when a readable archive
+// of that block confirms the item's text is safely preserved on disk. Existing item numbers are never renumbered.
+export function dropArchivedLegacyHarness({ blocks, archiveDir, readFile = archiveReader(archiveDir), log } = {}) {
+  const say = typeof log === 'function' ? log : () => {};
+  validateBlocks(blocks);
+  const files = new Map();
+  const turnsCache = new Map();
+  const read = (p) => { if (!files.has(p)) files.set(p, typeof p === 'string' && path.isAbsolute(p) ? readFile(p) : null); return files.get(p); };
+  const isCandidate = (it) => it.kind === 'user' && it.pointer !== true && isHarnessUserText(it.text);
+  const cur = blocks.slice();
+  let removedItems = 0, touchedBlocks = 0;
+  for (let i = 0; i < cur.length; i++) {
+    const b = cur[i];
+    if (!isBlock3(b) || !b.items.some(isCandidate)) continue;
+    const paths = archivesOf(b).map((a) => a?.path).filter((p) => typeof p === 'string');
+    if (!paths.length) continue;
+    const texts = paths.map(read).filter((t) => typeof t === 'string');
+    if (!texts.length) continue;
+    let dropped = 0;
+    const items = b.items.filter((it) => {
+      if (!isCandidate(it)) return true;
+      if (texts.some((txt) => archiveContainsText(txt, it.text, turnsCache))) { dropped++; return false; }
+      return true;
+    });
+    if (!dropped) continue;
+    cur[i] = { ...b, items };
+    removedItems += dropped;
+    touchedBlocks++;
+  }
+  if (!removedItems) return { blocks, stats: { items: 0, blocks: 0 } };
+  validateBlocks(cur);
+  const before = renderStack(blocks).length, after = renderStack(cur).length;
+  say(`legacy harness cleanup: removed ${removedItems} archived harness item(s) across ${touchedBlocks} block(s) (${before} -> ${after} chars)`);
+  return { blocks: cur, stats: { items: removedItems, blocks: touchedBlocks, charsBefore: before, charsAfter: after } };
+}
+
 // Every folded layout-3 block older than the newest `keepNewest`: its owner messages (ownerKeeper(ownerMatch)) as
 // pointers where the archive confirms them. Idempotent; the blocks given are not changed. Returns the same array when
 // nothing changed.
@@ -4287,7 +4328,7 @@ export function ownerPointers({ blocks, keepNewest = 3, ownerMatch = null, readF
       // one line, whatever a path or a message holds (U+2028/2029 included; r1 #8)
       if (!isOneLine(line) || !shorter(it, line)) return it;
       n++;
-      return { ...it, text: line, pointer: true };
+      return { ...it, text: line, pointer: true, sha: sha16(it.text.trim()) };
     });
     if (missing.length || unconfirmed.length || unnamed.length) {
       say(`owner pointers: block ${i} (${path.basename(b.attrs.archive)}) keeps ${missing.length + unconfirmed.length + unnamed.length} message(s) word for word: ${
@@ -4488,6 +4529,21 @@ function archivedTyped(body, wanted, work, spans = []) {
   return out;
 }
 
+// Strip one or more trailing `<system-reminder>...</system-reminder>` blocks from the end of `s` without touching
+// earlier reminder tags or any content before them.
+function stripTrailingReminders(s) {
+  let out = String(s ?? '').trim();
+  const close = '</system-reminder>';
+  const open = '<system-reminder>';
+  while (out.endsWith(close)) {
+    const start = out.lastIndexOf(open);
+    if (start < 0) break;
+    if (out.indexOf(close, start) !== out.length - close.length) break;
+    out = out.slice(0, start).trimEnd();
+  }
+  return out;
+}
+
 // The exact original of each pointer in a single-archive block, from that archive: the one text, among the messages the
 // archive holds, that the pointer was made from (the same item kind, the same pointerFields, the same line, as
 // ownerPointers made it; every candidate is the archive's own text). The archive joins a message's blocks with a blank
@@ -4538,10 +4594,55 @@ export function recoverPointers(archiveText, items, hash = null) {
   };
   for (const it of items) {
     const hits = lineOfKind(it.kind).get(it.text);
-    const one = hits && new Set([...hits].map((x) => x.trim()));
     const typedUnsure = it.kind === 'user' && work.cappedAny;
-    if (one?.size === 1 && !typedUnsure && ![...hits].some((x) => work.capped.has(x))) texts.set(it, hits.size === 1 ? [...hits][0] : [...one][0]);
-    else missing.push(`${ref(it)}${one?.size > 1 ? ' (ambiguous)' : (one?.size === 1 ? ' (search not complete)' : '')}`);
+    if (!hits || !hits.size) { missing.push(ref(it)); continue; }
+    let candidates = [...hits];
+    if (typeof it.sha === 'string') {
+      const exactSha = candidates.filter((x) => sha16(x.trim()) === it.sha);
+      if (exactSha.length) {
+        candidates = exactSha;
+      } else {
+        const normSha = candidates.filter((x) => sha16(collapseBlankRuns(x.trim())) === it.sha);
+        if (normSha.length) {
+          candidates = normSha;
+        } else {
+          const strippedSha = [];
+          for (const x of candidates) {
+            const clean = stripTrailingReminders(x);
+            if (clean && clean !== x.trim() && (sha16(clean) === it.sha || sha16(collapseBlankRuns(clean)) === it.sha)) {
+              strippedSha.push({ raw: x, text: clean });
+            }
+          }
+          const uniqueClean = new Set(strippedSha.map((e) => e.text));
+          if (uniqueClean.size === 1) {
+            if (!typedUnsure && !strippedSha.some((e) => work.capped.has(e.raw))) texts.set(it, [...uniqueClean][0]);
+            else missing.push(`${ref(it)} (search not complete)`);
+          } else {
+            const incomplete = typedUnsure || candidates.some((x) => work.capped.has(x));
+            missing.push(`${ref(it)}${uniqueClean.size > 1 ? ' (ambiguous)' : (incomplete ? ' (search not complete)' : '')}`);
+          }
+          continue;
+        }
+      }
+    }
+    const one = new Set(candidates.map((x) => x.trim()));
+    if (one.size === 1) {
+      if (!typedUnsure && !candidates.some((x) => work.capped.has(x))) texts.set(it, candidates.length === 1 ? candidates[0] : [...one][0]);
+      else missing.push(`${ref(it)} (search not complete)`);
+      continue;
+    }
+    // Disambiguate candidates that differ only by trailing `<system-reminder>...</system-reminder>` blocks (e.g.
+    // pre-existing sha-less AGY pointers whose archive turn ends with a local-time system reminder).
+    const stripped = new Set([...one].map(stripTrailingReminders));
+    if (stripped.size === 1) {
+      const [clean] = stripped;
+      if (clean) {
+        if (!typedUnsure && !candidates.some((x) => work.capped.has(x))) texts.set(it, clean);
+        else missing.push(`${ref(it)} (search not complete)`);
+        continue;
+      }
+    }
+    missing.push(`${ref(it)} (ambiguous)`);
   }
   return { texts, missing };
 }

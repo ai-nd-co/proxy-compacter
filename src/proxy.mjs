@@ -115,12 +115,14 @@ const pointers = compactor?.ownerMessagesWithEnv || compactor?.ownerPointersWith
 const render = compactor?.renderStack || null;
 // skills, and open-items lists, superseded by a newer block's copy
 const dedupe = compactor?.dropSuperseded || compactor?.dropSupersededSkills || null;
+// archived legacy harness items misattributed as kind: 'user'
+const cleanup = compactor?.dropArchivedLegacyHarness || null;
 const totalTimeoutMs = Number(process.env.COMPACT_TOTAL_TIMEOUT_MS);
 // re-reads and pins: Linux only unless explicitly allowed (rereadSettings)
 const reread = rereadSettings();
 if (reread.warning) console.error(reread.warning);
 const trigger = store && new Trigger({
-  store, compact, recompact, pointers, render, dedupe,
+  store, compact, recompact, pointers, render, dedupe, cleanup,
   summaryBudget: Number(process.env.COMPACT_SUMMARY_BUDGET || 150_000),
   trigger: Number(process.env.COMPACT_TRIGGER || 400_000),
   // Earliest start for the growth-based headroom; unset = the trigger itself (no earlier start).

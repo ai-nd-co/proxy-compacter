@@ -378,9 +378,12 @@ function viewOf(rule, d) {
   let m = views.get(rule);
   if (!m) views.set(rule, (m = new Map()));
   if (!m.has(d)) {
-    const { prefixDigests: _digests, headControls: _controls, ...rest } = rule;
+    const { prefixDigests: _digests, headControls: _controls, attachments: _att, ...rest } = rule;
     const v = { ...rest, keepHead: rule.keepHead + d, prefixLen: rule.prefixLen + d, aligned: d };
     Object.defineProperty(v, '_journalBroken', { get: () => rule._journalBroken, set: (x) => { rule._journalBroken = x; }, enumerable: true });
+    Object.defineProperty(v, 'attachments', { get: () => rule.attachments, enumerable: true });
+    Object.defineProperty(v, '_sigFile', { get: () => rule._sigFile, enumerable: false });
+    Object.defineProperty(v, '_dehydrated', { get: () => rule._dehydrated, enumerable: false });
     Object.defineProperty(v, 'alignedFrom', { value: rule });
     m.set(d, v);
   }
