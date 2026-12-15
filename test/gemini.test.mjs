@@ -1084,13 +1084,14 @@ test('R2 audit regressions: O(n) scaling, media edge cases, v2 legacy isolation,
       const r1 = await tr.onUsage('s-dedupe', { cache_read_input_tokens: 1e6 }, b1);
       assert.ok(r1);
       assert.ok(!r1.reads.some((x) => x.path === skFile), 'matching skill copy is deduped from reads');
-      // Now update SKILL.md on disk; next compaction (carrying stale v1 in prev.skills) must still replay fresh v2 in reads!
+      // Now update SKILL.md on disk; next compaction refreshes prev.skills from disk and deduplicates the read-first copy!
       fs.writeFileSync(skFile, '# Ops Guide v2\nUpdated instructions on disk.\n');
       const b2 = mkBody(14, calls);
       tr.onRequest('s-dedupe', b2);
       const r2 = await tr.onUsage('s-dedupe', { cache_read_input_tokens: 2e6 }, b2);
       assert.ok(r2);
-      assert.ok(r2.reads.some((x) => x.path === skFile && x.text.includes('Ops Guide v2')), 'stale carried skill does not suppress fresh disk read-first pin');
+      assert.ok(r2.skills?.some((k) => k.name === 'ops-guide' && k.text.includes('Ops Guide v2')), 'carried skill refreshes from disk to v2');
+      assert.ok(!r2.reads.some((x) => x.path === skFile), 'refreshed carried skill deduplicates read-first pin cleanly');
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

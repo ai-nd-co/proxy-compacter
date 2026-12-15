@@ -480,8 +480,40 @@ function renderReadsAsText(reads) {
   ].join('\n');
 }
 
-function replayAttachmentPart(a) {
-  if (a?.source?._geminiPart && typeof a.source._geminiPart === 'object') return a.source._geminiPart;
+// Strip duplicate inlineData.data from a Gemini base64 attachment before persisting it in rule.attachments.
+// Leaves mediaPartToCanonical() untouched so prefix matching / resumeMediaDigests() remain byte-for-byte compatible.
+export function compactAttachmentForRule(a) {
+  if (!a || typeof a !== 'object' || a.source?.type !== 'base64' || typeof a.source.data !== 'string') return a;
+  const part = a.source._geminiPart;
+  if (!part || typeof part !== 'object' || !part.inlineData || typeof part.inlineData !== 'object') return a;
+  if (part.inlineData.data !== a.source.data) return a;
+  const { data: _dup, ...inlineRest } = part.inlineData;
+  const partKeys = Object.keys(part);
+  const inlineKeys = Object.keys(inlineRest);
+  const partOnlyInline = partKeys.length === 1 && partKeys[0] === 'inlineData';
+  const inlineRedundant = inlineKeys.length === 0
+    || (inlineKeys.length === 1 && inlineKeys[0] === 'mimeType' && inlineRest.mimeType === a.source.media_type);
+  const { _geminiPart: _oldPart, ...sourceRest } = a.source;
+  if (partOnlyInline && inlineRedundant) return { ...a, source: sourceRest };
+  return { ...a, source: { ...sourceRest, _geminiPart: { ...part, inlineData: inlineRest } } };
+}
+
+export function replayAttachmentPart(a) {
+  const part = a?.source?._geminiPart;
+  if (part && typeof part === 'object') {
+    if (part.inlineData && typeof part.inlineData === 'object' && typeof part.inlineData.data !== 'string'
+      && a.source.type === 'base64' && typeof a.source.data === 'string') {
+      return {
+        ...part,
+        inlineData: {
+          ...part.inlineData,
+          ...(part.inlineData.mimeType ? {} : { mimeType: a.source.media_type || 'application/octet-stream' }),
+          data: a.source.data,
+        },
+      };
+    }
+    return part;
+  }
   if (a?.source?.type === 'gemini_file_data' && a.source.file_uri) {
     return { fileData: { mimeType: a.source.media_type || 'application/octet-stream', fileUri: a.source.file_uri } };
   }

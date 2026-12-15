@@ -227,11 +227,15 @@ test('a pointer whose message is not in the archive (or is ambiguous there) keep
   await ownerDigest({ blocks: pointed, keepNewest: 3, ownerMatch: OWNER, glm, readFile: () => `x\n${relay(301, say(1))}\n${relay(302, say(2))}\n`, log: (m) => logs3.push(m) });
   assert.ok(logs3.some((l) => /keeps its pointers: archive not in the expected shape/.test(l)), logs3.join('\n'));
   assert.equal(glm.sent.length, 0);
-  // two different texts that give the same pointer: ambiguous
+  // two different texts that give the same pointer: a legacy sha-less pointer stays ambiguous; with sha it recovers uniquely
   const twin = relay(301, say(1)).replace('Then more detail', 'Then other detail');
   const msgs = [relay(301, say(1)), twin].flatMap((text) => [{ role: 'user', content: [{ type: 'text', text }] }, { role: 'assistant', content: 'ok' }]);
-  const rec = recoverPointers(renderArchive(msgs, 0, msgs.length).text, [pointed[0].items[0]]);
-  assert.deepEqual(rec.missing, ['#1 msg 301 (ambiguous)']);
+  const { sha: _dropSha, ...legacyPtr } = pointed[0].items[0];
+  const recLegacy = recoverPointers(renderArchive(msgs, 0, msgs.length).text, [legacyPtr]);
+  assert.deepEqual(recLegacy.missing, ['#1 msg 301 (ambiguous)']);
+  const recSha = recoverPointers(renderArchive(msgs, 0, msgs.length).text, [pointed[0].items[0]]);
+  assert.deepEqual(recSha.missing, []);
+  assert.deepEqual([...recSha.texts.values()], [relay(301, say(1))]);
 });
 
 test('archiveTurns: each turn body exactly as renderArchive wrote it; a file not in that shape is null', () => {
@@ -472,11 +476,15 @@ test('r1 #1: a typed block followed by a peer\'s prose block in the same turn is
     items: [{ kind: 'user', n: 1, text: typedText }, { kind: 'work-summary', first: 1, last: 1, text: NOTE }] });
   const pointed = ownerPointers({ blocks: four(dir, b), keepNewest: 3, ownerMatch: OWNER }).blocks;
   assert.equal(pointed[0].items[0].pointer, true);
-  // the archive cannot show where the typed block ended: the text alone and the text with the peer's block both make
-  // the pointer, so it is left as it is (before the fix the text with the peer's block was the only candidate)
+  // without sha (legacy pointer): both the text alone and the text with the peer's block make the pointer -> ambiguous,
+  // never recovered with the peer's block; with sha (new pointer): recovers the exact typedText without the peer's block.
+  const { sha: _dropSha, ...legacyPtr } = pointed[0].items[0];
+  const recLegacy = recoverPointers(fs.readFileSync(file, 'utf8'), [legacyPtr]);
+  assert.deepEqual([...recLegacy.texts.values()], []);
+  assert.deepEqual(recLegacy.missing, ['#1 (ambiguous)']);
   const rec = recoverPointers(fs.readFileSync(file, 'utf8'), [pointed[0].items[0]]);
-  assert.deepEqual([...rec.texts.values()], []);
-  assert.deepEqual(rec.missing, ['#1 (ambiguous)']);
+  assert.deepEqual(rec.missing, []);
+  assert.deepEqual([...rec.texts.values()], [typedText]);
 });
 
 test('r1 #2: a relayed message from another sender that quotes the owner\'s id stays out of the summary', async () => {
@@ -659,7 +667,13 @@ test('r3 #1: a typed block followed by an indented harness block is never recove
   const p = ownerPointers({ blocks: four(dir, b), keepNewest: 3, ownerMatch: OWNER }).blocks[0].items[0];
   const rec = recoverPointers(text, [p]);
   assert.ok(![...rec.texts.values()].some((x) => x.includes('reminder text')));
-  assert.deepEqual(rec.missing, ['#1 (ambiguous)']);
+  assert.deepEqual([...rec.texts.values()], [typedText]);
+  assert.deepEqual(rec.missing, []);
+  const { sha: _dropSha, ...legacyPtr } = p;
+  const recLegacy = recoverPointers(text, [legacyPtr]);
+  assert.ok(![...recLegacy.texts.values()].some((x) => x.includes('reminder text')));
+  assert.deepEqual([...recLegacy.texts.values()], [typedText.trim()]);
+  assert.deepEqual(recLegacy.missing, []);
 });
 
 test('r3 #2: a second "(msg N): " header on the relay line keeps the message out of the summary', async () => {
@@ -718,9 +732,14 @@ test('r4 #1: a typed block followed by a skill-load line is never recovered with
   fs.writeFileSync(file, text);
   const b = foldBlock3({ header: 'h', layout: 2, attrs: { archive: file, turns: 'T0-T9' }, recompacted: 0, items: [{ kind: 'user', n: 1, text: typedText }, { kind: 'work-summary', first: 1, last: 1, text: NOTE }] });
   const p = ownerPointers({ blocks: four(dir, b), keepNewest: 3, ownerMatch: OWNER }).blocks[0].items[0];
+  const { sha: _dropSha, ...legacyPtr } = p;
+  const recLegacy = recoverPointers(text, [legacyPtr]);
+  assert.ok(![...recLegacy.texts.values()].some((x) => x.includes('Arguments: send it now')));
+  assert.deepEqual(recLegacy.missing, ['#1 (ambiguous)']);
   const rec = recoverPointers(text, [p]);
   assert.ok(![...rec.texts.values()].some((x) => x.includes('Arguments: send it now')));
-  assert.deepEqual(rec.missing, ['#1 (ambiguous)']);
+  assert.deepEqual([...rec.texts.values()], [typedText]);
+  assert.deepEqual(rec.missing, []);
 });
 
 test('r4 #2: each message carries its number in the part (#n) and a typed one is cited by it', async () => {

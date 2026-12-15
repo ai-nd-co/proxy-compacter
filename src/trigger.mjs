@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { appendPrivate, readArchiveFile, writeFileAtomic } from './safefs.mjs';
 import { agedOutNote, agedOutOf, renderAgedSection, renderArchive } from './archive.mjs';
-import { applyGeminiRule, GEMINI_PROTOCOL, geminiToCanonical, isAnonymousGeminiSession, legacyGeminiMessages } from './gemini.mjs';
+import { applyGeminiRule, compactAttachmentForRule, GEMINI_PROTOCOL, geminiToCanonical, isAnonymousGeminiSession, legacyGeminiMessages } from './gemini.mjs';
 import { applyRule, canon, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isToolChange, matchesPrefixDigests, matchRule, mediaDigests, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking } from './substitute.mjs';
 
 // Conversation key: Claude Code's session id plus a hash of the client's first message. Subagents share the
@@ -1021,6 +1021,10 @@ const secretSkillPath = (p) => secretPath(String(p).replace(new RegExp(String.ra
 const SKILL_IN_BASH = /(?:^|[\n;])\s*(?:cd\s+[^\s;&|]+\s*&&\s*)?(?:cat|sed|head|tail|less|more|bat|grep)\b([^\n;&|]*)/g;
 // every skill file among one reader's operands
 const SKILL_OPERAND = new RegExp(String.raw`(?:^|\s)(['"]?)((?:\/|~)[^\s'"` + '`' + String.raw`;&|<>()]*${SKILL_DIR_SEG}\/[^/\s'"` + '`' + String.raw`;&|<>()]+\/SKILL\.md)\1(?=$|\s)`, 'g');
+const stripSkillFrontmatter = (body) => body.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n+|\r?$)/, '');
+const blockSkills = (list) => (Array.isArray(list) ? list : [])
+  .flatMap((b) => (b?.items || []).filter((it) => it?.kind === 'skill').map((it) => ({ name: validSkillName(it.name) ? it.name : null, text: it.text })));
+
 export function skillFilesRead(span, readRoots = null, home = os.homedir()) {
   const ok = new Set();
   for (const m of span || []) for (const b of Array.isArray(m?.content) ? m.content : []) if (b?.type === 'tool_result' && !b.is_error) ok.add(b.tool_use_id);
@@ -1045,11 +1049,10 @@ export function skillFilesRead(span, readRoots = null, home = os.homedir()) {
     if (!real || seenReal.has(real) || !insideRoots(real, readRoots) || secretSkillPath(real) || !SKILL_FILE.test(real)) continue;
     const lines = readTextFile(real, readRoots);
     if (!lines) continue;
-    let body = lines.join('\n');
+    const rawBody = lines.join('\n');
     // the same content filter as pinned files and re-reads: a credential-like line keeps the whole file out
-    if (SECRET_TEXT.test(body)) continue;
-    const fm = /^---\n[\s\S]*?\n---\n+/.exec(body);
-    if (fm) body = body.slice(fm[0].length);
+    if (SECRET_TEXT.test(rawBody)) continue;
+    const body = stripSkillFrontmatter(rawBody);
     if (!body.trim() || body.length > PIN_FILE_CHARS) continue;
     seenReal.add(real);
     out.push({ name: SKILL_FILE.exec(real)[1], text: `${SKILL_LEAD}${path.dirname(real)}\n\n${body}` });
@@ -1057,9 +1060,36 @@ export function skillFilesRead(span, readRoots = null, home = os.homedir()) {
   return out;
 }
 
-// Every skill a stored rule replays: its carried list, then the skills its blocks keep (as mergeSkills orders them).
-const ruleSkills = (r) => mergeSkills([...(Array.isArray(r?.skills) ? r.skills : []), ...(Array.isArray(r?.blocks) ? r.blocks : [])
-  .flatMap((b) => (b?.items || []).filter((it) => it?.kind === 'skill').map((it) => ({ name: validSkillName(it.name) ? it.name : null, text: it.text })))]);
+// Re-read carried SKILL.md files from disk so edits to a skill take effect on the next compaction instead of staying
+// frozen forever. Applies the exact same path, symlink, size and secret checks as skillFilesRead(); on any failure or
+// missing file the carried copy is kept untouched ("a loaded skill is never lost on compaction").
+export function refreshCarriedSkills(skills, readRoots, log = () => {}) {
+  if (!Array.isArray(skills) || !skills.length) return Array.isArray(skills) ? skills : [];
+  const say = typeof log === 'function' ? log : () => {};
+  return skills.map((k) => {
+    if (!validSkill(k)) return k;
+    const dir = skillDir(k.text);
+    if (!path.isAbsolute(dir) || dir.split(/[\\/]/).includes('..')) return k;
+    const p = path.resolve(path.join(dir, 'SKILL.md'));
+    if (!insideRoots(p, readRoots) || secretSkillPath(p) || !SKILL_FILE.test(p) || !isFileAt(p)) return k;
+    const real = realOf(p);
+    if (!real || !insideRoots(real, readRoots) || secretSkillPath(real) || !SKILL_FILE.test(real)) return k;
+    const lines = readTextFile(real, readRoots);
+    if (!lines) return k;
+    const rawBody = lines.join('\n');
+    if (SECRET_TEXT.test(rawBody)) return k;
+    const body = stripSkillFrontmatter(rawBody);
+    if (!body.trim() || body.length > PIN_FILE_CHARS) return k;
+    const nextText = `${SKILL_LEAD}${path.dirname(real)}\n\n${body}`;
+    if (k.text === nextText) return k;
+    say(`skill refreshed from disk: ${k.name || path.basename(path.dirname(real))} (${k.text.length} -> ${nextText.length} chars)`);
+    return { name: k.name, text: nextText };
+  });
+}
+
+// Every skill a stored rule replays: historical block copies first, then the rule's carried/refreshed list so
+// disk-refreshed skills win over stale historical block items.
+const ruleSkills = (r) => mergeSkills([...blockSkills(r?.blocks), ...(Array.isArray(r?.skills) ? r.skills : [])]);
 
 // The open items (layout 3) the newest block that has a list carries: a work summary with an `open` array of strings
 // whose text is still exactly what the list renders to (the compactor's renderOpenItems; a version without the feature
@@ -1300,21 +1330,113 @@ const validRule = (r) => Number.isInteger(r.keepHead) && r.keepHead >= 1 && Numb
   && (r.hubName === undefined || (typeof r.hubName === 'string' && VALID_HUB_NAME.test(r.hubName)))
   && (r.geminiCanon === undefined || r.geminiCanon === 2);
 
+const KEEP_HYDRATED_RULES = 2;
+const DEHYDRATE_ATTACHMENTS_BYTES = 512 * 1024;
+const prefixLenFromName = (name) => {
+  const m = /^(\d+)-/.exec(name);
+  return m ? Number(m[1]) : -1;
+};
+function attachmentsExceedBytes(attachments, limit) {
+  if (!Array.isArray(attachments) || !attachments.length) return false;
+  let total = 0;
+  const stack = [attachments];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (typeof cur === 'string') {
+      total += Buffer.byteLength(cur, 'utf8') + 2;
+      if (total > limit) return true;
+    } else if (Array.isArray(cur)) {
+      total += 2;
+      if (total > limit) return true;
+      for (let i = 0; i < cur.length; i++) stack.push(cur[i]);
+    } else if (cur && typeof cur === 'object') {
+      total += 2;
+      if (total > limit) return true;
+      for (const [k, v] of Object.entries(cur)) {
+        total += Buffer.byteLength(k, 'utf8') + 4;
+        if (total > limit) return true;
+        stack.push(v);
+      }
+    } else if (cur != null) {
+      total += Buffer.byteLength(String(cur), 'utf8') + 1;
+      if (total > limit) return true;
+    }
+  }
+  return total > limit;
+}
+
+const setHidden = (obj, key, value) => Object.defineProperty(obj, key, { value, writable: true, configurable: true, enumerable: false });
+const compareRuleRank = (a, b) => (b.prefixLen - a.prefixLen)
+  || ((Date.parse(b.made?.at || '') || 0) - (Date.parse(a.made?.at || '') || 0))
+  || (a._file < b._file ? 1 : a._file > b._file ? -1 : 0);
+
 export class RuleStore {
-  constructor(dir, log = console.error) {
+  constructor(dir, log = console.error, { keepHydrated = KEEP_HYDRATED_RULES, dehydrateBytes = DEHYDRATE_ATTACHMENTS_BYTES } = {}) {
     if (!dir) throw new Error('RuleStore needs a directory (STORE_DIR)');
     this.dir = dir; this.log = log; this.cache = new Map();
+    this.keepHydrated = Number.isInteger(keepHydrated) && keepHydrated >= 0 ? keepHydrated : KEEP_HYDRATED_RULES;
+    this.dehydrateBytes = Number.isFinite(dehydrateBytes) && dehydrateBytes >= 0 ? dehydrateBytes : DEHYDRATE_ATTACHMENTS_BYTES;
+  }
+  dehydrate(rule) {
+    if (!rule || rule._dehydrated) return rule;
+    const count = Array.isArray(rule.attachments) ? rule.attachments.length : 0;
+    if (!count) return rule;
+    setHidden(rule, '_attachmentCount', count);
+    setHidden(rule, '_dehydrated', true);
+    rule.attachments = [];
+    return rule;
+  }
+  dehydrateSession(session, protect = null) {
+    const list = this.cache.get(session);
+    if (!Array.isArray(list) || !list.length) return;
+    const ranked = [...list].sort(compareRuleRank);
+    const keep = new Set(ranked.slice(0, this.keepHydrated));
+    if (protect) keep.add(protect.alignedFrom || protect);
+    for (const r of list) {
+      if (!keep.has(r) && !r._dehydrated && attachmentsExceedBytes(r.attachments, this.dehydrateBytes)) this.dehydrate(r);
+    }
+  }
+  hydrate(rule, session = null) {
+    if (!rule) return null;
+    const base = rule.alignedFrom || rule;
+    if (!base._dehydrated) return rule;
+    const file = base._file;
+    if (typeof file !== 'string' || !file) {
+      this.log(`ALARM rule store: cannot hydrate dehydrated rule without file path (prefixLen=${base.prefixLen} hash=${String(base.prefixHash || '').slice(0, 12)})`);
+      return null;
+    }
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!validRule(raw) || !Array.isArray(raw.attachments)) throw new Error('missing or invalid attachments on disk');
+      if (base._sigFile && sigFileFor(file, raw) !== base._sigFile) throw new Error('rule on disk does not match loaded replacement digest');
+      base.attachments = raw.attachments;
+      setHidden(base, '_dehydrated', false);
+      delete base._attachmentCount;
+      const sess = session || path.basename(path.dirname(file));
+      if (this.cache.has(sess)) this.dehydrateSession(sess, base);
+      return rule;
+    } catch (e) {
+      this.log(`ALARM rule store: failed to hydrate rule ${file} (${e?.code || e?.name || 'invalid'}); treating as non-matching`);
+      return null;
+    }
   }
   rules(session) {
     if (!this.cache.has(session)) {
       const d = path.join(this.dir, session);
       const list = [];
-      for (const f of fs.existsSync(d) ? fs.readdirSync(d).filter((x) => x.endsWith('.json')) : []) {
+      // Sort numerically descending by prefixLen so only the newest `keepHydrated` rules retain large attachments in RAM
+      // and older rules are dehydrated immediately inside the loop so GC can reclaim them before reading the next file.
+      const files = fs.existsSync(d)
+        ? fs.readdirSync(d).filter((x) => x.endsWith('.json')).sort((a, b) => (prefixLenFromName(b) - prefixLenFromName(a)) || (a < b ? 1 : a > b ? -1 : 0))
+        : [];
+      const top = [];
+      for (const f of files) {
         const file = path.join(d, f);
         try {
           const r = JSON.parse(fs.readFileSync(file, 'utf8'));
           if (!validRule(r)) throw new Error('invalid rule schema');
-          const { sigs, broken } = readJournal(sigFileFor(file, r));
+          const sigFile = sigFileFor(file, r);
+          const { sigs, broken } = readJournal(sigFile);
           if (broken) this.log(`ALARM rule store: signature journal for ${file} has a malformed record; signatures after it are not trusted and the journal is frozen`);
           // an older rule's resume fingerprint: an unreadable one is ignored (recorded again on the next exact match)
           let resume, resume2;
@@ -1331,7 +1453,20 @@ export class RuleStore {
           }
           delete r.resume; delete r.resume2;
           if (r.prefixDigests !== undefined && !validDigests(r.prefixDigests, r.prefixLen)) delete r.prefixDigests;   // diagnostic only
-          list.push({ ...r, ...(resume ? { resume } : {}), ...(resume2 ? { resume2 } : {}), _file: file, _sigs: sigs, _journalBroken: broken });
+          const rule = { ...r, ...(resume ? { resume } : {}), ...(resume2 ? { resume2 } : {}), _file: file, _sigs: sigs, _journalBroken: broken };
+          setHidden(rule, '_sigFile', sigFile);
+          setHidden(rule, '_dehydrated', false);
+          if (this.keepHydrated > 0) {
+            top.push(rule);
+            top.sort(compareRuleRank);
+            if (top.length > this.keepHydrated) {
+              const dropped = top.pop();
+              if (attachmentsExceedBytes(dropped.attachments, this.dehydrateBytes)) this.dehydrate(dropped);
+            }
+          } else if (attachmentsExceedBytes(rule.attachments, this.dehydrateBytes)) {
+            this.dehydrate(rule);
+          }
+          list.push(rule);
         } catch (e) {
           // A corrupt record is quarantined, not fatal for the other rules of this conversation. Falling back to an
           // older rule (or none) is safe: thinking recorded under the lost rule has no provenance there and is
@@ -1359,14 +1494,22 @@ export class RuleStore {
     fs.mkdirSync(d, { recursive: true, mode: 0o700 });
     const file = path.join(d, `${String(rule.prefixLen).padStart(6, '0')}-${ruleId(rule).slice(0, 16)}.json`);
     const existing = this.rules(session).find((r) => r._file === file);
-    if (existing) return existing;
-    if (fs.existsSync(file)) { this.cache.delete(session); return this.rules(session).find((r) => r._file === file) || null; }
-    const { _file, _sigs, resume: _resume, resume2: _resume2, ...persist } = rule;
+    if (existing) return this.hydrate(existing, session);
+    if (fs.existsSync(file)) {
+      this.cache.delete(session);
+      const loaded = this.rules(session).find((r) => r._file === file) || null;
+      return loaded ? this.hydrate(loaded, session) : null;
+    }
+    const { _file, _sigFile, _sigs, _journalBroken, _dehydrated, _attachmentCount, resume: _resume, resume2: _resume2, ...persist } = rule;
     // Durable marker: this conversation has been substituted at least once (see everSubstituted).
     fs.writeFileSync(path.join(d, 'SUBSTITUTED'), '', { mode: 0o600 });
     writeFileAtomic(file, JSON.stringify(persist));
     rule._file = file; rule._sigs = new Set(); rule._journalBroken = false;
+    setHidden(rule, '_sigFile', sigFileFor(file, rule));
+    setHidden(rule, '_dehydrated', false);
+    delete rule._attachmentCount;
     this.cache.set(session, [...this.rules(session), rule]);
+    this.dehydrateSession(session, rule);
     return rule;
   }
   // The rule matching these messages in ANY conversation (longest prefix), preferring `session` on ties. A fork or a
@@ -1420,6 +1563,11 @@ export class RuleStore {
           if (cand && (!best || cand.rule.prefixLen > best.rule.prefixLen)) { best = cand; matchedMessages = legacy; }
         }
       }
+    }
+    if (best) {
+      const hydrated = this.hydrate(best.rule, best.session);
+      if (!hydrated) return null;
+      best = { session: best.session, rule: hydrated };
     }
     if (best?.rule.aligned && !(this.notedAligned ??= new WeakSet()).has(best.rule)) {
       this.notedAligned.add(best.rule);
@@ -1559,7 +1707,7 @@ export class RuleStore {
   addSig(rule, key) {
     if (rule._sigs.has(key)) return true;
     if (rule._journalBroken) return false;
-    try { appendPrivate(sigFileFor(rule._file, rule), `${key}\n`); }
+    try { appendPrivate(rule._sigFile || sigFileFor(rule._file, rule), `${key}\n`); }
     catch (e) {
       rule._journalBroken = true;
       this.log(`ALARM rule store: signature journal write failed (${e.message}); journal frozen, later blocks will not be trusted`);
@@ -1613,8 +1761,11 @@ export function compactionHeader(times, unrecorded = false) {
     return `${tash} Tashkent (${iso.slice(0, 16)}Z)`;
   };
   const n = times.length;
+  const list = n <= 20
+    ? times.map(fmt).join('; ')
+    : [...times.slice(0, 3).map(fmt), `… (${n - 18} earlier omitted) …`, ...times.slice(-15).map(fmt)].join('; ');
   return `<compaction-info rounds="${n}" last="${times[n - 1]}">\n`
-    + `This conversation has been compacted ${n} time${n === 1 ? '' : 's'} by the context proxy: ${times.map(fmt).join('; ')}`
+    + `This conversation has been compacted ${n} time${n === 1 ? '' : 's'} by the context proxy: ${list}`
     + (unrecorded ? ', plus earlier compaction(s) whose times were not recorded' : '') + '. '
     + 'The compacted history below replaces the earlier part of the conversation; everything after it is verbatim.\n'
     + '</compaction-info>';
@@ -1658,9 +1809,9 @@ export class Trigger {
   // over it is refused by the API anyway, so the proxy answers it with a retryable 529 instead of forwarding it.
   // `graft` (optional, parseGraftList): the one-time graft list (COMPACT_GRAFT); `validate`: the compactor's
   // validateBlocks, applied to an old rule's blocks and to the grafted stack.
-  constructor({ store, compact, recompact = null, pointers = null, render = null, dedupe = null, trigger = 400_000, triggerFloor = trigger, fraction = 0.5, hardCap = 900_000, contextLimit = 1_000_000, blockingMs = 1_500_000, summaryBudget = 150_000, retryMs = 600_000, changedFiles = false, reads = 0, pin = null, roleDir = null, roots = {}, readRoots = null, minSpan = 0, archiveDir = null, graft = null, validate = null, idleSecs = 3600, idleMinTokens = 0, openerLeads = [], log = console.error }) {
+  constructor({ store, compact, recompact = null, pointers = null, render = null, dedupe = null, cleanup = null, trigger = 400_000, triggerFloor = trigger, fraction = 0.5, hardCap = 900_000, contextLimit = 1_000_000, blockingMs = 1_500_000, summaryBudget = 150_000, retryMs = 600_000, changedFiles = false, reads = 0, pin = null, roleDir = null, roots = {}, readRoots = null, minSpan = 0, archiveDir = null, graft = null, validate = null, idleSecs = 3600, idleMinTokens = 0, openerLeads = [], log = console.error }) {
     this.openerLeads = Array.isArray(openerLeads) ? openerLeads : [];
-    Object.assign(this, { store, compact, recompact, pointers, render, dedupe, trigger, triggerFloor, fraction, hardCap, blockingMs, summaryBudget, retryMs, changedFiles, reads, pin, roleDir, roots, readRoots, minSpan, archiveDir, validate, log });
+    Object.assign(this, { store, compact, recompact, pointers, render, dedupe, cleanup, trigger, triggerFloor, fraction, hardCap, blockingMs, summaryBudget, retryMs, changedFiles, reads, pin, roleDir, roots, readRoots, minSpan, archiveDir, validate, log });
     // Idle-wake compaction: off unless `idleMinTokens` > 0 (then nothing below reads or writes the last-seen file).
     this.idleMs = Number(idleSecs) > 0 ? Number(idleSecs) * 1000 : 3_600_000;
     this.idleMinTokens = Number(idleMinTokens) > 0 ? Number(idleMinTokens) : 0;
@@ -1876,12 +2027,12 @@ export class Trigger {
     return id ? this.ruleById(session, id) : null;
   }
   // A stored rule by its id: this conversation's own key first, then the keys of its Claude session, then any other
-  // (a fork borrows another conversation's rule).
-  ruleById(session, id) {
+  // (a fork borrows another conversation's rule). Hydrates by default so callers always receive full attachments.
+  ruleById(session, id, { hydrate = true } = {}) {
     const sid = session.replace(/-[0-9a-f]{10}$/, '');
     const others = fs.existsSync(this.store.dir) ? fs.readdirSync(this.store.dir, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name !== session).map((e) => e.name) : [];
     const keys = [session, ...others.filter((x) => x.replace(/-[0-9a-f]{10}$/, '') === sid), ...others.filter((x) => x.replace(/-[0-9a-f]{10}$/, '') !== sid)];
-    for (const k of keys) for (const r of this.store.rules(k)) if (ruleId(r) === id) return r;
+    for (const k of keys) for (const r of this.store.rules(k)) if (ruleId(r) === id) return hydrate ? this.store.hydrate(r, k) : r;
     return null;
   }
 
@@ -2062,9 +2213,9 @@ export class Trigger {
     const heldHit = !!s.held && typeof appliedHash === 'string' && s.held.id === appliedHash && s.held.from === s.applied && s.held.n === n && Date.now() - s.held.at < HELD_RECHECK_MS;
     if (total > 0 && heldHit && !(requestAt < (s.appliedAt ?? 0))) s.appliedAt = requestAt;
     if (total > 0 && typeof appliedHash === 'string' && appliedHash !== s.applied && !heldHit) {
-      const old = s.applied ? this.appliedRule(session) : null;
-      const now = old ? this.ruleById(session, appliedHash) : null;
-      const carries = !old || (now && carriesStack(now, old, (id) => this.ruleById(session, id)));
+      const old = s.applied ? this.ruleById(session, s.applied, { hydrate: false }) : null;
+      const now = old ? this.ruleById(session, appliedHash, { hydrate: false }) : null;
+      const carries = !old || (now && carriesStack(now, old, (id) => this.ruleById(session, id, { hydrate: false })));
       const late = requestAt < (s.appliedAt ?? 0);
       if (carries || (!late && (n < 0 || !holdsHistoryOfCompat(body.messages, old)))) {
         s.applied = appliedHash; s.appliedAt = Math.max(requestAt, carries ? (s.appliedAt ?? 0) : 0); s.held = null;
@@ -2316,19 +2467,25 @@ export class Trigger {
     const M = body.messages;
     let prev = this.store.matchAny(M, session)?.rule || null;
     const matched = prev;
+    // Snapshot hydrated attachments immediately so a subsequent own-rule hydration or concurrent lookup during
+    // `await this.compact(...)` cannot dehydrate `prev` or `matched` out from under this compaction.
+    const matchedAttachments = Array.isArray(matched?.attachments) ? matched.attachments.slice() : [];
     // A new rule never drops the stack this conversation was last forwarded under while the request still holds the
     // history that stack replaced: when that rule no longer matches (a request changed in a way no form tolerates)
     // or only an older one does, compacting now would start the stack over from the matched point (live 2026-12-07:
     // 19 blocks replaced by 1). The previous rule is kept and nothing is compacted; a conversation rewound to before
     // that rule's cut compacts as usual.
-    const ref = this.appliedRule(session);
-    const byId = (id) => this.ruleById(session, id);
+    const ref = this.st(session).applied ? this.ruleById(session, this.st(session).applied, { hydrate: false }) : null;
+    const byId = (id) => this.ruleById(session, id, { hydrate: false });
     if (ref && !carriesStack(prev, ref, byId) && !session.startsWith('default-')) {
       // a longer rule of another conversation won the match, while one of this conversation's own carries the stack
       const own = matchRule(M, this.store.rules(session), { align: true });
       if (own && carriesStack(own, ref, byId)) {
-        this.log(`[compact] ${session}: compacting from this conversation's own rule prefixLen=${own.prefixLen}, which carries its stack, not the longer match of another conversation (prefixLen=${prev?.prefixLen})`);
-        prev = own;
+        const hydratedOwn = this.store.hydrate(own, session);
+        if (hydratedOwn) {
+          this.log(`[compact] ${session}: compacting from this conversation's own rule prefixLen=${hydratedOwn.prefixLen}, which carries its stack, not the longer match of another conversation (prefixLen=${prev?.prefixLen})`);
+          prev = hydratedOwn;
+        }
       }
     }
     if (ref && !carriesStack(prev, ref, byId) && holdsHistoryOfCompat(M, ref)) {
@@ -2336,6 +2493,7 @@ export class Trigger {
       this.st(session).nextTryAt = Date.now() + this.retryMs;
       return null;
     }
+    const prevAttachments = prev === matched ? matchedAttachments : (Array.isArray(prev?.attachments) ? prev.attachments.slice() : []);
     const c = chooseCut(M, prev, this.fraction);
     if (!c) { this.log(`[compact] ${session}: no valid cut yet (${M.length} messages); retrying on the next response`); return null; }
     // Once the stacked summaries are most of the conversation, what is left to compact is small and each round frees
@@ -2411,7 +2569,7 @@ export class Trigger {
     // `openItems`: what was still open at the end of the trusted stack, for the compactor to carry or close.
     const prevOpen = latestOpenState(blocks);
     const result = await this.compact({ messages: span, keepHead: c.keepHead, cut: span.length, fraction: this.fraction, archive,
-      attachmentOffset: prev?.attachments?.length || 0, ...(this.reads > 0 ? { pickFiles: this.reads } : {}), openItems: prevOpen.open,
+      attachmentOffset: prevAttachments.length, ...(this.reads > 0 ? { pickFiles: this.reads } : {}), openItems: prevOpen.open,
       // archivesAgedOut: this proxy writes aged-out items into the archive (below), so the compactor may age them out
       openAges: prevOpen.ages, openAgedOut: prevOpen.agedOut, archivesAgedOut: true,
       log: (m) => this.log(`[compactor] ${session}: ${m}`) });
@@ -2425,6 +2583,16 @@ export class Trigger {
     // `dedupe` (optional): a skill kept in full in the new block supersedes its copies in older blocks.
     if (fresh) blocks = this.dedupe ? this.dedupe([...blocks, ...fresh]) : [...blocks, ...fresh];
     else { legacy = [legacy, ...blocks.length ? [this.render(blocks)] : [], summary].filter(Boolean).join('\n\n'); blocks = []; }
+    if (this.cleanup && this.archiveDir && blocks.length) {
+      try {
+        const out = this.cleanup({ blocks, archiveDir: this.archiveDir, log: (m) => this.log(`[compact] ${session}: ${m}`) });
+        if (!Array.isArray(out?.blocks) || out.blocks.length !== blocks.length) throw new Error('returned malformed blocks');
+        if (this.render) this.render(out.blocks);
+        blocks = out.blocks;
+      } catch (e) {
+        this.log(`ALARM [compact] ${session}: legacy harness cleanup failed (${e?.message ?? String(e)}); blocks kept as they were`);
+      }
+    }
     const at = new Date().toISOString();
     const prior = (prev?.compactedAt || (prev?.made?.at ? [prev.made.at] : [])).filter(validTime);
     const times = [...prior, at];
@@ -2514,12 +2682,12 @@ export class Trigger {
     const inheritedSkills = canInherit ? (this.store.inheritedSkills?.(session, skillPred) || null) : null;
     if (readSkills.length) this.log(`[compact] ${session}: skills read as files: ${readSkills.map((k) => k.name).join(', ')}`);
     if (inheritedSkills?.skills.length) this.log(`[compact] ${session}: ${inheritedSkills.skills.length} skill(s) taken from the session's conversation ${inheritedSkills.from}`);
-    const skills = mergeSkills([...graftSkills, ...(inheritedSkills?.skills || []), ...(prev?.skills || []), ...readSkills, ...blocks.flatMap((b) => (b?.items || []).filter((it) => it?.kind === 'skill')
-      .map((it) => ({ name: validSkillName(it.name) ? it.name : null, text: it.text })))]);
+    const logPin = (m) => this.log(`[compact] ${session}: ${m}`);
+    const freshBlockSkills = blockSkills(fresh);
+    const skills = mergeSkills(refreshCarriedSkills(mergeSkills([...graftSkills, ...(inheritedSkills?.skills || []), ...blockSkills(blocks), ...(prev?.skills || []), ...readSkills, ...freshBlockSkills]), skillRoots, logPin));
     // Pins: dead carried pins dropped, copies of one role file collapsed to one, the role file found by
     // hub name when none is pinned, and each role file replayed with its shared base and read-first files
     // (`pinFiles`); `pinned` keeps only the role files.
-    const logPin = (m) => this.log(`[compact] ${session}: ${m}`);
     const collapse = this.pin ? { roleDir: this.roleDir, log: logPin, dropped: [] } : null;
     let pinned = pinnedPaths(M.slice(c.base, c.cut), this.pin, this.pin ? dropMissingPins(prev?.pinned || [], logPin) : prev?.pinned || [], collapse, this.readRoots);
     // A conversation with no role file pinned takes the role files of this Claude session's other conversation (Claude
@@ -2559,9 +2727,7 @@ export class Trigger {
           if (!r || !insideRoots(r, this.readRoots)) continue;
           const lines = readTextFile(r, this.readRoots);
           if (!lines) continue;
-          let diskBody = lines.join('\n');
-          const fm = /^---\n[\s\S]*?\n---\n+/.exec(diskBody);
-          if (fm) diskBody = diskBody.slice(fm[0].length);
+          const diskBody = stripSkillFrontmatter(lines.join('\n'));
           const nl = k.text.indexOf('\n');
           const skillBody = nl >= 0 ? k.text.slice(nl + 1).trim() : '';
           if (skillBody && skillBody === diskBody.trim()) {
@@ -2613,7 +2779,7 @@ export class Trigger {
       ...(unrecorded ? { unrecordedCompactions: true } : {}),
       ...(blocks.length ? { blocks } : {}),
       ...(legacy ? { legacy } : {}),
-      attachments: [...(prev?.attachments || []), ...spanAttachments(M.slice(c.base, c.cut), Boolean(body?.[GEMINI_PROTOCOL]))],
+      attachments: [...prevAttachments, ...spanAttachments(M.slice(c.base, c.cut), Boolean(body?.[GEMINI_PROTOCOL]))].map(compactAttachmentForRule),
       toolRefs: [...new Set([...(prev ? ruleToolRefs(prev, M) : []), ...spanToolRefs(M.slice(c.base, c.cut))])],
       // tools added mid-conversation and still active at the cut: the previous rule's, then this span's changes
       toolAdds,
@@ -2630,7 +2796,9 @@ export class Trigger {
     // Both sides as they would be sent, thinking left out of both: a new rule starts with none of the kept tail's
     // thinking recorded, so counting it only on the old side would let any rule look like a saving.
     // the request as it would be sent now: under the rule that won the match, also when compacting from another
-    const was = matched && matched !== prev ? Math.min(estTokensOf(projected(body, prev)), estTokensOf(projected(body, matched))) : estTokensOf(projected(body, prev));
+    const prevForProj = prev ? { ...prev, attachments: prevAttachments } : null;
+    const matchedForProj = matched && matched !== prev ? { ...matched, attachments: matchedAttachments } : null;
+    const was = matchedForProj ? Math.min(estTokensOf(projected(body, prevForProj)), estTokensOf(projected(body, matchedForProj))) : estTokensOf(projected(body, prevForProj));
     let now = estTokensOf(projected(body, rule));
     const limit = was * 1.02 + 200;
     // A graft that would make the request grow is left out this round, and the rule is built as it would have been
@@ -2647,7 +2815,10 @@ export class Trigger {
     };
     if (graft && (now > limit || withKept() > limit)) {
       this.log(`graft: ${graft.sid.slice(0, 8)}: not grafted this round: the stack with the grafted parts would grow the request (~${was} -> ~${Math.max(now, withKept())} est); still pending`);
-      const graftSkillDirs = new Set((graft.skills || []).map((k) => skillDir(k.text)));
+      const graftSkillDirs = new Set([
+        ...(graft.skills || []).map((k) => skillDir(k.text)),
+        ...refreshCarriedSkills(graft.skills || [], skillRoots).map((k) => skillDir(k.text)),
+      ]);
       graft = null;
       ({ blocks, ageOut } = preGraft);
       await shape();
@@ -2655,8 +2826,7 @@ export class Trigger {
       // the skills the graft brought go with it (unless the stack has them too), and the replayed files are captured
       // again for the skills that stay: a file of theirs may have been skipped as a copy of, or for room taken by, the
       // graft's
-      const kept = mergeSkills([...(inheritedSkills?.skills || []), ...(prev?.skills || []), ...readSkills, ...blocks.flatMap((b) => (b?.items || []).filter((it) => it?.kind === 'skill')
-        .map((it) => ({ name: validSkillName(it.name) ? it.name : null, text: it.text })))]);
+      const kept = mergeSkills(refreshCarriedSkills(mergeSkills([...(inheritedSkills?.skills || []), ...blockSkills(blocks), ...(prev?.skills || []), ...readSkills, ...freshBlockSkills]), skillRoots, () => {}));
       const keptDirs = new Set(kept.map((k) => skillDir(k.text)));
       if (skills.some((k) => graftSkillDirs.has(skillDir(k.text)) && !keptDirs.has(skillDir(k.text)))) {
         if (kept.length) rule.skills = kept; else delete rule.skills;
@@ -2687,8 +2857,8 @@ export class Trigger {
     refuseGrowth();
     const state = this.st(session);
     // the stack to carry may have moved on while the summariser ran (an answer under a newer rule came in): checked again
-    const refNow = this.appliedRule(session);
-    if (refNow && refNow !== ref && !carriesStack(prev, refNow, (id) => this.ruleById(session, id)) && holdsHistoryOfCompat(M, refNow)) {
+    const refNow = this.st(session).applied ? this.ruleById(session, this.st(session).applied, { hydrate: false }) : null;
+    if (refNow && refNow !== ref && !carriesStack(prev, refNow, (id) => this.ruleById(session, id, { hydrate: false })) && holdsHistoryOfCompat(M, refNow)) {
       this.log(`ALARM [compact] ${session}: not publishing: the stack this conversation was forwarded under moved on during the compaction (prefixLen=${refNow.prefixLen} hash=${refNow.prefixHash.slice(0, 12)}) and this rule would drop it`);
       state.nextTryAt = Date.now() + this.retryMs;
       return null;
