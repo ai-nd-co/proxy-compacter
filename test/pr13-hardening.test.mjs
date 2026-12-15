@@ -837,3 +837,504 @@ test('P1-B: Trigger.run refreshes carried SKILL.md across compactions with expli
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ============================================================================
+// Audit Round-1 Approved Hardening Regression Tests (H1-H3, M1-M6, L1-L3)
+// ============================================================================
+
+test('H1: suspended compaction retains snapshotted prev attachments even when concurrent lookup dehydrates prev mid-await', async () => {
+  const dir = tmpDir();
+  try {
+    const pad = 'x'.repeat(16_000);
+    const mkMsgs = (turns) => [
+      msg('user', [{ type: 'text', text: 'open' }]),
+      msg('assistant', [{ type: 'text', text: 'ready' }]),
+      ...Array.from({ length: turns }, (_, i) => [
+        msg('user', [{ type: 'text', text: `u${i}` }]),
+        msg('assistant', [{ type: 'text', text: `a${i}${pad}` }]),
+      ]).flat(),
+      msg('user', [{ type: 'text', text: 'tail' }]),
+    ];
+    const allMsgs = mkMsgs(16);
+    const attFor = (tag) => [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: Buffer.from(tag.repeat(400)).toString('base64') } }];
+    const mkRule = (len, tag, at) => ({
+      keepHead: 1,
+      prefixLen: len,
+      prefixHash: resume2PrefixHash(allMsgs, len, 1),
+      prefixCanon: RESUME2_CANON,
+      media: resumeMediaDigests(allMsgs, 1, len),
+      summary: `<compacted-history>\nsummary-${tag}\n</compacted-history>`,
+      attachments: attFor(tag),
+      toolRefs: [],
+      toolAdds: [],
+      made: { at, atTokens: 1000, messages: len + 2, base: 1, spanTokensEst: 100, boundary: 'user', ms: 5 },
+    });
+
+    const session = 'sess-h1-0123456789';
+    // keepHydrated=1 so hydrating an older rule immediately dehydrates any non-top rule
+    const store = new RuleStore(path.join(dir, 'store'), () => {}, { keepHydrated: 1, dehydrateBytes: 256 });
+    const rOld = store.publish(session, mkRule(4, 'OLD', '2026-12-10T01:00:00.000Z'));
+    const rMid = store.publish(session, mkRule(8, 'MID', '2026-12-10T02:00:00.000Z'));
+    // A longer rule from another branch that stays top-1 hydrated; our request diverges after len 8 so it matches rMid!
+    const otherBranch = [...allMsgs.slice(0, 10), msg('user', [{ type: 'text', text: 'other-branch' }]), msg('assistant', [{ type: 'text', text: 'ok' }]), msg('user', [{ type: 'text', text: 'end' }])];
+    store.publish(session, {
+      keepHead: 1,
+      prefixLen: 12,
+      prefixHash: resume2PrefixHash(otherBranch, 12, 1),
+      prefixCanon: RESUME2_CANON,
+      media: resumeMediaDigests(otherBranch, 1, 12),
+      summary: '<compacted-history>\nsummary-TOP\n</compacted-history>',
+      attachments: attFor('TOP'),
+      toolRefs: [],
+      toolAdds: [],
+      made: { at: '2026-12-10T03:00:00.000Z', atTokens: 1000, messages: 13, base: 1, spanTokensEst: 100, boundary: 'user', ms: 5 },
+    });
+    assert.equal(rMid._dehydrated, true, 'rMid starts dehydrated behind prefixLen 12');
+
+    let releaseCompact;
+    let seenOffset = -1;
+    const compactStarted = new Promise((resolve) => {
+      releaseCompact = resolve;
+    });
+    let compactResolve;
+    const tr = new Trigger({
+      store,
+      trigger: 10,
+      fraction: 0.5,
+      hardCap: 1e9,
+      retryMs: 0,
+      render: renderStack,
+      log: () => {},
+      compact: async ({ attachmentOffset }) => {
+        seenOffset = attachmentOffset;
+        releaseCompact();
+        await new Promise((res) => { compactResolve = res; });
+        const blocks = [{ header: 'H', layout: 2, attrs: {}, recompacted: 0, items: [{ kind: 'work-summary', text: 'Compacted span.' }] }];
+        return { blocks, summary: renderStack(blocks) };
+      },
+    });
+
+    const reqBody = { tools: [{ name: 'Read' }], messages: allMsgs };
+    tr.onRequest(session, reqBody);
+    const pending = tr.onUsage(session, { input_tokens: 1e6 }, reqBody);
+    await compactStarted;
+    assert.equal(seenOffset, 1, 'compactor saw snapshotted prev attachment count');
+
+    // While compaction is suspended on await, another lookup hydrates rOld -> dehydrates rMid in place!
+    assert.ok(tr.ruleById(session, ruleId(rOld)));
+    assert.equal(rMid._dehydrated, true, 'concurrent hydration dehydrated rMid during await');
+    assert.equal(rMid.attachments.length, 0);
+
+    compactResolve();
+    const published = await pending;
+    assert.ok(published, 'successor rule published cleanly');
+    assert.equal(published.attachments.length, 1, 'successor retained snapshotted prev attachment');
+    assert.equal(published.attachments[0].source.data, attFor('MID')[0].source.data);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P0-B hardening: tampered digest fails closed with safe log, aligned view stays synced with hydration & addSig, UTF-8 bytes & cold-load tie ranking', () => {
+  const dir = tmpDir();
+  try {
+    const effort = { role: 'system', content: [], output_config: { effort: 'high' } };
+    const baseMsgs = [
+      msg('user', [{ type: 'text', text: 'open' }]),
+      effort,
+      msg('assistant', [{ type: 'text', text: 'ready' }]),
+      msg('user', [{ type: 'text', text: 'u1' }]),
+      msg('assistant', [{ type: 'text', text: 'a1' }]),
+      msg('user', [{ type: 'text', text: 'u2' }]),
+      msg('assistant', [{ type: 'text', text: 'a2' }]),
+      msg('user', [{ type: 'text', text: 'tail' }]),
+    ];
+    // Multi-byte UTF-8 attachment: 40 chars of 4-byte emoji = 160 UTF-8 bytes (exceeds limit 120 even though .length=80)
+    const utf8Att = [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: '🚀'.repeat(40) } }];
+    const session = 'sess-p0b-hard-0123456789';
+    const logs = [];
+    const store1 = new RuleStore(path.join(dir, 'store'), (m) => logs.push(m), { keepHydrated: 1, dehydrateBytes: 120 });
+
+    const r1 = store1.publish(session, {
+      keepHead: 2,
+      prefixLen: 5,
+      prefixHash: resume2PrefixHash(baseMsgs, 5, 2),
+      prefixCanon: RESUME2_CANON,
+      media: resumeMediaDigests(baseMsgs, 2, 5),
+      headControls: [{ at: 1, message: effort }],
+      summary: 'sum-1',
+      attachments: utf8Att,
+      toolRefs: [],
+      toolAdds: [],
+      made: { at: '2026-12-10T01:00:00.000Z', atTokens: 1000, messages: 8, base: 2, spanTokensEst: 100, boundary: 'user', ms: 5 },
+    });
+    const r2a = store1.publish(session, {
+      keepHead: 2,
+      prefixLen: 7,
+      prefixHash: resume2PrefixHash(baseMsgs, 7, 2),
+      prefixCanon: RESUME2_CANON,
+      media: resumeMediaDigests(baseMsgs, 2, 7),
+      summary: 'sum-2a',
+      attachments: utf8Att,
+      toolRefs: [],
+      toolAdds: [],
+      made: { at: '2026-12-10T02:00:00.000Z', atTokens: 1000, messages: 8, base: 2, spanTokensEst: 100, boundary: 'user', ms: 5 },
+    });
+    // Same prefixLen=7 tie with a NEWER made.at (on a divergent prefix so it gets a distinct filename)
+    const altMsgs = [...baseMsgs.slice(0, 6), msg('assistant', [{ type: 'text', text: 'a2-alt' }]), msg('user', [{ type: 'text', text: 'tail' }])];
+    const r2b = store1.publish(session, {
+      keepHead: 2,
+      prefixLen: 7,
+      prefixHash: resume2PrefixHash(altMsgs, 7, 2),
+      prefixCanon: RESUME2_CANON,
+      media: resumeMediaDigests(altMsgs, 2, 7),
+      summary: 'sum-2b-newer',
+      attachments: utf8Att,
+      toolRefs: [],
+      toolAdds: [],
+      made: { at: '2026-12-10T05:00:00.000Z', atTokens: 1000, messages: 8, base: 2, spanTokensEst: 100, boundary: 'user', ms: 5 },
+    });
+
+    // UTF-8 multi-byte threshold dehydrated r1 and older tie r2a while keeping newer tie r2b hydrated
+    assert.equal(r1._dehydrated, true, 'UTF-8 multi-byte attachment exceeded byte threshold and dehydrated');
+    assert.equal(r2a._dehydrated, true, 'older prefixLen tie dehydrated');
+    assert.equal(r2b._dehydrated, false, 'newer prefixLen tie kept hydrated');
+
+    // Cold reload: cutoff tie ranking matches publish() (r2b hydrated, r2a and r1 dehydrated)
+    const logs2 = [];
+    const store2 = new RuleStore(path.join(dir, 'store'), (m) => logs2.push(m), { keepHydrated: 1, dehydrateBytes: 120 });
+    const reloaded = store2.rules(session);
+    const bySum = new Map(reloaded.map((r) => [r.summary, r]));
+    assert.equal(bySum.get('sum-2b-newer')._dehydrated, false, 'cold load keeps newer tie hydrated');
+    assert.equal(bySum.get('sum-2a')._dehydrated, true, 'cold load dehydrates older tie');
+    assert.equal(bySum.get('sum-1')._dehydrated, true, 'cold load dehydrates older rule');
+
+    // Aligned-view match (effort message omitted from request head) transparently hydrates r1 and shares _sigFile
+    const unalignedReq = [baseMsgs[0], ...baseMsgs.slice(2, 6), msg('user', [{ type: 'text', text: 'branch' }])];
+    const alignedHit = store2.matchAny(unalignedReq, session);
+    assert.ok(alignedHit?.rule.aligned === -1, 'matched via aligned view');
+    assert.equal(alignedHit.rule._dehydrated, false);
+    assert.equal(alignedHit.rule.attachments.length, 1);
+    assert.equal(alignedHit.rule.attachments[0].source.data, utf8Att[0].source.data);
+    const sig = `${'c'.repeat(32)}:${'d'.repeat(16)}`;
+    assert.equal(store2.addSig(alignedHit.rule, sig), true);
+    assert.equal(fs.existsSync(bySum.get('sum-1')._sigFile), true, 'aligned view addSig wrote to original _sigFile');
+
+    // Tampered disk file: validRule passes, but summary/attachments digest mismatches _sigFile -> fails closed!
+    const rawR2a = JSON.parse(fs.readFileSync(bySum.get('sum-2a')._file, 'utf8'));
+    rawR2a.attachments = [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'TAMPERED_SECRET_MARKER' } }];
+    fs.writeFileSync(bySum.get('sum-2a')._file, JSON.stringify(rawR2a));
+    logs2.length = 0;
+    const tamperedHit = store2.matchAny(baseMsgs, session);
+    assert.equal(tamperedHit, null, 'tampered dehydrated rule fails closed');
+    assert.ok(logs2.some((l) => /ALARM rule store: failed to hydrate rule/.test(l)), logs2.join('\n'));
+    assert.equal(logs2.join('\n').includes('TAMPERED_SECRET_MARKER'), false, 'error log never leaks stored content');
+
+    // Corrupt JSON on disk: error log must not leak JSON content excerpt (L3)
+    const store3 = new RuleStore(path.join(dir, 'store'), (m) => logs2.push(m), { keepHydrated: 1, dehydrateBytes: 120 });
+    const l1 = store3.rules(session).find((r) => r.summary === 'sum-1');
+    assert.equal(l1._dehydrated, true);
+    fs.writeFileSync(l1._file, '{"secret":"DO_NOT_LEAK_TOKEN"');
+    logs2.length = 0;
+    assert.equal(store3.hydrate(l1, session), null);
+    assert.ok(logs2.some((l) => /ALARM rule store: failed to hydrate rule .*\(SyntaxError\)/.test(l)), logs2.join('\n'));
+    assert.equal(logs2.join('\n').includes('DO_NOT_LEAK_TOKEN'), false, 'SyntaxError log never leaks raw file excerpt');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('H2, M3 & P1-A hardening: mixed [harness+owner] never deleted, work-summary placement repaired, merged archives supported, cleanup errors survived, 20-round exact header', async () => {
+  const dir = tmpDir();
+  try {
+    const peerOnly = '[Message from hub agent "worker-a"]: build ok';
+    const ownerPart = 'Please deploy to staging after QA signs off.';
+    // Archive has two separate blocks joined with \n\n; legacy classifier hypothetically fused them with \n
+    const mixedFused = `${peerOnly}\n${ownerPart}`;
+    const closedPlusOwner = `<SYSTEM_MESSAGE>\nautomated event\n</SYSTEM_MESSAGE>\n\n${ownerPart}`;
+
+    const arch1 = path.join(dir, '000001-000004-111111111111.md');
+    const arch2 = path.join(dir, '000005-000008-222222222222.md');
+    const sysOnly = '<SYSTEM_MESSAGE>\n[Message] priority=LOW content=heartbeat\n</SYSTEM_MESSAGE>';
+    fs.writeFileSync(arch1, renderArchive([
+      msg('user', [{ type: 'text', text: peerOnly }, { type: 'text', text: ownerPart }]),
+      msg('assistant', [{ type: 'text', text: 'ok' }]),
+      msg('user', [{ type: 'text', text: closedPlusOwner }]),
+      msg('assistant', [{ type: 'text', text: 'ok' }]),
+    ], 0, 4).text);
+    fs.writeFileSync(arch2, renderArchive([
+      msg('user', [{ type: 'text', text: sysOnly }]),
+      msg('assistant', [{ type: 'text', text: 'ok' }]),
+    ], 0, 2).text);
+
+    const mergedBlock = {
+      header: 'H',
+      layout: 2,
+      attrs: { archive: arch1, turns: 'T0-T5' },
+      archives: [{ turns: 'T0-T3', path: arch1 }, { turns: 'T4-T5', path: arch2 }],
+      recompacted: 0,
+      items: [
+        { kind: 'user', n: 1, text: peerOnly },
+        { kind: 'user', n: 2, text: mixedFused },
+        { kind: 'user', n: 3, text: closedPlusOwner },
+        { kind: 'user', n: 4, text: sysOnly },
+        { kind: 'user', n: 5, text: ownerPart },
+        // Work summaries referencing dropped #1 and #4
+        { kind: 'work-summary', first: 1, last: 5, text: 'Span across 1..5.' },
+        { kind: 'work-summary', after: 4, text: 'Work after 4.' },
+      ],
+    };
+
+    const res = dropArchivedLegacyHarness({ blocks: [mergedBlock], archiveDir: dir });
+    assert.equal(res.stats.items, 2, 'only pure archived harness items (#1 from arch1 and #4 from arch2) removed');
+    const keptUsers = res.blocks[0].items.filter((it) => it.kind === 'user');
+    assert.deepEqual(keptUsers.map((it) => it.n), [2, 3, 5], 'mixed fused (#2), closed+owner (#3), and pure owner (#5) preserved');
+    // Work-summary placement repaired (M3): first=1..last=5 -> first=2..last=5; after=4 -> after=3
+    const workItems = res.blocks[0].items.filter((it) => it.kind === 'work-summary');
+    assert.deepEqual({ first: workItems[0].first, last: workItems[0].last }, { first: 2, last: 5 });
+    assert.equal(workItems[1].after, 3);
+    assert.doesNotThrow(() => renderStack(res.blocks));
+
+    // Throwing and malformed cleanup hooks are survived safely by Trigger.runOnce()
+    const pad = 'x'.repeat(20_000);
+    const msgs = [
+      msg('user', [{ type: 'text', text: 'open' }]),
+      msg('assistant', [{ type: 'text', text: 'ok' }]),
+      ...Array.from({ length: 12 }, (_, i) => [
+        msg('user', [{ type: 'text', text: `q${i}` }]),
+        msg('assistant', [{ type: 'text', text: `a${i}${pad}` }]),
+      ]).flat(),
+      msg('user', [{ type: 'text', text: 'tail' }]),
+    ];
+    for (const badCleanup of [() => { throw new Error('boom'); }, () => ({ blocks: [] })]) {
+      const trigLogs = [];
+      const tr = new Trigger({
+        store: new RuleStore(path.join(dir, `store-${Math.random().toString(16).slice(2)}`), () => {}),
+        trigger: 10,
+        fraction: 0.5,
+        hardCap: 1e9,
+        retryMs: 0,
+        archiveDir: dir,
+        render: renderStack,
+        cleanup: badCleanup,
+        log: (m) => trigLogs.push(m),
+        compact: async () => {
+          const b = [{ header: 'H', layout: 2, attrs: { archive: arch1, turns: 'T0-T3' }, recompacted: 0, items: [{ kind: 'user', n: 1, text: peerOnly }, { kind: 'work-summary', first: 1, last: 1, text: 'Did.' }] }];
+          return { blocks: b, summary: renderStack(b) };
+        },
+      });
+      const body = { tools: [{ name: 'Read' }], messages: msgs };
+      tr.onRequest('sess-bad-cleanup', body);
+      const r = await tr.onUsage('sess-bad-cleanup', { input_tokens: 1e6 }, body);
+      assert.ok(r, 'compaction still publishes when cleanup throws or returns malformed blocks');
+      assert.equal(r.blocks[0].items[0].text, peerOnly, 'blocks kept untouched on cleanup failure');
+      assert.ok(trigLogs.some((l) => /ALARM \[compact\] sess-bad-cleanup: legacy harness cleanup failed/.test(l)), trigLogs.join('\n'));
+    }
+
+    // Exact byte-equality assertion for 20-round compactionHeader()
+    const t20 = Array.from({ length: 20 }, (_, i) => new Date(Date.UTC(2026, 11, 1, 0, i)).toISOString());
+    const expectedList20 = t20.map((iso) => {
+      const tash = new Date(new Date(iso).getTime() + 5 * 3600_000).toISOString().replace('T', ' ').slice(0, 16);
+      return `${tash} Tashkent (${iso.slice(0, 16)}Z)`;
+    }).join('; ');
+    assert.equal(
+      compactionHeader(t20),
+      `<compaction-info rounds="20" last="${t20[19]}">\n`
+      + `This conversation has been compacted 20 times by the context proxy: ${expectedList20}. `
+      + 'The compacted history below replaces the earlier part of the conversation; everything after it is verbatim.\n'
+      + '</compaction-info>',
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('H3: refreshed prev.skills v2 is not overwritten by stale v1 skill item in historical blocks when disk file disappears', { skip: POSIX }, async () => {
+  const dir = tmpDir();
+  try {
+    const skFile = path.join(dir, 'ws/.claude/skills/ops-check/SKILL.md');
+    fs.mkdirSync(path.dirname(skFile), { recursive: true });
+    fs.writeFileSync(skFile, '# Ops Check v1\nInitial rules.\n');
+    const v1Text = `Base directory for this skill: ${path.dirname(skFile)}\n\n# Ops Check v1\nInitial rules.`;
+
+    const pad = 'x'.repeat(20_000);
+    const mkBody = (k) => ({
+      metadata: { user_id: JSON.stringify({ session_id: '88888888-0000-4000-8000-000000000001' }) },
+      tools: [{ name: 'Read' }],
+      messages: [
+        msg('user', [{ type: 'text', text: 'open' }]),
+        msg('assistant', [{ type: 'text', text: 'ok' }]),
+        ...Array.from({ length: k }, (_, i) => [
+          msg('user', [{ type: 'text', text: `q${i}` }]),
+          msg('assistant', [{ type: 'text', text: `a${i}${pad}` }]),
+        ]).flat(),
+        msg('user', [{ type: 'text', text: 'tail' }]),
+      ],
+    });
+
+    let round = 0;
+    const tr = new Trigger({
+      store: new RuleStore(path.join(dir, 'store'), () => {}),
+      trigger: 10,
+      fraction: 0.5,
+      hardCap: 1e9,
+      retryMs: 0,
+      readRoots: [dir],
+      render: renderStack,
+      log: () => {},
+      compact: async () => {
+        round++;
+        const items = round === 1
+          ? [{ kind: 'skill', name: 'ops-check', text: v1Text }, { kind: 'work-summary', text: 'Round 1.' }]
+          : [{ kind: 'work-summary', text: `Round ${round}.` }];
+        const blocks = [{ header: 'H', layout: 2, attrs: {}, recompacted: 0, items }];
+        return { blocks, summary: renderStack(blocks) };
+      },
+    });
+
+    const key = '88888888-0000-4000-8000-000000000001-aaaaaaaaaa';
+    const b1 = mkBody(6);
+    tr.onRequest(key, b1);
+    const r1 = await tr.onUsage(key, { cache_read_input_tokens: 1e6 }, b1);
+    assert.ok(r1.skills?.[0]?.text.includes('Ops Check v1'));
+    assert.ok(r1.blocks[0].items.some((it) => it.kind === 'skill' && it.text.includes('Ops Check v1')), 'historical block holds v1');
+
+    // Update SKILL.md to v2 -> round 2 refreshes rule.skills to v2 (historical block 0 still carries v1)
+    fs.writeFileSync(skFile, '# Ops Check v2\nUpdated rules.\n');
+    const b2 = mkBody(14);
+    tr.onRequest(key, b2);
+    const r2 = await tr.onUsage(key, { cache_read_input_tokens: 2e6 }, b2);
+    assert.ok(r2.skills?.[0]?.text.includes('Ops Check v2'), 'round 2 refreshed to v2');
+
+    // Now delete SKILL.md on disk -> round 3 must keep v2 from prev.skills and NOT revert to historical block 0 v1!
+    fs.rmSync(skFile);
+    const b3 = mkBody(28);
+    tr.onRequest(key, b3);
+    const r3 = await tr.onUsage(key, { cache_read_input_tokens: 3e6 }, b3);
+    assert.ok(r3.skills?.[0]?.text.includes('Ops Check v2'), 'v2 retained when disk file disappears; stale historical block v1 did not overwrite it');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M1 & M2: inline literal <system-reminder> examples stay ambiguous without sha; nested reminders strip cleanly; multi-block blank-line sha recovers unambiguously', () => {
+  const dir = tmpDir();
+  try {
+    // M1 negative control: two distinct messages with inline literal <system-reminder> examples (no newline)
+    const litA = `Use this exact example in the docs. ${'Include the full tag verbatim when testing: '.repeat(12)}<system-reminder>alpha</system-reminder>`;
+    const litB = `Use this exact example in the docs. ${'Include the full tag verbatim when testing: '.repeat(12)}<system-reminder>beta</system-reminder>`;
+    const litArchive = renderArchive([
+      msg('user', [{ type: 'text', text: litA }]),
+      msg('assistant', [{ type: 'text', text: 'ok' }]),
+      msg('user', [{ type: 'text', text: litB }]),
+      msg('assistant', [{ type: 'text', text: 'ok' }]),
+    ], 0, 4).text;
+    const litPath = path.join(dir, 'lit.md');
+    fs.writeFileSync(litPath, litArchive);
+    const litFolded = foldBlock3({
+      header: 'H',
+      layout: 2,
+      attrs: { archive: litPath, turns: 'T0-T3' },
+      recompacted: 0,
+      items: [
+        { kind: 'user', n: 1, text: litA },
+        { kind: 'work-summary', first: 1, last: 1, text: LONG_NOTE },
+      ],
+    });
+    const litPtr = ownerPointers({ blocks: [litFolded], keepNewest: 0, readFile: (p) => fs.readFileSync(p, 'utf8') }).blocks[0].items[0];
+    assert.equal(litPtr.pointer, true);
+    const { sha: _dropLitSha, ...litLegacyPtr } = litPtr;
+    const rLitLegacy = recoverPointers(litArchive, [litLegacyPtr]);
+    assert.deepEqual(rLitLegacy.missing, ['#1 (ambiguous)'], 'inline literal <system-reminder> examples must remain ambiguous without sha');
+    const rLitSha = recoverPointers(litArchive, [litPtr]);
+    assert.deepEqual(rLitSha.missing, []);
+    assert.equal(rLitSha.texts.get(litPtr), litA);
+
+    // M1 nested trailing <system-reminder> tags
+    const nestedOwner = `Keep the staging cluster frozen during release. ${'Wait for explicit sign-off before unfreezing any deployment pipeline. '.repeat(5)}`;
+    const nestedRem = '<system-reminder>\nOuter note <system-reminder>inner example</system-reminder> trailing note\n</system-reminder>';
+    const nestedArchive = renderArchive([
+      msg('user', [{ type: 'text', text: nestedOwner }, { type: 'text', text: nestedRem }]),
+      msg('assistant', [{ type: 'text', text: 'ok' }]),
+    ], 0, 2).text;
+    const nestedPath = path.join(dir, 'nested.md');
+    fs.writeFileSync(nestedPath, nestedArchive);
+    const nestedFolded = foldBlock3({
+      header: 'H',
+      layout: 2,
+      attrs: { archive: nestedPath, turns: 'T0-T1' },
+      recompacted: 0,
+      items: [
+        { kind: 'user', n: 1, text: nestedOwner },
+        { kind: 'work-summary', first: 1, last: 1, text: LONG_NOTE },
+      ],
+    });
+    const nestedPtr = ownerPointers({ blocks: [nestedFolded], keepNewest: 0, readFile: (p) => fs.readFileSync(p, 'utf8') }).blocks[0].items[0];
+    const { sha: _dropNestedSha, ...nestedLegacyPtr } = nestedPtr;
+    const rNested = recoverPointers(nestedArchive, [nestedLegacyPtr]);
+    assert.deepEqual(rNested.missing, []);
+    assert.equal(rNested.texts.get(nestedLegacyPtr), nestedOwner.trim());
+
+    // M2: multi-block owner message with blank lines stored as A\n\nB\nC while archive joins blocks as A\n\nB\n\nC
+    const partA = `First paragraph of the multi-block instruction. ${'Keep every detail aligned with the release checklist. '.repeat(10)}`;
+    const partB = 'Second block paragraph B.';
+    const partC = 'Third block paragraph C.';
+    const storedJoined = `${partA}\n\n${partB}\n${partC}`;
+    const multiArchive = renderArchive([
+      msg('user', [{ type: 'text', text: `${partA}\n\n${partB}` }, { type: 'text', text: partC }]),
+      msg('assistant', [{ type: 'text', text: 'ok' }]),
+    ], 0, 2).text;
+    const multiPath = path.join(dir, 'multi.md');
+    fs.writeFileSync(multiPath, multiArchive);
+    const multiFolded = foldBlock3({
+      header: 'H',
+      layout: 2,
+      attrs: { archive: multiPath, turns: 'T0-T1' },
+      recompacted: 0,
+      items: [
+        { kind: 'user', n: 1, text: storedJoined },
+        { kind: 'work-summary', first: 1, last: 1, text: LONG_NOTE },
+      ],
+    });
+    const multiPtr = ownerPointers({ blocks: [multiFolded], keepNewest: 0, readFile: (p) => fs.readFileSync(p, 'utf8') }).blocks[0].items[0];
+    assert.equal(multiPtr.pointer, true);
+    const rMulti = recoverPointers(multiArchive, [multiPtr]);
+    assert.deepEqual(rMulti.missing, [], 'multi-block blank-line sha recovers unambiguously');
+    assert.equal(rMulti.texts.get(multiPtr), `${partA}\n\n${partB}\n\n${partC}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M6 & L1: refreshCarriedSkills rejects non-skill symlink alias, strips CRLF frontmatter, and keeps carried copy on frontmatter-only EOF file', { skip: POSIX }, () => {
+  const dir = tmpDir();
+  try {
+    const w = (rel, text) => {
+      const p = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, text);
+      return p;
+    };
+
+    // M6: non-skill symlinked directory pointing to a valid .claude/skills/<name> directory -> rejected by SKILL_FILE.test(p)
+    const realSkill = w('ws/.claude/skills/real-ops/SKILL.md', '# Real Ops v2\nUpdated.\n');
+    const aliasDir = path.join(dir, 'ws/not-a-skill-dir');
+    fs.symlinkSync(path.dirname(realSkill), aliasDir);
+    const carriedAlias = { name: 'real-ops', text: `Base directory for this skill: ${aliasDir}\n\n# Real Ops v1` };
+
+    // L1a: CRLF frontmatter stripped cleanly
+    const crlfSkill = w('ws/.claude/skills/crlf-ops/SKILL.md', '---\r\nname: crlf-ops\r\n---\r\n\r\n# CRLF Ops v2\r\nBody.\r\n');
+    const carriedCrlf = { name: 'crlf-ops', text: `Base directory for this skill: ${path.dirname(crlfSkill)}\n\n# CRLF Ops v1` };
+
+    // L1b: frontmatter-only file with EOF (no body after closing ---) -> keeps carried copy intact
+    const fmOnlySkill = w('ws/.claude/skills/fm-only/SKILL.md', '---\nname: fm-only\n---');
+    const carriedFmOnly = { name: 'fm-only', text: `Base directory for this skill: ${path.dirname(fmOnlySkill)}\n\n# FM Only v1` };
+
+    const out = refreshCarriedSkills([carriedAlias, carriedCrlf, carriedFmOnly], [dir]);
+    assert.equal(out[0], carriedAlias, 'M6: non-skill symlink directory alias rejected before resolving realpath');
+    assert.ok(out[1].text.includes('# CRLF Ops v2') && !out[1].text.includes('name: crlf-ops'), 'L1: CRLF frontmatter stripped');
+    assert.equal(out[2], carriedFmOnly, 'L1: frontmatter-only EOF file keeps carried copy intact');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

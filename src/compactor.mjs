@@ -2536,6 +2536,29 @@ const isBlock3 = (b) => b?.layout === 2 && typeof b.attrs?.archive === 'string';
 // (superseded copies included: the latest stays replayed) is dropped. The work items placed by its number are placed by
 // the preserved messages that remain, so no attribute names a number that is gone. Blocks with nothing to drop are
 // returned as they are (same object).
+function removeUserItemsAndRepair(b, gone) {
+  if (!gone.size) return b;
+  const left = b.items.filter((it) => (it?.kind === 'user' || it?.kind === 'channel') && Number.isInteger(it.n) && !(it.kind === 'user' && gone.has(it.n))).map((it) => it.n);
+  const before = (k) => left.filter((n) => n < k).pop();
+  const items = b.items.filter((it) => !(it?.kind === 'user' && gone.has(it.n))).map((it) => {
+    if (!WORK_KINDS.has(it?.kind)) return it;
+    const { first, last, after, ...rest } = it;
+    if (Number.isInteger(first)) {
+      if (!gone.has(first) && !gone.has(last)) return it;
+      const inside = left.filter((n) => n >= first && n <= last);
+      if (inside.length) return { ...rest, first: inside[0], last: inside[inside.length - 1] };
+      const a = before(first);
+      return a == null ? rest : { ...rest, after: a };
+    }
+    if (Number.isInteger(after) && gone.has(after)) {
+      const a = before(after);
+      return a == null ? rest : { ...rest, after: a };
+    }
+    return it;
+  });
+  return { ...b, items };
+}
+
 export function dropSkillCopies(blocks) {
   if (!Array.isArray(blocks)) return blocks;
   // each kept copy with the names it was kept under
@@ -2549,26 +2572,7 @@ export function dropSkillCopies(blocks) {
   return blocks.map((b) => {
     if (!isBlock3(b) || !Array.isArray(b.items)) return b;
     const gone = new Set(b.items.filter((it) => it?.kind === 'user' && Number.isInteger(it.n) && onlySkillCopies(it.text, kept)).map((it) => it.n));
-    if (!gone.size) return b;
-    const left = b.items.filter((it) => (it?.kind === 'user' || it?.kind === 'channel') && Number.isInteger(it.n) && !gone.has(it.n)).map((it) => it.n);
-    const before = (k) => left.filter((n) => n < k).pop();
-    const items = b.items.filter((it) => !(it?.kind === 'user' && gone.has(it.n))).map((it) => {
-      if (!WORK_KINDS.has(it?.kind)) return it;
-      const { first, last, after, ...rest } = it;
-      if (Number.isInteger(first)) {
-        if (!gone.has(first) && !gone.has(last)) return it;
-        const inside = left.filter((n) => n >= first && n <= last);
-        if (inside.length) return { ...rest, first: inside[0], last: inside[inside.length - 1] };
-        const a = before(first);
-        return a == null ? rest : { ...rest, after: a };
-      }
-      if (Number.isInteger(after) && gone.has(after)) {
-        const a = before(after);
-        return a == null ? rest : { ...rest, after: a };
-      }
-      return it;
-    });
-    return { ...b, items };
+    return removeUserItemsAndRepair(b, gone);
   });
 }
 
@@ -4246,33 +4250,86 @@ function archiveContainsText(archive, text, turnsCache = null, { allowNormalized
 
 const sha16 = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 16);
 
+const AGY_SYS_PREAMBLE = /^The following is a [ \t]*(?:\r?\n+)?<SYSTEM_MESSAGE> not actually sent by the user\.\s*/;
+function scanClosedXmlTag(text, p, tag) {
+  const openEnd = text.indexOf('>', p);
+  if (openEnd < 0) return -1;
+  const closeTag = `</${tag}>`;
+  let depth = 1, i = openEnd + 1;
+  while (depth > 0) {
+    const nextClose = text.indexOf(closeTag, i);
+    if (nextClose < 0) return -1;
+    const nextOpen = text.indexOf(`<${tag}`, i);
+    if (nextOpen >= 0 && nextOpen < nextClose && /[\s>]/.test(text[nextOpen + tag.length + 1] || '')) {
+      const gt = text.indexOf('>', nextOpen);
+      if (gt < 0 || gt > nextClose) return -1;
+      depth++;
+      i = gt + 1;
+    } else {
+      depth--;
+      i = nextClose + closeTag.length;
+    }
+  }
+  return i;
+}
+function isPureLegacyHarnessText(text) {
+  if (!isHarnessUserText(text)) return false;
+  let t = String(text ?? '').trimStart();
+  while (t) {
+    if (!isHarnessUserText(t)) return false;
+    const pre = AGY_SYS_PREAMBLE.exec(t);
+    if (pre) {
+      t = stripLeadingReminders(t.slice(pre[0].length));
+      continue;
+    }
+    const m = /^<(SYSTEM_MESSAGE|task-notification|teammate-message|CONTEXT_SUMMARY)(?=[\s>])/.exec(t);
+    if (m) {
+      const end = scanClosedXmlTag(t, 0, m[1]);
+      if (end < 0) return false;
+      t = stripLeadingReminders(t.slice(end));
+      continue;
+    }
+    return true;
+  }
+  return true;
+}
+
 // Remove misattributed legacy harness `kind: 'user'` items from archived layout-3 blocks only when a readable archive
-// of that block confirms the item's text is safely preserved on disk. Existing item numbers are never renumbered.
+// of that block confirms the exact (non-normalized) item text is safely preserved on disk. Existing item numbers are
+// never renumbered; work-summary placement (`first`/`last`/`after`) is repaired via removeUserItemsAndRepair().
 export function dropArchivedLegacyHarness({ blocks, archiveDir, readFile = archiveReader(archiveDir), log } = {}) {
   const say = typeof log === 'function' ? log : () => {};
   validateBlocks(blocks);
-  const files = new Map();
-  const turnsCache = new Map();
-  const read = (p) => { if (!files.has(p)) files.set(p, typeof p === 'string' && path.isAbsolute(p) ? readFile(p) : null); return files.get(p); };
-  const isCandidate = (it) => it.kind === 'user' && it.pointer !== true && isHarnessUserText(it.text);
+  const isCandidate = (it) => it.kind === 'user' && it.pointer !== true && Number.isInteger(it.n) && isPureLegacyHarnessText(it.text);
   const cur = blocks.slice();
   let removedItems = 0, touchedBlocks = 0;
   for (let i = 0; i < cur.length; i++) {
     const b = cur[i];
-    if (!isBlock3(b) || !b.items.some(isCandidate)) continue;
-    const paths = archivesOf(b).map((a) => a?.path).filter((p) => typeof p === 'string');
+    if (!isBlock3(b)) continue;
+    const candidates = b.items.filter(isCandidate);
+    if (!candidates.length) continue;
+    const paths = archivesOf(b).map((a) => a?.path).filter((p) => typeof p === 'string' && path.isAbsolute(p));
     if (!paths.length) continue;
-    const texts = paths.map(read).filter((t) => typeof t === 'string');
-    if (!texts.length) continue;
-    let dropped = 0;
-    const items = b.items.filter((it) => {
-      if (!isCandidate(it)) return true;
-      if (texts.some((txt) => archiveContainsText(txt, it.text, turnsCache))) { dropped++; return false; }
-      return true;
-    });
-    if (!dropped) continue;
-    cur[i] = { ...b, items };
-    removedItems += dropped;
+    const pending = new Set(candidates);
+    const gone = new Set();
+    // Read archives incrementally per block, stopping once all candidates are confirmed so large archive
+    // strings are never accumulated across blocks in memory.
+    for (const p of paths) {
+      if (!pending.size) break;
+      const txt = readFile(p);
+      if (typeof txt !== 'string') continue;
+      const turnsCache = new Map();
+      for (const it of [...pending]) {
+        if (archiveContainsText(txt, it.text, turnsCache, { allowNormalized: false })) {
+          gone.add(it.n);
+          pending.delete(it);
+        }
+      }
+    }
+    if (!gone.size) continue;
+    const next = removeUserItemsAndRepair(b, gone);
+    cur[i] = next;
+    removedItems += b.items.length - next.items.length;
     touchedBlocks++;
   }
   if (!removedItems) return { blocks, stats: { items: 0, blocks: 0 } };
@@ -4328,7 +4385,7 @@ export function ownerPointers({ blocks, keepNewest = 3, ownerMatch = null, readF
       // one line, whatever a path or a message holds (U+2028/2029 included; r1 #8)
       if (!isOneLine(line) || !shorter(it, line)) return it;
       n++;
-      return { ...it, text: line, pointer: true, sha: sha16(it.text.trim()) };
+      return { ...it, text: line, pointer: true, sha: sha16(collapseBlankRuns(it.text.trim())) };
     });
     if (missing.length || unconfirmed.length || unnamed.length) {
       say(`owner pointers: block ${i} (${path.basename(b.attrs.archive)}) keeps ${missing.length + unconfirmed.length + unnamed.length} message(s) word for word: ${
@@ -4529,17 +4586,31 @@ function archivedTyped(body, wanted, work, spans = []) {
   return out;
 }
 
-// Strip one or more trailing `<system-reminder>...</system-reminder>` blocks from the end of `s` without touching
-// earlier reminder tags or any content before them.
+// Strip one or more balanced trailing `<system-reminder>...</system-reminder>` blocks from the end of `s`
+// without touching earlier reminder tags or any content before them.
 function stripTrailingReminders(s) {
   let out = String(s ?? '').trim();
   const close = '</system-reminder>';
   const open = '<system-reminder>';
   while (out.endsWith(close)) {
-    const start = out.lastIndexOf(open);
-    if (start < 0) break;
-    if (out.indexOf(close, start) !== out.length - close.length) break;
-    out = out.slice(0, start).trimEnd();
+    let depth = 1;
+    let pos = out.length - close.length;
+    let matchedStart = -1;
+    while (depth > 0 && pos > 0) {
+      const prevOpen = out.lastIndexOf(open, pos - 1);
+      const prevClose = out.lastIndexOf(close, pos - 1);
+      if (prevOpen < 0) break;
+      if (prevClose > prevOpen) {
+        depth++;
+        pos = prevClose;
+      } else {
+        depth--;
+        pos = prevOpen;
+        if (depth === 0) matchedStart = prevOpen;
+      }
+    }
+    if (matchedStart < 0) break;
+    out = out.slice(0, matchedStart).trimEnd();
   }
   return out;
 }
@@ -4631,12 +4702,12 @@ export function recoverPointers(archiveText, items, hash = null) {
       else missing.push(`${ref(it)} (search not complete)`);
       continue;
     }
-    // Disambiguate candidates that differ only by trailing `<system-reminder>...</system-reminder>` blocks (e.g.
-    // pre-existing sha-less AGY pointers whose archive turn ends with a local-time system reminder).
+    // Disambiguate candidates that differ only by newline-separated trailing `<system-reminder>...</system-reminder>`
+    // blocks (e.g. pre-existing sha-less AGY pointers whose archive turn ends with a local-time system reminder).
     const stripped = new Set([...one].map(stripTrailingReminders));
     if (stripped.size === 1) {
       const [clean] = stripped;
-      if (clean) {
+      if (clean && one.has(clean) && [...one].every((c) => c === clean || (c.startsWith(clean) && /^[ \t]*\r?\n/.test(c.slice(clean.length))))) {
         if (!typedUnsure && !candidates.some((x) => work.capped.has(x))) texts.set(it, clean);
         else missing.push(`${ref(it)} (search not complete)`);
         continue;
