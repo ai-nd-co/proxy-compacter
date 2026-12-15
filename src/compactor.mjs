@@ -4289,6 +4289,7 @@ function isPureLegacyHarnessText(text) {
       t = stripLeadingReminders(t.slice(end));
       continue;
     }
+    if (/(?:\r?\n)\[(?:Owner follow-up |Message from (?!hub agent ")|call\] )/.test(t)) return false;
     return true;
   }
   return true;

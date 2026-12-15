@@ -1021,7 +1021,7 @@ const secretSkillPath = (p) => secretPath(String(p).replace(new RegExp(String.ra
 const SKILL_IN_BASH = /(?:^|[\n;])\s*(?:cd\s+[^\s;&|]+\s*&&\s*)?(?:cat|sed|head|tail|less|more|bat|grep)\b([^\n;&|]*)/g;
 // every skill file among one reader's operands
 const SKILL_OPERAND = new RegExp(String.raw`(?:^|\s)(['"]?)((?:\/|~)[^\s'"` + '`' + String.raw`;&|<>()]*${SKILL_DIR_SEG}\/[^/\s'"` + '`' + String.raw`;&|<>()]+\/SKILL\.md)\1(?=$|\s)`, 'g');
-const stripSkillFrontmatter = (body) => body.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n+|$)/, '');
+const stripSkillFrontmatter = (body) => body.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n+|\r?$)/, '');
 const blockSkills = (list) => (Array.isArray(list) ? list : [])
   .flatMap((b) => (b?.items || []).filter((it) => it?.kind === 'skill').map((it) => ({ name: validSkillName(it.name) ? it.name : null, text: it.text })));
 
@@ -1366,6 +1366,9 @@ function attachmentsExceedBytes(attachments, limit) {
 }
 
 const setHidden = (obj, key, value) => Object.defineProperty(obj, key, { value, writable: true, configurable: true, enumerable: false });
+const compareRuleRank = (a, b) => (b.prefixLen - a.prefixLen)
+  || ((Date.parse(b.made?.at || '') || 0) - (Date.parse(a.made?.at || '') || 0))
+  || (a._file < b._file ? 1 : a._file > b._file ? -1 : 0);
 
 export class RuleStore {
   constructor(dir, log = console.error, { keepHydrated = KEEP_HYDRATED_RULES, dehydrateBytes = DEHYDRATE_ATTACHMENTS_BYTES } = {}) {
@@ -1386,9 +1389,7 @@ export class RuleStore {
   dehydrateSession(session, protect = null) {
     const list = this.cache.get(session);
     if (!Array.isArray(list) || !list.length) return;
-    const ranked = [...list].sort((a, b) => (b.prefixLen - a.prefixLen)
-      || ((Date.parse(b.made?.at || '') || 0) - (Date.parse(a.made?.at || '') || 0))
-      || (a._file < b._file ? 1 : a._file > b._file ? -1 : 0));
+    const ranked = [...list].sort(compareRuleRank);
     const keep = new Set(ranked.slice(0, this.keepHydrated));
     if (protect) keep.add(protect.alignedFrom || protect);
     for (const r of list) {
@@ -1428,9 +1429,7 @@ export class RuleStore {
       const files = fs.existsSync(d)
         ? fs.readdirSync(d).filter((x) => x.endsWith('.json')).sort((a, b) => (prefixLenFromName(b) - prefixLenFromName(a)) || (a < b ? 1 : a > b ? -1 : 0))
         : [];
-      let hydrated = 0;
-      let cutoffLen = null;
-      let hasCutoffTie = false;
+      const top = [];
       for (const f of files) {
         const file = path.join(d, f);
         try {
@@ -1457,12 +1456,13 @@ export class RuleStore {
           const rule = { ...r, ...(resume ? { resume } : {}), ...(resume2 ? { resume2 } : {}), _file: file, _sigs: sigs, _journalBroken: broken };
           setHidden(rule, '_sigFile', sigFile);
           setHidden(rule, '_dehydrated', false);
-          if (hydrated < this.keepHydrated) {
-            hydrated++;
-            if (hydrated === this.keepHydrated) cutoffLen = rule.prefixLen;
-          } else if (cutoffLen !== null && rule.prefixLen === cutoffLen) {
-            // Keep prefixLen ties at the hydration cutoff temporarily so dehydrateSession() ranks them by made.at
-            hasCutoffTie = true;
+          if (this.keepHydrated > 0) {
+            top.push(rule);
+            top.sort(compareRuleRank);
+            if (top.length > this.keepHydrated) {
+              const dropped = top.pop();
+              if (attachmentsExceedBytes(dropped.attachments, this.dehydrateBytes)) this.dehydrate(dropped);
+            }
           } else if (attachmentsExceedBytes(rule.attachments, this.dehydrateBytes)) {
             this.dehydrate(rule);
           }
@@ -1484,7 +1484,6 @@ export class RuleStore {
         fs.writeFileSync(path.join(d, 'SUBSTITUTED'), '', { mode: 0o600 });
       }
       this.cache.set(session, list);
-      if (hasCutoffTie) this.dehydrateSession(session);
     }
     return this.cache.get(session);
   }

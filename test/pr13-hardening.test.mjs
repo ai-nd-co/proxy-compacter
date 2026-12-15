@@ -1338,3 +1338,79 @@ test('M6 & L1: refreshCarriedSkills rejects non-skill symlink alias, strips CRLF
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('R2 polish: cold-load equal-prefixLen heap bound, mixed watcher+owner-delivery prose guard, and CRLF frontmatter-only EOF', () => {
+  const dir = tmpDir();
+  try {
+    // 1) Cold-load with 4 equal-prefixLen heavy rules and keepHydrated=2 leaves only the newest 2 (by made.at) hydrated
+    const heavy = [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'Z'.repeat(400) } }];
+    const store1 = new RuleStore(path.join(dir, 'store-ties'), () => {}, { keepHydrated: 2, dehydrateBytes: 128 });
+    const session = 'sess-equal-len-0123456789';
+    const times = [
+      '2026-12-10T01:00:00.000Z',
+      '2026-12-10T04:00:00.000Z',
+      '2026-12-10T02:00:00.000Z',
+      '2026-12-10T03:00:00.000Z',
+    ];
+    for (let i = 0; i < times.length; i++) {
+      const m = [
+        msg('user', [{ type: 'text', text: 'open' }]),
+        msg('assistant', [{ type: 'text', text: `branch-${i}` }]),
+        msg('user', [{ type: 'text', text: `u-${i}` }]),
+        msg('assistant', [{ type: 'text', text: `a-${i}` }]),
+        msg('user', [{ type: 'text', text: 'tail' }]),
+      ];
+      store1.publish(session, {
+        keepHead: 1,
+        prefixLen: 4,
+        prefixHash: resume2PrefixHash(m, 4, 1),
+        prefixCanon: RESUME2_CANON,
+        media: resumeMediaDigests(m, 1, 4),
+        summary: `tie-${i}`,
+        attachments: heavy,
+        toolRefs: [],
+        toolAdds: [],
+        made: { at: times[i], atTokens: 1000, messages: 5, base: 1, spanTokensEst: 100, boundary: 'user', ms: 5 },
+      });
+    }
+    const store2 = new RuleStore(path.join(dir, 'store-ties'), () => {}, { keepHydrated: 2, dehydrateBytes: 128 });
+    const loaded = store2.rules(session);
+    assert.equal(loaded.length, 4);
+    const hydratedSummaries = loaded.filter((r) => !r._dehydrated).map((r) => r.summary).sort();
+    assert.deepEqual(hydratedSummaries, ['tie-1', 'tie-3'], 'only the newest 2 equal-prefixLen rules by made.at stay hydrated');
+    assert.equal(loaded.filter((r) => r._dehydrated).every((r) => r.attachments.length === 0), true);
+
+    // 2) Exact-match mixed prose `[Watcher event from ...]\n[Owner follow-up ...]\nDo not deploy` is preserved
+    const mixedWatcherOwner = '[Watcher event from "ci"]: build failed\n[Owner follow-up (msg 9)]:\nDo not deploy';
+    const archPath = path.join(dir, '000001-000003-333333333333.md');
+    fs.writeFileSync(archPath, renderArchive([
+      msg('user', [{ type: 'text', text: mixedWatcherOwner }]),
+      msg('assistant', [{ type: 'text', text: 'ok' }]),
+    ], 0, 2).text);
+    const blk = {
+      header: 'H',
+      layout: 2,
+      attrs: { archive: archPath, turns: 'T0-T1' },
+      recompacted: 0,
+      items: [
+        { kind: 'user', n: 1, text: mixedWatcherOwner },
+        { kind: 'work-summary', first: 1, last: 1, text: 'Noted.' },
+      ],
+    };
+    const res = dropArchivedLegacyHarness({ blocks: [blk], archiveDir: dir });
+    assert.equal(res.stats.items, 0, 'mixed watcher + owner follow-up prose must never be dropped');
+    assert.equal(res.blocks[0].items[0].text, mixedWatcherOwner);
+
+    // 3) Frontmatter-only SKILL.md ending in ---\r\n keeps carried skill intact
+    if (process.platform !== 'win32') {
+      const crlfFmOnly = path.join(dir, 'ws/.claude/skills/crlf-fm-only/SKILL.md');
+      fs.mkdirSync(path.dirname(crlfFmOnly), { recursive: true });
+      fs.writeFileSync(crlfFmOnly, '---\r\nname: crlf-fm-only\r\n---\r\n');
+      const carried = { name: 'crlf-fm-only', text: `Base directory for this skill: ${path.dirname(crlfFmOnly)}\n\n# Carried v1` };
+      const refreshed = refreshCarriedSkills([carried], [dir]);
+      assert.equal(refreshed[0], carried, 'CRLF frontmatter-only SKILL.md ending in ---\\r\\n keeps carried skill intact');
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
