@@ -620,3 +620,52 @@ test('open items: a promise, a question with its owner and a merge gate reach th
   assert.equal(r2.blocks[0].items.some((it) => Array.isArray(it.open)), false, 'the older block\'s list is superseded');
   assert.match(log, /open items: 2 open \(2 carried, 0 of them updated, 1 closed, 0 new\)/);
 });
+
+test('signatures kept by a request the API dropped thinking for are no longer trusted: the next request strips them', async (t) => {
+  const seen = [];
+  const SIG = 'SIGNED-BEFORE-RESUME-' + 'r'.repeat(40);
+  const upstream = http.createServer((req, res) => {
+    let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
+      seen.push(JSON.parse(b));
+      const k = seen.length;
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const start = { type: 'message_start', message: { usage: { input_tokens: 5 },
+        // the 2nd request still carries the thinking signed before the "resume": the API drops it
+        ...(k === 2 ? { input_transformations: [{ type: 'thinking_dropped', path: 'messages.9.content.0', reason: 'prefix_binding_mismatch' }] } : {}) } };
+      res.end([
+        `event: message_start\ndata: ${JSON.stringify(start)}\n\n`,
+        // only the 1st answer signs a thinking block (the one the API later refuses)
+        ...(k === 1 ? [
+          `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } })}\n\n`,
+          `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: SIG } })}\n\n`,
+          `event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n`] : []),
+        `event: message_stop\ndata: {"type":"message_stop"}\n\n`,
+      ].join(''));
+    });
+  });
+  const upPort = await listen(upstream);
+  const probe = http.createServer(); const proxyPort = await listen(probe); probe.close();
+  const store = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-e2e-'));
+  const proc = spawn(process.execPath, [path.join(here, '..', 'src', 'proxy.mjs')], {
+    env: { ...process.env, PORT: String(proxyPort), UPSTREAM: `http://127.0.0.1:${upPort}`, STORE_DIR: store,
+      COMPACTOR: path.join(here, 'fixtures', 'slow-compactor.mjs'), COMPACT_TEST_DELAY_MS: '10', COMPACT_HARD_CAP: '2000', COMPACT_TRIGGER: '1000000000' },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let log = ''; proc.stderr.on('data', (c) => (log += c));
+  t.after(() => { proc.kill(); upstream.close(); });
+  await until(() => log.includes('proxy on'));
+
+  const base = JSON.parse(bigBody());
+  base.thinking = { type: 'adaptive' };
+  base.system = [{ type: 'text', text: 'SYSTEM v1' }];
+  await post(proxyPort, JSON.stringify(base)); await sleep(100);          // compacted + substituted; SIG recorded
+  const turn = (extra) => ({ ...base, messages: [...base.messages, { role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: SIG }, { type: 'text', text: 'ok' }] }, ...extra] });
+  const has = (body) => JSON.stringify(body.messages).includes(SIG);
+  await post(proxyPort, JSON.stringify(turn([{ role: 'user', content: [{ type: 'text', text: 'continue' }] }]))); await sleep(100);
+  assert.ok(has(seen[1]), 'baseline: the signed thinking is kept while trusted');
+  assert.match(log, /ALARM #\d+: thinking binding mismatch \(thinking_dropped\) after substitution/);
+  assert.match(log, /note #\d+ \S+: the API dropped 1 thinking block\(s\) under rule prefixLen=\d+ hash=[0-9a-f]{12}; the 1 signature\(s\) this request kept are no longer trusted for it \(this process\)/);
+  await post(proxyPort, JSON.stringify(turn([{ role: 'user', content: [{ type: 'text', text: 'continue' }] }, { role: 'assistant', content: [{ type: 'text', text: 'ok2' }] }, { role: 'user', content: [{ type: 'text', text: 'again' }] }]))); await sleep(100);
+  assert.ok(!has(seen[2]), 'after the drop the same signature is stripped');
+  assert.equal((log.match(/thinking binding mismatch/g) || []).length, 1, 'no repeated ALARM once revoked');
+});
