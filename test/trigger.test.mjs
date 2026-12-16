@@ -426,6 +426,10 @@ test('summaryThinkingKeys: every block recorded under any summary of this Claude
   assert.deepEqual([...store.summaryThinkingKeys('sess-8-bbbbbbbbbb')], [], 'another session\'s blocks are not this one\'s');
   r1._journalBroken = true;
   assert.equal(store.summaryThinkingKeys('sess-7-bbbbbbbbbb'), null);
+  const partial = store.summaryThinkingKeys('sess-7-bbbbbbbbbb', { partial: true });   // what was recorded, marked frozen
+  assert.deepEqual([...partial], ['k'.repeat(32)]);
+  assert.equal(partial.frozen, true);
+  assert.equal(store.summaryThinkingKeys('sess-8-bbbbbbbbbb', { partial: true }).frozen, undefined, 'only the session with the frozen journal');
 });
 
 test('the rule-saved log line names the GLM model(s) that answered, when the compactor reports them', async () => {

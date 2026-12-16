@@ -171,6 +171,8 @@ function withBinding(body) {
   return false;
 }
 const notedNoRule = new Set();
+const notedStripAll = new Set(); // conversations already alarmed for stripping all thinking on the no-rule path
+const notedFrozen = new Set();   // conversations already noted for a frozen signature journal
 
 // Mid-conversation tool changes are replayed only for requests whose betas allow those blocks (Claude Code retries a
 // refused request without them, with the blocks gone).
@@ -187,14 +189,18 @@ function substitute(raw, parsed, session, betas, rule) {
       // The recorded set can be incomplete (a conversation that borrowed another's rule, a quarantined journal), so
       // keeping any thinking is safe only when the API will drop a block bound to another prefix instead of
       // rejecting the request. Without that net, strip it all as before.
-      const keys = store.summaryThinkingKeys(session);
-      const binding = keys ? withBinding(body) : false;
+      // A frozen journal (a crash cut a record) makes the record incomplete, the same as a borrowed rule: with the
+      // net, strip what is known and let the API drop the rest (live 2026-12-16: one frozen journal of an old rule
+      // made every new conversation of the session, e.g. each sub-agent, lose all its thinking and ALARM per request).
+      const keys = store.summaryThinkingKeys(session, { partial: true });
+      const binding = withBinding(body);
       const net = body.thinking?.block_binding?.prefix_mismatch_behavior === 'drop_block';
-      if (!keys || !net) {
-        console.error(`ALARM ${session}: substituted conversation with no matching rule${keys ? ' and no drop_block net for this thinking mode' : ' and a frozen signature journal'}; stripping thinking`);
+      if (!net) {
+        if (!notedStripAll.has(session)) { notedStripAll.add(session); console.error(`ALARM ${session}: substituted conversation with no matching rule and no drop_block net for this thinking mode; stripping thinking (alarmed once per conversation)`); }
         body.messages = stripAllThinking(body.messages);
         return { body: Buffer.from(JSON.stringify(body)), applied: 'stripped-no-rule', rule: null, binding };
       }
+      if (keys.frozen && !notedFrozen.has(session)) { notedFrozen.add(session); console.error(`note ${session}: a signature journal of this session is frozen, so the record of summary-bound thinking is incomplete; stripping what is recorded, drop_block as the net`); }
       const recorded = (b) => keys.has(thinkingKey(b));
       const n = body.messages.reduce((a, m) => a + (m.role === 'assistant' && Array.isArray(m.content) ? m.content.filter((b) => (b?.type === 'thinking' || b?.type === 'redacted_thinking') && recorded(b)).length : 0), 0);
       body.messages = stripThinkingWhere(body.messages, recorded);
