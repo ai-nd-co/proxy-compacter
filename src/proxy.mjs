@@ -164,7 +164,7 @@ const trigger = store && new Trigger({
 });
 
 let seq = 0;
-const notedDrops = new Map(); // session -> largest thinking-drop count seen on a request no rule was applied to
+const notedDrops = new Map(); // `${session}|${path}` -> largest thinking-drop count seen on a request no rule was applied to
 const appliedRules = new WeakSet();
 
 const BINDING_BETA = 'thinking-binding-controls-2026-08-01';
@@ -313,13 +313,20 @@ function usageTee(res, meta, onUsage, onThinking) {
     if (dropped && (meta.ruleApplied || meta.substitutionFailed)) {
       console.error(`ALARM #${meta.n}: thinking binding mismatch (${[...new Set(usageNumbers(usage).input_transformations || [])].join(', ')}) ${meta.substitutionFailed ? 'after a FAILED substitution' : 'after substitution'}`);
     } else if (dropped) {
-      const prev = notedDrops.get(meta.session);
+      // per conversation AND path, so an earlier note on one path does not hide a drop on another. A partial strip
+      // ('stripped-recorded:<n>') changed the prefix the kept blocks were signed under, so its first drop can be the
+      // proxy's doing: ALARM once there, note once elsewhere.
+      const kind = String(meta.applied || 'none').replace(/:\d+$/, '');
+      const key = `${meta.session}|${kind}`;
+      const prev = notedDrops.get(key);
       if (prev === undefined) {
         if (notedDrops.size >= 1000) notedDrops.delete(notedDrops.keys().next().value); // bounded; oldest evicted
-        notedDrops.set(meta.session, dropped);
-        console.error(`note #${meta.n} ${meta.session}: the API dropped ${dropped} thinking block(s); no rule was applied to this request${meta.applied ? ` (${meta.applied})` : ''}; noted once`);
+        notedDrops.set(key, dropped);
+        const what = `the API dropped ${dropped} thinking block(s); no rule was applied to this request${meta.applied ? ` (${meta.applied})` : ''}`;
+        if (kind === 'stripped-recorded') console.error(`ALARM #${meta.n} ${meta.session}: ${what}; after a partial strip, so possibly the proxy's doing; alarmed once`);
+        else console.error(`note #${meta.n} ${meta.session}: ${what}; noted once`);
       } else if (dropped > prev) {
-        notedDrops.set(meta.session, dropped);
+        notedDrops.set(key, dropped);
         if (meta.applied) console.error(`ALARM #${meta.n}: thinking drops grew from ${prev} to ${dropped} on a request no rule was applied to (${meta.applied}): thinking signed since is being dropped`);
       }
     }

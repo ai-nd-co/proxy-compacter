@@ -649,14 +649,14 @@ test('drops on a no-rule request of a session substituted before are noted once,
   const other = { ...base, messages: [{ role: 'user', content: [{ type: 'text', text: 'summary of an earlier conversation' }] },
     { role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: 'OLD-' + 'z'.repeat(40) }, { type: 'text', text: 'ok' }] },
     { role: 'user', content: [{ type: 'text', text: 'go on' }] }] };
-  for (let i = 0; i < 3; i++) await post(proxyPort, JSON.stringify(other));
+  for (let i = 0; i < 3; i++) assert.equal((await post(proxyPort, JSON.stringify(other))).status, 200);
   await until(() => /no rule was applied to this request \(unsubstituted\); noted once/.test(log));
   await sleep(100);
   assert.equal((log.match(/thinking binding mismatch/g) || []).length, before, 'no ALARM for drops on the no-rule path');
   assert.equal((log.match(/no rule was applied to this request \(unsubstituted\); noted once/g) || []).length, 1, 'noted once, not every turn');
   // a count that grows means thinking signed since is being dropped: alarmed once per growth, not per request
   drops = 3;
-  await post(proxyPort, JSON.stringify(other)); await post(proxyPort, JSON.stringify(other));
+  for (let i = 0; i < 2; i++) assert.equal((await post(proxyPort, JSON.stringify(other))).status, 200);
   await until(() => /ALARM #\d+: thinking drops grew from 2 to 3 on a request no rule was applied to \(unsubstituted\)/.test(log));
   await sleep(100);
   assert.equal((log.match(/thinking drops grew/g) || []).length, 1, 'one ALARM per growth');
