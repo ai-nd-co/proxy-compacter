@@ -296,13 +296,18 @@ function usageTee(res, meta, onUsage, onThinking) {
     // ALARM only when the drop can be the proxy's doing (a rule was applied to this request). Drops on an
     // unsubstituted request come from the client's own history (e.g. a --resume rebuilt system/tools, which
     // invalidates every earlier thinking block): noted once per conversation, not alarmed every turn.
+    // `applied` is also set on the no-rule path ('unsubstituted', 'stripped-recorded:<n>', 'stripped-no-rule'), which
+    // keeps the client's own thinking on purpose with drop_block as the net (e.g. thinking from before a --resume): drops
+    // there are that net working, not the proxy's doing (live 2026-12-16: an ALARM on every request of three resumed
+    // sessions). Only a request a rule was applied to (applied = its prefix hash) is alarmed.
     const dropped = Array.isArray(usage.input_transformations) ? usage.input_transformations.length : 0;
-    if (dropped && (meta.applied || meta.substitutionFailed)) {
+    const ruleApplied = typeof meta.applied === 'string' && /^[0-9a-f]{12}$/.test(meta.applied);
+    if (dropped && (ruleApplied || meta.substitutionFailed)) {
       console.error(`ALARM #${meta.n}: thinking binding mismatch (${[...new Set(usageNumbers(usage).input_transformations || [])].join(', ')}) ${meta.substitutionFailed ? 'after a FAILED substitution' : 'after substitution'}`);
     } else if (dropped && !notedDrops.has(meta.session)) {
       if (notedDrops.size >= 1000) notedDrops.delete(notedDrops.values().next().value); // bounded; oldest evicted
       notedDrops.add(meta.session);
-      console.error(`note #${meta.n} ${meta.session}: the API dropped ${dropped} thinking block(s); no substitution was applied to this request; noted once`);
+      console.error(`note #${meta.n} ${meta.session}: the API dropped ${dropped} thinking block(s); no rule was applied to this request${meta.applied ? ` (${meta.applied})` : ''}; noted once`);
     }
     // an error answer is logged by its status and error type only: its text can quote the request
     const error = res.statusCode >= 400 ? errorType(buf) : undefined;

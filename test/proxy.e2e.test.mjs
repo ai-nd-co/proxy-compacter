@@ -93,7 +93,7 @@ test('thinking-drop ALARM only after substitution; drops on unsubstituted reques
   const small = JSON.stringify({ ...JSON.parse(bigBody()), messages: JSON.parse(bigBody()).messages.slice(0, 5) });
   await post(proxyPort, small); await post(proxyPort, small);       // unsubstituted, upstream reports drops
   await sleep(100);
-  assert.equal((log.match(/no substitution was applied to this request; noted once/g) || []).length, 1, 'noted once, not every turn');
+  assert.equal((log.match(/no rule was applied to this request; noted once/g) || []).length, 1, 'noted once, not every turn');
   assert.ok(!log.includes('ALARM'), 'no ALARM for drops the proxy did not cause');
   await post(proxyPort, bigBody()); await sleep(100);                 // over the hard cap: compacted + substituted
   assert.match(log, /ALARM #\d+: thinking binding mismatch \(thinking_dropped\) after substitution/);
@@ -619,4 +619,38 @@ test('open items: a promise, a question with its owner and a merge gate reach th
   assert.deepEqual(listOf(r2).map((it) => it.open), [ITEMS.slice(0, 2)], 'the gate closed, the promise and the question kept word for word, one list only');
   assert.equal(r2.blocks[0].items.some((it) => Array.isArray(it.open)), false, 'the older block\'s list is superseded');
   assert.match(log, /open items: 2 open \(2 carried, 0 of them updated, 1 closed, 0 new\)/);
+});
+
+test('drops on a no-rule request of a session substituted before are noted once, not ALARMed per request', async (t) => {
+  const sse = (drops) => [
+    `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 5 }, input_transformations: Array.from({ length: drops }, (_, i) => ({ type: 'thinking_dropped', path: `messages.${i}.content.0`, reason: 'prefix_binding_mismatch' })) } })}\n\n`,
+    `event: message_stop\ndata: {"type":"message_stop"}\n\n`,
+  ].join('');
+  const upstream = http.createServer((req, res) => { req.resume(); req.on('end', () => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end(sse(2)); }); });
+  const upPort = await listen(upstream);
+  const probe = http.createServer(); const proxyPort = await listen(probe); probe.close();
+  const store = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-e2e-'));
+  const proc = spawn(process.execPath, [path.join(here, '..', 'src', 'proxy.mjs')], {
+    env: { ...process.env, PORT: String(proxyPort), UPSTREAM: `http://127.0.0.1:${upPort}`, STORE_DIR: store,
+      COMPACTOR: path.join(here, 'fixtures', 'slow-compactor.mjs'), COMPACT_TEST_DELAY_MS: '10', COMPACT_HARD_CAP: '2000', COMPACT_TRIGGER: '1000000000' },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let log = ''; proc.stderr.on('data', (c) => (log += c));
+  t.after(() => { proc.kill(); upstream.close(); });
+  await until(() => log.includes('proxy on'));
+  const base = JSON.parse(bigBody());
+  base.thinking = { type: 'adaptive' };
+  await post(proxyPort, JSON.stringify(base));                      // compacted + substituted: the session now has a rule
+  await until(() => /ALARM #\d+: thinking binding mismatch/.test(log)); // (the substituted request's drops are alarmed)
+  const before = (log.match(/thinking binding mismatch/g) || []).length;
+  // same session, a different first message (as after Claude Code's own compaction): no rule matches; the client's
+  // thinking is kept with drop_block as the net, and the API drops it on every request
+  const other = { ...base, messages: [{ role: 'user', content: [{ type: 'text', text: 'summary of an earlier conversation' }] },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: 'OLD-' + 'z'.repeat(40) }, { type: 'text', text: 'ok' }] },
+    { role: 'user', content: [{ type: 'text', text: 'go on' }] }] };
+  for (let i = 0; i < 3; i++) await post(proxyPort, JSON.stringify(other));
+  await until(() => /no rule was applied to this request \(unsubstituted\); noted once/.test(log));
+  await sleep(100);
+  assert.equal((log.match(/thinking binding mismatch/g) || []).length, before, 'no ALARM for drops on the no-rule path');
+  assert.equal((log.match(/no rule was applied to this request \(unsubstituted\); noted once/g) || []).length, 1, 'noted once, not every turn');
 });
