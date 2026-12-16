@@ -164,7 +164,7 @@ const trigger = store && new Trigger({
 });
 
 let seq = 0;
-const notedDrops = new Set();
+const notedDrops = new Map(); // `${session}|${path}` -> largest thinking-drop count seen on a request no rule was applied to
 const appliedRules = new WeakSet();
 
 const BINDING_BETA = 'thinking-binding-controls-2026-08-01';
@@ -303,13 +303,32 @@ function usageTee(res, meta, onUsage, onThinking) {
     // ALARM only when the drop can be the proxy's doing (a rule was applied to this request). Drops on an
     // unsubstituted request come from the client's own history (e.g. a --resume rebuilt system/tools, which
     // invalidates every earlier thinking block): noted once per conversation, not alarmed every turn.
+    // `applied` is also set on the no-rule path ('unsubstituted', 'stripped-recorded:<n>', 'stripped-no-rule'), which
+    // keeps the client's own thinking on purpose with drop_block as the net (e.g. thinking from before a --resume): drops
+    // there are that net working, not the proxy's doing (live 2026-12-16: an ALARM on every request of three resumed
+    // sessions). So only a request a rule was applied to (meta.ruleApplied) is alarmed per drop. On the no-rule path a
+    // resume drops a fixed set of older blocks: the count stays or shrinks. A count that GROWS there means thinking
+    // signed since is being dropped (e.g. an incomplete record of summary-bound signatures): alarmed once per growth.
     const dropped = Array.isArray(usage.input_transformations) ? usage.input_transformations.length : 0;
-    if (dropped && (meta.applied || meta.substitutionFailed)) {
+    if (dropped && (meta.ruleApplied || meta.substitutionFailed)) {
       console.error(`ALARM #${meta.n}: thinking binding mismatch (${[...new Set(usageNumbers(usage).input_transformations || [])].join(', ')}) ${meta.substitutionFailed ? 'after a FAILED substitution' : 'after substitution'}`);
-    } else if (dropped && !notedDrops.has(meta.session)) {
-      if (notedDrops.size >= 1000) notedDrops.delete(notedDrops.values().next().value); // bounded; oldest evicted
-      notedDrops.add(meta.session);
-      console.error(`note #${meta.n} ${meta.session}: the API dropped ${dropped} thinking block(s); no substitution was applied to this request; noted once`);
+    } else if (dropped) {
+      // per conversation AND path, so an earlier note on one path does not hide a drop on another. A partial strip
+      // ('stripped-recorded:<n>') changed the prefix the kept blocks were signed under, so its first drop can be the
+      // proxy's doing: ALARM once there, note once elsewhere.
+      const kind = String(meta.applied || 'none').replace(/:\d+$/, '');
+      const key = `${meta.session}|${kind}`;
+      const prev = notedDrops.get(key);
+      if (prev === undefined) {
+        if (notedDrops.size >= 1000) notedDrops.delete(notedDrops.keys().next().value); // bounded; oldest evicted
+        notedDrops.set(key, dropped);
+        const what = `the API dropped ${dropped} thinking block(s); no rule was applied to this request${meta.applied ? ` (${meta.applied})` : ''}`;
+        if (kind === 'stripped-recorded') console.error(`ALARM #${meta.n} ${meta.session}: ${what}; after a partial strip, so possibly the proxy's doing; alarmed once`);
+        else console.error(`note #${meta.n} ${meta.session}: ${what}; noted once`);
+      } else if (dropped > prev) {
+        notedDrops.set(key, dropped);
+        if (meta.applied) console.error(`ALARM #${meta.n}: thinking drops grew from ${prev} to ${dropped} on a request no rule was applied to (${meta.applied}): thinking signed since is being dropped`);
+      }
     }
     // an error answer is logged by its status and error type only: its text can quote the request
     const error = res.statusCode >= 400 ? errorType(buf) : undefined;
@@ -820,7 +839,7 @@ function handle(req, res, kind) {
         return;
       }
       res.writeHead(ur.statusCode, h);
-      if (isMsg && !isCount) usageTee(ur, { n, url: pathOnly(req.url), session, main, applied, substitutionFailed, bytes: body.length, t: new Date().toISOString() },
+      if (isMsg && !isCount) usageTee(ur, { n, url: pathOnly(req.url), session, main, applied, ruleApplied: Boolean(rule), substitutionFailed, bytes: body.length, t: new Date().toISOString() },
         // no new background compaction once stopping: the exit would cut it (the usage is still recorded for the next process)
         main && trigger ? (u) => {
           trigger.onUsage(session, u, parsed, fwdEst, ruleIdOf(rule), { requestAt, lastCompactionMs: rule?.made?.ms, start: !stopping });
