@@ -662,12 +662,12 @@ test('drops on a no-rule request of a session substituted before are noted once,
   assert.equal((log.match(/thinking drops grew/g) || []).length, 1, 'one ALARM per growth');
 });
 
-test('a frozen signature journal: a new conversation of the session keeps its own thinking (drop_block as the net), noted once, no ALARM per request', async (t) => {
+test('a frozen signature journal: a new conversation of the session strips only recorded summary thinking (drop_block + beta as the net); without the net all, alarmed once', async (t) => {
   const seen = [];
   const SIG = 'SIGNED-UNDER-SUMMARY-' + 's'.repeat(40);
   const upstream = http.createServer((req, res) => {
     let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
-      seen.push(JSON.parse(b));
+      seen.push({ body: JSON.parse(b), beta: req.headers['anthropic-beta'] || '' });
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.end([
         `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 5 } } })}\n\n`,
@@ -679,6 +679,7 @@ test('a frozen signature journal: a new conversation of the session keeps its ow
     });
   });
   const upPort = await listen(upstream);
+  t.after(() => upstream.close());
   const store = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-e2e-'));
   const start = async () => {
     const probe = http.createServer(); const port = await listen(probe); probe.close();
@@ -687,35 +688,48 @@ test('a frozen signature journal: a new conversation of the session keeps its ow
         COMPACTOR: path.join(here, 'fixtures', 'slow-compactor.mjs'), COMPACT_TEST_DELAY_MS: '10', COMPACT_HARD_CAP: '2000', COMPACT_TRIGGER: '1000000000' },
       stdio: ['ignore', 'ignore', 'pipe'],
     });
+    t.after(() => proc.kill());
     const p = { proc, port, log: '' }; proc.stderr.on('data', (c) => (p.log += c));
     await until(() => p.log.includes('proxy on'));
     return p;
   };
-  t.after(() => upstream.close());
   const base = JSON.parse(bigBody());
   base.thinking = { type: 'adaptive' };
   const a = await start();
   await post(a.port, JSON.stringify(base));                          // compacted + substituted; SIG recorded in the journal
-  await until(() => fs.readdirSync(store, { recursive: true }).some((f) => String(f).endsWith('.sigs')));
-  await sleep(100); a.proc.kill(); await sleep(200);
-  // a crash cut a record: the journal is frozen at the next load
-  const sigs = fs.readdirSync(store, { recursive: true }).map(String).filter((f) => f.endsWith('.sigs'));
-  for (const f of sigs) fs.appendFileSync(path.join(store, f), 'not-a-key\n');
+  const sigFiles = () => fs.readdirSync(store, { recursive: true }).map(String).filter((f) => f.endsWith('.sigs'));
+  await until(() => sigFiles().some((f) => fs.readFileSync(path.join(store, f), 'utf8').length > 0));
+  const exited = new Promise((r) => a.proc.once('exit', r)); a.proc.kill(); await exited;
+  for (const f of sigFiles()) fs.appendFileSync(path.join(store, f), 'not-a-key\n');   // a crash cut a record
   const b = await start();
-  t.after(() => b.proc.kill());
-  await until(() => /signature journal .* has a malformed record/.test(b.log) || true);
-  // a new conversation of the same Claude session (e.g. a sub-agent): no rule matches; its own thinking is valid
+  // a new conversation of the same Claude session (e.g. a sub-agent): no rule matches. Its history holds a block
+  // signed under the summary (recorded before the freeze), its own valid block and one the record cannot know.
   const OWN = 'OWN-THINKING-' + 'o'.repeat(40);
+  const UNREC = 'UNRECORDED-' + 'u'.repeat(40);
   const sub = { ...base, messages: [{ role: 'user', content: [{ type: 'text', text: 'sub-agent task' }] },
-    { role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: OWN }, { type: 'text', text: 'ok' }] },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: SIG }, { type: 'text', text: 'a' }] },
+    { role: 'user', content: [{ type: 'text', text: 'next' }] },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: OWN }, { type: 'text', text: 'b' }] },
+    { role: 'user', content: [{ type: 'text', text: 'next' }] },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: UNREC }, { type: 'text', text: 'c' }] },
     { role: 'user', content: [{ type: 'text', text: 'go on' }] }] };
-  const n0 = seen.length;
-  for (let i = 0; i < 3; i++) assert.equal((await post(b.port, JSON.stringify(sub))).status, 200);
+  let n0 = seen.length;
+  for (let i = 0; i < 2; i++) assert.equal((await post(b.port, JSON.stringify(sub))).status, 200);
   await sleep(100);
-  for (const body of seen.slice(n0)) {
-    assert.ok(JSON.stringify(body.messages).includes(OWN), 'its own thinking is kept');
-    assert.deepEqual(body.thinking.block_binding, { prefix_mismatch_behavior: 'drop_block' }, 'with the net');
+  assert.match(b.log, /signature journal .* has a malformed record/, 'the journal is frozen at load');
+  for (const { body, beta } of seen.slice(n0)) {
+    const m = JSON.stringify(body.messages);
+    assert.ok(!m.includes(SIG), 'thinking recorded under the summary is stripped');
+    assert.ok(m.includes(OWN) && m.includes(UNREC), 'the rest is kept for the net');
+    assert.deepEqual(body.thinking.block_binding, { prefix_mismatch_behavior: 'drop_block' }, 'drop_block set');
+    assert.ok(beta.includes('thinking-binding-controls-2026-08-01'), 'and the beta that makes the API honour it');
   }
-  assert.ok(!/no matching rule and (a frozen signature journal|no drop_block net)/.test(b.log), 'no strip-all ALARM');
   assert.equal((b.log.match(/a signature journal of this session is frozen/g) || []).length, 1, 'noted once');
+  // no net (no thinking mode the binding applies to): everything stripped, alarmed once for the conversation
+  const plain = { ...sub, thinking: undefined };
+  n0 = seen.length;
+  for (let i = 0; i < 3; i++) assert.equal((await post(b.port, JSON.stringify(plain))).status, 200);
+  await sleep(100);
+  for (const { body } of seen.slice(n0)) assert.ok(!/OWN-THINKING|UNRECORDED|SIGNED-UNDER/.test(JSON.stringify(body.messages)), 'all thinking stripped');
+  assert.equal((b.log.match(/no drop_block net for this thinking mode \(and a frozen signature journal\); stripping thinking \(alarmed once per conversation\)/g) || []).length, 1, 'one ALARM, naming the frozen journal');
 });

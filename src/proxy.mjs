@@ -194,9 +194,11 @@ function substitute(raw, parsed, session, betas, rule) {
       // made every new conversation of the session, e.g. each sub-agent, lose all its thinking and ALARM per request).
       const keys = store.summaryThinkingKeys(session, { partial: true });
       const binding = withBinding(body);
-      const net = body.thinking?.block_binding?.prefix_mismatch_behavior === 'drop_block';
+      // the net counts only when the API will honour it: drop_block in the body AND the binding beta on the request
+      // (added below when withBinding set the field; a client that set the field itself must send the beta too)
+      const net = body.thinking?.block_binding?.prefix_mismatch_behavior === 'drop_block' && (binding || betas.includes(BINDING_BETA));
       if (!net) {
-        if (!notedStripAll.has(session)) { notedStripAll.add(session); console.error(`ALARM ${session}: substituted conversation with no matching rule and no drop_block net for this thinking mode; stripping thinking (alarmed once per conversation)`); }
+        if (!notedStripAll.has(session)) { notedStripAll.add(session); console.error(`ALARM ${session}: substituted conversation with no matching rule and no drop_block net for this thinking mode${keys.frozen ? ' (and a frozen signature journal)' : ''}; stripping thinking (alarmed once per conversation)`); }
         body.messages = stripAllThinking(body.messages);
         return { body: Buffer.from(JSON.stringify(body)), applied: 'stripped-no-rule', rule: null, binding };
       }
