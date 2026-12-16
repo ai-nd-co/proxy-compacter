@@ -198,8 +198,8 @@ function substitute(raw, parsed, session, betas, rule) {
       // made every new conversation of the session, e.g. each sub-agent, lose all its thinking and ALARM per request).
       const keys = store.summaryThinkingKeys(session, { partial: true });
       const binding = withBinding(body);
-      // the net counts only when the API will honour it: drop_block in the body AND the binding beta on the request
-      // (added below when withBinding set the field; a client that set the field itself must send the beta too)
+      // the net counts only when the API will honour it: drop_block in the body AND the binding beta on the forwarded
+      // request (betaSent: added by the proxy when it set the field or BINDING_DIAG is on, or sent by the client)
       const net = body.thinking?.block_binding?.prefix_mismatch_behavior === 'drop_block' && betaSent(binding, betas.join(','));
       if (!net) {
         if (!notedStripAll.has(session)) { notedStripAll.add(session); console.error(`ALARM ${session}: substituted conversation with no matching rule and no drop_block net for this thinking mode${keys.frozen ? ' (and a frozen signature journal)' : ''}; stripping thinking (alarmed once per conversation)`); }
@@ -641,7 +641,7 @@ function handle(req, res, kind) {
     for (const [k, v] of Object.entries(req.headers)) if (!HOP.has(k)) headers[k] = v;
     headers['content-length'] = body.length;
     delete headers['accept-encoding']; // the usage tee reads the stream
-    if (isMsg && (binding || process.env.BINDING_DIAG) && !hasBeta(headers['anthropic-beta']))
+    if (isMsg && betaSent(binding, headers['anthropic-beta']) && !hasBeta(headers['anthropic-beta']))
       headers['anthropic-beta'] = headers['anthropic-beta'] ? `${headers['anthropic-beta']},${BINDING_BETA}` : BINDING_BETA;
     // the caller's connection closed while this request waited: nothing goes upstream
     if (released) return;
