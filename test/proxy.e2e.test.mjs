@@ -681,10 +681,10 @@ test('a frozen signature journal: a new conversation of the session strips only 
   const upPort = await listen(upstream);
   t.after(() => upstream.close());
   const store = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-e2e-'));
-  const start = async () => {
+  const start = async (diag = '') => {
     const probe = http.createServer(); const port = await listen(probe); probe.close();
     const proc = spawn(process.execPath, [path.join(here, '..', 'src', 'proxy.mjs')], {
-      env: { ...process.env, PORT: String(port), UPSTREAM: `http://127.0.0.1:${upPort}`, STORE_DIR: store,
+      env: { ...process.env, BINDING_DIAG: diag, PORT: String(port), UPSTREAM: `http://127.0.0.1:${upPort}`, STORE_DIR: store,
         COMPACTOR: path.join(here, 'fixtures', 'slow-compactor.mjs'), COMPACT_TEST_DELAY_MS: '10', COMPACT_HARD_CAP: '2000', COMPACT_TRIGGER: '1000000000' },
       stdio: ['ignore', 'ignore', 'pipe'],
     });
@@ -744,4 +744,13 @@ test('a frozen signature journal: a new conversation of the session strips only 
     assert.equal(m.includes(OWN), kept, `${text}: own thinking ${kept ? 'kept' : 'stripped'}`);
     assert.ok(!m.includes(SIG), `${text}: recorded summary thinking stripped`);
   }
+  // the live configuration: BINDING_DIAG on, the proxy adds the beta itself, so a client-set drop_block is a net
+  const c = await start('1');
+  n0 = seen.length;
+  assert.equal((await post(c.port, JSON.stringify(own('client binding, diag on')), { headers: { 'anthropic-beta': 'thinking-binding-controls-2026-08-01-preview' } })).status, 200);
+  await sleep(50);
+  const fwd = seen[n0];
+  assert.ok(JSON.stringify(fwd.body.messages).includes(OWN), 'diag on: own thinking kept');
+  assert.ok(!JSON.stringify(fwd.body.messages).includes(SIG), 'diag on: recorded summary thinking stripped');
+  assert.equal(fwd.beta.split(',').map((x) => x.trim()).filter((x) => x === 'thinking-binding-controls-2026-08-01').length, 1, 'exactly one real beta token next to the lookalike');
 });
