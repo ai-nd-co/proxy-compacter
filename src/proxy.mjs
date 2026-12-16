@@ -161,6 +161,10 @@ const notedDrops = new Map(); // `${session}|${path}` -> largest thinking-drop c
 const appliedRules = new WeakSet();
 
 const BINDING_BETA = 'thinking-binding-controls-2026-08-01';
+const hasBeta = (header) => String(header || '').split(',').map((b) => b.trim()).includes(BINDING_BETA);
+// Whether the forwarded request will carry the binding beta: the proxy adds it when it set block_binding itself
+// (binding) or BINDING_DIAG is on; otherwise only if the client sent it. One rule for the net check and the header.
+const betaSent = (binding, header) => Boolean(binding || process.env.BINDING_DIAG || hasBeta(header));
 
 // Only where the API accepts it: adaptive/enabled thinking (e.g. 'between_tools' rejects block_binding).
 function withBinding(body) {
@@ -196,7 +200,7 @@ function substitute(raw, parsed, session, betas, rule) {
       const binding = withBinding(body);
       // the net counts only when the API will honour it: drop_block in the body AND the binding beta on the request
       // (added below when withBinding set the field; a client that set the field itself must send the beta too)
-      const net = body.thinking?.block_binding?.prefix_mismatch_behavior === 'drop_block' && (binding || betas.includes(BINDING_BETA));
+      const net = body.thinking?.block_binding?.prefix_mismatch_behavior === 'drop_block' && betaSent(binding, betas.join(','));
       if (!net) {
         if (!notedStripAll.has(session)) { notedStripAll.add(session); console.error(`ALARM ${session}: substituted conversation with no matching rule and no drop_block net for this thinking mode${keys.frozen ? ' (and a frozen signature journal)' : ''}; stripping thinking (alarmed once per conversation)`); }
         body.messages = stripAllThinking(body.messages);
@@ -637,7 +641,7 @@ function handle(req, res, kind) {
     for (const [k, v] of Object.entries(req.headers)) if (!HOP.has(k)) headers[k] = v;
     headers['content-length'] = body.length;
     delete headers['accept-encoding']; // the usage tee reads the stream
-    if (isMsg && (binding || process.env.BINDING_DIAG) && !String(headers['anthropic-beta'] || '').includes(BINDING_BETA))
+    if (isMsg && (binding || process.env.BINDING_DIAG) && !hasBeta(headers['anthropic-beta']))
       headers['anthropic-beta'] = headers['anthropic-beta'] ? `${headers['anthropic-beta']},${BINDING_BETA}` : BINDING_BETA;
     // the caller's connection closed while this request waited: nothing goes upstream
     if (released) return;
