@@ -228,34 +228,11 @@ function substitute(raw, parsed, session, betas, rule) {
   const env = envKey(body);
   const plainEnv = toolChanges ? sha(`${env}:toolstate:${sha(JSON.stringify(toolAdds))}`).slice(0, 16) : env;
   const sigEnv = alignedEnv(plainEnv, rule, body.messages);
-  // the signatures this request keeps, so a drop the API reports for it can revoke exactly those (revokeKept)
-  const kept = new Set();
-  const revoked = revokedSigs.get(rule._file);
-  const trusted = (k) => { const key = `${k}:${sigEnv}`; const ok = rule._sigs.has(key) && !revoked?.has(key); if (ok) kept.add(key); return ok; };
-  body.messages = applyRule(body.messages, { ...rule, toolRefs: refs, toolAdds }, trusted, { toolSearchName, readName, skillName, toolChanges });
+  body.messages = applyRule(body.messages, { ...rule, toolRefs: refs, toolAdds }, (k) => rule._sigs.has(`${k}:${sigEnv}`), { toolSearchName, readName, skillName, toolChanges });
   // Safety net: if any kept thinking block is invalid anyway (an edit the proxy cannot see), the API drops it and
   // reports it instead of rejecting the request. The ALARM on reported drops still fires.
   const binding = withBinding(body);
-  return { body: Buffer.from(JSON.stringify(body)), applied: rule.prefixHash.slice(0, 12), rule, env: sigEnv, binding, kept: [...kept] };
-}
-
-// Signatures the API showed to be no longer valid for a rule's prefix (live 2026-12-16: after a session's --resume the
-// API rejects thinking signed before it, while the rule's journal still trusts it; every request then sent those blocks
-// and the API dropped them, 135 ALARMs on one session). When the API reports drops for a request a rule was applied to,
-// the signatures that request kept stop being trusted for that rule in this process: the next request sends only
-// thinking produced after it. The journal itself is append-only and never edited. Bounded per rule and overall.
-const revokedSigs = new Map(); // rule file -> Set of `${key}:${env}`
-const REVOKED_RULES_MAX = 1000;
-function revokeKept(rule, kept, dropped, n, session) {
-  if (!rule?._file || !kept?.length) return;
-  let set = revokedSigs.get(rule._file);
-  if (!set) {
-    if (revokedSigs.size >= REVOKED_RULES_MAX) revokedSigs.delete(revokedSigs.keys().next().value);
-    set = new Set(); revokedSigs.set(rule._file, set);
-  }
-  const before = set.size;
-  for (const k of kept) set.add(k);
-  if (set.size > before) console.error(`note #${n} ${session}: the API dropped ${dropped} thinking block(s) under rule prefixLen=${rule.prefixLen} hash=${rule.prefixHash.slice(0, 12)}; the ${set.size - before} signature(s) this request kept are no longer trusted for it (this process)`);
+  return { body: Buffer.from(JSON.stringify(body)), applied: rule.prefixHash.slice(0, 12), rule, env: sigEnv, binding };
 }
 
 // The usage fields worth keeping: numbers (nested one level, e.g. cache_creation), and the kinds of input
@@ -283,7 +260,7 @@ function errorType(body) {
 
 // Reads the response as it streams through: usage for the trigger, and the signature of every thinking block
 // (recorded at content_block_stop, before the client has the message) for provenance under the applied rule.
-function usageTee(res, meta, onUsage, onThinking, onDropped = null) {
+function usageTee(res, meta, onUsage, onThinking) {
   let buf = '';
   // A JSON (non-streaming) answer is kept whole: the line loop below would eat a pretty-printed or newline-ended
   // body as non-"data:" lines and leave nothing to parse, so its usage never reached the trigger.
@@ -327,7 +304,6 @@ function usageTee(res, meta, onUsage, onThinking, onDropped = null) {
     // unsubstituted request come from the client's own history (e.g. a --resume rebuilt system/tools, which
     // invalidates every earlier thinking block): noted once per conversation, not alarmed every turn.
     const dropped = Array.isArray(usage.input_transformations) ? usage.input_transformations.length : 0;
-    if (dropped && meta.applied && onDropped) { try { onDropped(dropped); } catch (e) { console.error(`note #${meta.n}: revoking dropped signatures failed: ${e.message}`); } }
     if (dropped && (meta.applied || meta.substitutionFailed)) {
       console.error(`ALARM #${meta.n}: thinking binding mismatch (${[...new Set(usageNumbers(usage).input_transformations || [])].join(', ')}) ${meta.substitutionFailed ? 'after a FAILED substitution' : 'after substitution'}`);
     } else if (dropped && !notedDrops.has(meta.session)) {
@@ -658,7 +634,7 @@ function handle(req, res, kind) {
     const received = Buffer.concat(chunks);
     chunks.length = 0;
     let body = received;
-    let applied = null, session = null, main = false, rule = null, substitutionFailed = false, env = null, binding = false, parsed = null, kept = [];
+    let applied = null, session = null, main = false, rule = null, substitutionFailed = false, env = null, binding = false, parsed = null;
     let fwdEst = 0, requestAt, idleTracked = false, holdDeadline;
     // Over the model's real context window the API rejects the request anyway. While a compaction for this conversation
     // is still running, a retryable 529 lets it publish its rule for the retry. With none running a retry could never
@@ -747,7 +723,7 @@ function handle(req, res, kind) {
             prepared = undefined;
             next = prepare(matched());
           }
-          ({ body, applied, rule, env = null, binding = false, estimate: fwdEst, kept = [] } = next);
+          ({ body, applied, rule, env = null, binding = false, estimate: fwdEst } = next);
           if (rule && !refuse()) store.markSubstituted(session);
           // log only: why a conversation that has rules (or whose session has) matched none
           if (main && !rule && trigger) { try { const d = trigger.diagnoseMiss(session, parsed.messages); if (d) console.error(`note #${n} ${d}`); } catch (e) { console.error(`note #${n} miss diagnostic failed: ${e.message}`); } }
@@ -849,8 +825,7 @@ function handle(req, res, kind) {
         main && trigger ? (u) => {
           trigger.onUsage(session, u, parsed, fwdEst, ruleIdOf(rule), { requestAt, lastCompactionMs: rule?.made?.ms, start: !stopping });
         } : null,
-        rule ? (k) => store.addSig(rule, `${k}:${env}`) : null,
-        rule && kept.length ? (d) => revokeKept(rule, kept, d, n, session) : null);
+        rule ? (k) => store.addSig(rule, `${k}:${env}`) : null);
       else if (isGemini) geminiUsageTee(ur, { n, url: pathOnly(req.url), session, main, applied, substitutionFailed, bytes: body.length, t: new Date().toISOString() },
         main && trigger ? (u) => {
           trigger.onUsage(session, u, parsed, fwdEst, ruleIdOf(rule), { requestAt, lastCompactionMs: rule?.made?.ms, start: !stopping });
