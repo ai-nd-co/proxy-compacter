@@ -661,3 +661,61 @@ test('drops on a no-rule request of a session substituted before are noted once,
   await sleep(100);
   assert.equal((log.match(/thinking drops grew/g) || []).length, 1, 'one ALARM per growth');
 });
+
+test('a frozen signature journal: a new conversation of the session keeps its own thinking (drop_block as the net), noted once, no ALARM per request', async (t) => {
+  const seen = [];
+  const SIG = 'SIGNED-UNDER-SUMMARY-' + 's'.repeat(40);
+  const upstream = http.createServer((req, res) => {
+    let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
+      seen.push(JSON.parse(b));
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end([
+        `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 5 } } })}\n\n`,
+        `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: SIG } })}\n\n`,
+        `event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n`,
+        `event: message_stop\ndata: {"type":"message_stop"}\n\n`,
+      ].join(''));
+    });
+  });
+  const upPort = await listen(upstream);
+  const store = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-e2e-'));
+  const start = async () => {
+    const probe = http.createServer(); const port = await listen(probe); probe.close();
+    const proc = spawn(process.execPath, [path.join(here, '..', 'src', 'proxy.mjs')], {
+      env: { ...process.env, PORT: String(port), UPSTREAM: `http://127.0.0.1:${upPort}`, STORE_DIR: store,
+        COMPACTOR: path.join(here, 'fixtures', 'slow-compactor.mjs'), COMPACT_TEST_DELAY_MS: '10', COMPACT_HARD_CAP: '2000', COMPACT_TRIGGER: '1000000000' },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    const p = { proc, port, log: '' }; proc.stderr.on('data', (c) => (p.log += c));
+    await until(() => p.log.includes('proxy on'));
+    return p;
+  };
+  t.after(() => upstream.close());
+  const base = JSON.parse(bigBody());
+  base.thinking = { type: 'adaptive' };
+  const a = await start();
+  await post(a.port, JSON.stringify(base));                          // compacted + substituted; SIG recorded in the journal
+  await until(() => fs.readdirSync(store, { recursive: true }).some((f) => String(f).endsWith('.sigs')));
+  await sleep(100); a.proc.kill(); await sleep(200);
+  // a crash cut a record: the journal is frozen at the next load
+  const sigs = fs.readdirSync(store, { recursive: true }).map(String).filter((f) => f.endsWith('.sigs'));
+  for (const f of sigs) fs.appendFileSync(path.join(store, f), 'not-a-key\n');
+  const b = await start();
+  t.after(() => b.proc.kill());
+  await until(() => /signature journal .* has a malformed record/.test(b.log) || true);
+  // a new conversation of the same Claude session (e.g. a sub-agent): no rule matches; its own thinking is valid
+  const OWN = 'OWN-THINKING-' + 'o'.repeat(40);
+  const sub = { ...base, messages: [{ role: 'user', content: [{ type: 'text', text: 'sub-agent task' }] },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: OWN }, { type: 'text', text: 'ok' }] },
+    { role: 'user', content: [{ type: 'text', text: 'go on' }] }] };
+  const n0 = seen.length;
+  for (let i = 0; i < 3; i++) assert.equal((await post(b.port, JSON.stringify(sub))).status, 200);
+  await sleep(100);
+  for (const body of seen.slice(n0)) {
+    assert.ok(JSON.stringify(body.messages).includes(OWN), 'its own thinking is kept');
+    assert.deepEqual(body.thinking.block_binding, { prefix_mismatch_behavior: 'drop_block' }, 'with the net');
+  }
+  assert.ok(!/no matching rule and (a frozen signature journal|no drop_block net)/.test(b.log), 'no strip-all ALARM');
+  assert.equal((b.log.match(/a signature journal of this session is frozen/g) || []).length, 1, 'noted once');
+});

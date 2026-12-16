@@ -1730,13 +1730,15 @@ export class RuleStore {
   // without the env suffix). After Claude Code's own compaction the conversation gets a new first message and no
   // rule matches; its later thinking was signed against the real history and is valid — only these are not.
   // null when any journal is frozen: a block signed after the failure is unrecorded, so nothing can be told apart.
-  summaryThinkingKeys(session) {
+  // With { partial: true } it returns what was recorded instead, marked `frozen`: a caller with the drop_block net
+  // can strip what is known and let the API drop the rest (an incomplete record is what the net is for).
+  summaryThinkingKeys(session, { partial = false } = {}) {
     const sid = session.replace(/-[0-9a-f]{10}$/, '');
     const dirs = fs.existsSync(this.dir) ? fs.readdirSync(this.dir).filter((x) => x === session || (sid !== 'default' && x.startsWith(`${sid}-`))) : [];
     const keys = new Set();
     for (const d of dirs) {
       for (const r of this.rules(d)) {
-        if (r._journalBroken) return null;
+        if (r._journalBroken) { if (!partial) return null; keys.frozen = true; }
         for (const k of r._sigs) keys.add(k.split(':')[0]);
       }
     }
