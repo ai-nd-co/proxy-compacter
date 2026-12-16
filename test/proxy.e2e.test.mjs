@@ -27,9 +27,9 @@ function bigBody() {
   return JSON.stringify({ model: 'm', metadata: { user_id: JSON.stringify({ session_id: 'e2e-1' }) }, tools: [{ name: 'T' }], messages, stream: false });
 }
 
-function post(port, body, { abortAfterMs } = {}) {
+function post(port, body, { abortAfterMs, headers = {} } = {}) {
   return new Promise((resolve) => {
-    const req = http.request({ host: '127.0.0.1', port, path: '/v1/messages', method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer test' } }, (res) => {
+    const req = http.request({ host: '127.0.0.1', port, path: '/v1/messages', method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer test', ...headers } }, (res) => {
       let b = ''; res.on('data', (c) => (b += c)); res.on('end', () => resolve({ status: res.statusCode, body: b }));
     });
     req.on('error', () => resolve({ status: 'aborted' }));
@@ -660,4 +660,97 @@ test('drops on a no-rule request of a session substituted before are noted once,
   await until(() => /ALARM #\d+: thinking drops grew from 2 to 3 on a request no rule was applied to \(unsubstituted\)/.test(log));
   await sleep(100);
   assert.equal((log.match(/thinking drops grew/g) || []).length, 1, 'one ALARM per growth');
+});
+
+test('a frozen signature journal: a new conversation of the session strips only recorded summary thinking (drop_block + beta as the net); without the net all, alarmed once', async (t) => {
+  const seen = [];
+  const SIG = 'SIGNED-UNDER-SUMMARY-' + 's'.repeat(40);
+  const upstream = http.createServer((req, res) => {
+    let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
+      seen.push({ body: JSON.parse(b), beta: req.headers['anthropic-beta'] || '' });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end([
+        `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 5 } } })}\n\n`,
+        `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: SIG } })}\n\n`,
+        `event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n`,
+        `event: message_stop\ndata: {"type":"message_stop"}\n\n`,
+      ].join(''));
+    });
+  });
+  const upPort = await listen(upstream);
+  t.after(() => upstream.close());
+  const store = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-e2e-'));
+  const start = async (diag = '') => {
+    const probe = http.createServer(); const port = await listen(probe); probe.close();
+    const proc = spawn(process.execPath, [path.join(here, '..', 'src', 'proxy.mjs')], {
+      env: { ...process.env, BINDING_DIAG: diag, PORT: String(port), UPSTREAM: `http://127.0.0.1:${upPort}`, STORE_DIR: store,
+        COMPACTOR: path.join(here, 'fixtures', 'slow-compactor.mjs'), COMPACT_TEST_DELAY_MS: '10', COMPACT_HARD_CAP: '2000', COMPACT_TRIGGER: '1000000000' },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    t.after(() => proc.kill());
+    const p = { proc, port, log: '' }; proc.stderr.on('data', (c) => (p.log += c));
+    await until(() => p.log.includes('proxy on'));
+    return p;
+  };
+  const base = JSON.parse(bigBody());
+  base.thinking = { type: 'adaptive' };
+  const a = await start();
+  await post(a.port, JSON.stringify(base));                          // compacted + substituted; SIG recorded in the journal
+  const sigFiles = () => fs.readdirSync(store, { recursive: true }).map(String).filter((f) => f.endsWith('.sigs'));
+  await until(() => sigFiles().some((f) => fs.readFileSync(path.join(store, f), 'utf8').length > 0));
+  const exited = new Promise((r) => a.proc.once('exit', r)); a.proc.kill(); await exited;
+  for (const f of sigFiles()) fs.appendFileSync(path.join(store, f), 'not-a-key\n');   // a crash cut a record
+  const b = await start();
+  // a new conversation of the same Claude session (e.g. a sub-agent): no rule matches. Its history holds a block
+  // signed under the summary (recorded before the freeze), its own valid block and one the record cannot know.
+  const OWN = 'OWN-THINKING-' + 'o'.repeat(40);
+  const UNREC = 'UNRECORDED-' + 'u'.repeat(40);
+  const sub = { ...base, messages: [{ role: 'user', content: [{ type: 'text', text: 'sub-agent task' }] },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: SIG }, { type: 'text', text: 'a' }] },
+    { role: 'user', content: [{ type: 'text', text: 'next' }] },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: OWN }, { type: 'text', text: 'b' }] },
+    { role: 'user', content: [{ type: 'text', text: 'next' }] },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: '', signature: UNREC }, { type: 'text', text: 'c' }] },
+    { role: 'user', content: [{ type: 'text', text: 'go on' }] }] };
+  let n0 = seen.length;
+  for (let i = 0; i < 2; i++) assert.equal((await post(b.port, JSON.stringify(sub))).status, 200);
+  await sleep(100);
+  assert.match(b.log, /signature journal .* has a malformed record/, 'the journal is frozen at load');
+  for (const { body, beta } of seen.slice(n0)) {
+    const m = JSON.stringify(body.messages);
+    assert.ok(!m.includes(SIG), 'thinking recorded under the summary is stripped');
+    assert.ok(m.includes(OWN) && m.includes(UNREC), 'the rest is kept for the net');
+    assert.deepEqual(body.thinking.block_binding, { prefix_mismatch_behavior: 'drop_block' }, 'drop_block set');
+    assert.ok(beta.includes('thinking-binding-controls-2026-08-01'), 'and the beta that makes the API honour it');
+  }
+  assert.equal((b.log.match(/a signature journal of this session is frozen/g) || []).length, 1, 'noted once');
+  // no net (no thinking mode the binding applies to): everything stripped, alarmed once for the conversation
+  const plain = { ...sub, thinking: undefined };
+  n0 = seen.length;
+  for (let i = 0; i < 3; i++) assert.equal((await post(b.port, JSON.stringify(plain))).status, 200);
+  await sleep(100);
+  for (const { body } of seen.slice(n0)) assert.ok(!/OWN-THINKING|UNRECORDED|SIGNED-UNDER/.test(JSON.stringify(body.messages)), 'all thinking stripped');
+  assert.equal((b.log.match(/ALARM \S+: substituted conversation with no matching rule and no drop_block net for this thinking mode \(and a frozen signature journal\); stripping thinking \(alarmed once per conversation\)/g) || []).length, 1, 'one ALARM, naming the frozen journal');
+  // a client that set drop_block itself: the net counts only if the forwarded request carries the exact beta
+  const own = (text) => ({ ...sub, thinking: { type: 'adaptive', block_binding: { prefix_mismatch_behavior: 'drop_block' } },
+    messages: [{ role: 'user', content: [{ type: 'text', text } ] }, ...sub.messages.slice(1)] });   // a conversation each
+  for (const [text, beta, kept] of [['client binding, exact beta', 'thinking-binding-controls-2026-08-01', true],
+    ['client binding, no beta', undefined, false], ['client binding, lookalike beta', 'thinking-binding-controls-2026-08-01-preview', false]]) {
+    n0 = seen.length;
+    assert.equal((await post(b.port, JSON.stringify(own(text)), { headers: beta ? { 'anthropic-beta': beta } : {} })).status, 200);
+    await sleep(50);
+    const m = JSON.stringify(seen[n0].body.messages);
+    assert.equal(m.includes(OWN), kept, `${text}: own thinking ${kept ? 'kept' : 'stripped'}`);
+    assert.ok(!m.includes(SIG), `${text}: recorded summary thinking stripped`);
+  }
+  // the live configuration: BINDING_DIAG on, the proxy adds the beta itself, so a client-set drop_block is a net
+  const c = await start('1');
+  n0 = seen.length;
+  assert.equal((await post(c.port, JSON.stringify(own('client binding, diag on')), { headers: { 'anthropic-beta': 'thinking-binding-controls-2026-08-01-preview' } })).status, 200);
+  await sleep(50);
+  const fwd = seen[n0];
+  assert.ok(JSON.stringify(fwd.body.messages).includes(OWN), 'diag on: own thinking kept');
+  assert.ok(!JSON.stringify(fwd.body.messages).includes(SIG), 'diag on: recorded summary thinking stripped');
+  assert.equal(fwd.beta.split(',').map((x) => x.trim()).filter((x) => x === 'thinking-binding-controls-2026-08-01').length, 1, 'exactly one real beta token next to the lookalike');
 });

@@ -168,6 +168,10 @@ const notedDrops = new Map(); // `${session}|${path}` -> largest thinking-drop c
 const appliedRules = new WeakSet();
 
 const BINDING_BETA = 'thinking-binding-controls-2026-08-01';
+const hasBeta = (header) => String(header || '').split(',').map((b) => b.trim()).includes(BINDING_BETA);
+// Whether the forwarded request will carry the binding beta: the proxy adds it when it set block_binding itself
+// (binding) or BINDING_DIAG is on; otherwise only if the client sent it. One rule for the net check and the header.
+const betaSent = (binding, header) => Boolean(binding || process.env.BINDING_DIAG || hasBeta(header));
 
 // Only where the API accepts it: adaptive/enabled thinking (e.g. 'between_tools' rejects block_binding).
 function withBinding(body) {
@@ -178,6 +182,8 @@ function withBinding(body) {
   return false;
 }
 const notedNoRule = new Set();
+const notedStripAll = new Set(); // conversations already alarmed for stripping all thinking on the no-rule path
+const notedFrozen = new Set();   // conversations already noted for a frozen signature journal
 
 // Mid-conversation tool changes are replayed only for requests whose betas allow those blocks (Claude Code retries a
 // refused request without them, with the blocks gone).
@@ -194,14 +200,20 @@ function substitute(raw, parsed, session, betas, rule) {
       // The recorded set can be incomplete (a conversation that borrowed another's rule, a quarantined journal), so
       // keeping any thinking is safe only when the API will drop a block bound to another prefix instead of
       // rejecting the request. Without that net, strip it all as before.
-      const keys = store.summaryThinkingKeys(session);
-      const binding = keys ? withBinding(body) : false;
-      const net = body.thinking?.block_binding?.prefix_mismatch_behavior === 'drop_block';
-      if (!keys || !net) {
-        console.error(`ALARM ${session}: substituted conversation with no matching rule${keys ? ' and no drop_block net for this thinking mode' : ' and a frozen signature journal'}; stripping thinking`);
+      // A frozen journal (a crash cut a record) makes the record incomplete, the same as a borrowed rule: with the
+      // net, strip what is known and let the API drop the rest (live 2026-12-16: one frozen journal of an old rule
+      // made every new conversation of the session, e.g. each sub-agent, lose all its thinking and ALARM per request).
+      const keys = store.summaryThinkingKeys(session, { partial: true });
+      const binding = withBinding(body);
+      // the net counts only when the API will honour it: drop_block in the body AND the binding beta on the forwarded
+      // request (betaSent: added by the proxy when it set the field or BINDING_DIAG is on, or sent by the client)
+      const net = body.thinking?.block_binding?.prefix_mismatch_behavior === 'drop_block' && betaSent(binding, betas.join(','));
+      if (!net) {
+        if (!notedStripAll.has(session)) { notedStripAll.add(session); console.error(`ALARM ${session}: substituted conversation with no matching rule and no drop_block net for this thinking mode${keys.frozen ? ' (and a frozen signature journal)' : ''}; stripping thinking (alarmed once per conversation)`); }
         body.messages = stripAllThinking(body.messages);
         return { body: Buffer.from(JSON.stringify(body)), applied: 'stripped-no-rule', rule: null, binding };
       }
+      if (keys.frozen && !notedFrozen.has(session)) { notedFrozen.add(session); console.error(`note ${session}: a signature journal of this session is frozen, so the record of summary-bound thinking is incomplete; stripping what is recorded, drop_block as the net`); }
       const recorded = (b) => keys.has(thinkingKey(b));
       const n = body.messages.reduce((a, m) => a + (m.role === 'assistant' && Array.isArray(m.content) ? m.content.filter((b) => (b?.type === 'thinking' || b?.type === 'redacted_thinking') && recorded(b)).length : 0), 0);
       body.messages = stripThinkingWhere(body.messages, recorded);
@@ -788,7 +800,7 @@ function handle(req, res, kind) {
     for (const [k, v] of Object.entries(req.headers)) if (!HOP.has(k)) headers[k] = v;
     headers['content-length'] = body.length;
     delete headers['accept-encoding']; // the usage tee reads the stream
-    if (isMsg && (binding || process.env.BINDING_DIAG) && !String(headers['anthropic-beta'] || '').includes(BINDING_BETA))
+    if (isMsg && betaSent(binding, headers['anthropic-beta']) && !hasBeta(headers['anthropic-beta']))
       headers['anthropic-beta'] = headers['anthropic-beta'] ? `${headers['anthropic-beta']},${BINDING_BETA}` : BINDING_BETA;
     // the caller's connection closed while this request waited: nothing goes upstream
     if (released) return;
