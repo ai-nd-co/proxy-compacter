@@ -626,7 +626,8 @@ test('drops on a no-rule request of a session substituted before are noted once,
     `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 5 }, input_transformations: Array.from({ length: drops }, (_, i) => ({ type: 'thinking_dropped', path: `messages.${i}.content.0`, reason: 'prefix_binding_mismatch' })) } })}\n\n`,
     `event: message_stop\ndata: {"type":"message_stop"}\n\n`,
   ].join('');
-  const upstream = http.createServer((req, res) => { req.resume(); req.on('end', () => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end(sse(2)); }); });
+  let drops = 2;
+  const upstream = http.createServer((req, res) => { req.resume(); req.on('end', () => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end(sse(drops)); }); });
   const upPort = await listen(upstream);
   const probe = http.createServer(); const proxyPort = await listen(probe); probe.close();
   const store = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-e2e-'));
@@ -653,4 +654,10 @@ test('drops on a no-rule request of a session substituted before are noted once,
   await sleep(100);
   assert.equal((log.match(/thinking binding mismatch/g) || []).length, before, 'no ALARM for drops on the no-rule path');
   assert.equal((log.match(/no rule was applied to this request \(unsubstituted\); noted once/g) || []).length, 1, 'noted once, not every turn');
+  // a count that grows means thinking signed since is being dropped: alarmed once per growth, not per request
+  drops = 3;
+  await post(proxyPort, JSON.stringify(other)); await post(proxyPort, JSON.stringify(other));
+  await until(() => /ALARM #\d+: thinking drops grew from 2 to 3 on a request no rule was applied to \(unsubstituted\)/.test(log));
+  await sleep(100);
+  assert.equal((log.match(/thinking drops grew/g) || []).length, 1, 'one ALARM per growth');
 });
