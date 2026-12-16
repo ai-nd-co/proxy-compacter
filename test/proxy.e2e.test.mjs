@@ -27,9 +27,9 @@ function bigBody() {
   return JSON.stringify({ model: 'm', metadata: { user_id: JSON.stringify({ session_id: 'e2e-1' }) }, tools: [{ name: 'T' }], messages, stream: false });
 }
 
-function post(port, body, { abortAfterMs } = {}) {
+function post(port, body, { abortAfterMs, headers = {} } = {}) {
   return new Promise((resolve) => {
-    const req = http.request({ host: '127.0.0.1', port, path: '/v1/messages', method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer test' } }, (res) => {
+    const req = http.request({ host: '127.0.0.1', port, path: '/v1/messages', method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer test', ...headers } }, (res) => {
       let b = ''; res.on('data', (c) => (b += c)); res.on('end', () => resolve({ status: res.statusCode, body: b }));
     });
     req.on('error', () => resolve({ status: 'aborted' }));
@@ -731,5 +731,17 @@ test('a frozen signature journal: a new conversation of the session strips only 
   for (let i = 0; i < 3; i++) assert.equal((await post(b.port, JSON.stringify(plain))).status, 200);
   await sleep(100);
   for (const { body } of seen.slice(n0)) assert.ok(!/OWN-THINKING|UNRECORDED|SIGNED-UNDER/.test(JSON.stringify(body.messages)), 'all thinking stripped');
-  assert.equal((b.log.match(/no drop_block net for this thinking mode \(and a frozen signature journal\); stripping thinking \(alarmed once per conversation\)/g) || []).length, 1, 'one ALARM, naming the frozen journal');
+  assert.equal((b.log.match(/ALARM \S+: substituted conversation with no matching rule and no drop_block net for this thinking mode \(and a frozen signature journal\); stripping thinking \(alarmed once per conversation\)/g) || []).length, 1, 'one ALARM, naming the frozen journal');
+  // a client that set drop_block itself: the net counts only if the forwarded request carries the exact beta
+  const own = (text) => ({ ...sub, thinking: { type: 'adaptive', block_binding: { prefix_mismatch_behavior: 'drop_block' } },
+    messages: [{ role: 'user', content: [{ type: 'text', text } ] }, ...sub.messages.slice(1)] });   // a conversation each
+  for (const [text, beta, kept] of [['client binding, exact beta', 'thinking-binding-controls-2026-08-01', true],
+    ['client binding, no beta', undefined, false], ['client binding, lookalike beta', 'thinking-binding-controls-2026-08-01-preview', false]]) {
+    n0 = seen.length;
+    assert.equal((await post(b.port, JSON.stringify(own(text)), { headers: beta ? { 'anthropic-beta': beta } : {} })).status, 200);
+    await sleep(50);
+    const m = JSON.stringify(seen[n0].body.messages);
+    assert.equal(m.includes(OWN), kept, `${text}: own thinking ${kept ? 'kept' : 'stripped'}`);
+    assert.ok(!m.includes(SIG), `${text}: recorded summary thinking stripped`);
+  }
 });
