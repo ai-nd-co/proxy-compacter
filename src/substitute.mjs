@@ -609,7 +609,6 @@ function effectiveMediaOmitEntries(r, messages, allRules) {
 }
 export function mediaOmitConflict(a, b, messages, allRules, usedOmit = null) {
   if (a.keepHead !== b.keepHead || (a.geminiCanon !== 2 && b.geminiCanon !== 2)) return false;
-  if (!a.mediaOmit && !b.mediaOmit) return false;
   const aEff = effectiveMediaOmitEntries(a, messages, allRules);
   const bEff = effectiveMediaOmitEntries(b, messages, allRules);
   const aHasEvicted = (usedOmit?.has(a) ?? false) || !exactMediaOmitMatch(aEff, mediaOmitEntries(messages, a.keepHead, a.prefixLen));

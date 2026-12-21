@@ -1583,7 +1583,9 @@ export class RuleStore {
       // longest wins; on a tie this conversation's own key (scanned first), which holds its own stack
       if (r && (!best || r.prefixLen > best.rule.prefixLen)) best = { session: s, rule: r };
     }
-    if (ambiguous) return { hit: null, ambiguous: true };
+    // Preserve Gemini ambiguity refusals (so neither legacy fallback nor runOnce overrides them), while keeping
+    // Claude cross-conversation fallback to an independently exact shorter rule unchanged.
+    if (isGeminiSess && ambiguous) return { hit: null, ambiguous: true };
     // A longer rule of this conversation whose replaced span changed in place (see tolerantMatch).
     // never under an anonymous key: requests without a session id from different conversations share it
     if (best && best.session === session && !best.rule.aligned && !isAnon) {

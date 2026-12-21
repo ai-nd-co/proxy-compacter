@@ -1587,9 +1587,112 @@ test('R7-H1 & R7-H2: sibling legacy-key ambiguity holds across runOnce, and exac
       assert.ok(h2Logs.some((l) => /ambiguous/.test(l)), `R7-H2 (${tag}): ambiguity logged`);
       const h2Reopened = new RuleStore(h2Dir, () => {});
       assert.equal(h2Reopened.matchAny(canonNoImg.messages, s2), null, `R7-H2 (${tag}): refusal persists across restart`);
-      // Intact request WITH image still uniquely selects v2 rule A
-      assert.equal(h2Reopened.matchAny(canonImg.messages, s2)?.rule.prefixLen, rA.prefixLen, `R7-H2 (${tag}) pos: intact image request still selects v2 A`);
+      // Intact request WITH image still uniquely selects v2 rule A (verified by exact ruleId!)
+      const intactHit = h2Reopened.matchAny(canonImg.messages, s2);
+      assert.ok(intactHit && ruleId(intactHit.rule) === ruleId(rA), `R7-H2/R8-L1 (${tag}) pos: intact image request still selects v2 A by ruleId`);
     }
+
+    // R8-H1: unbackfilled rollback successor R3 (no mediaOmit, inherits evicted image from R1->R2) vs equal-cut media-free legacy fork B
+    // MUST refuse as ambiguous on the VERY FIRST lookup, repeated lookup, restart, and runOnce!
+    const r8Dir = path.join(dir, 'r8h1');
+    const r8Logs = [];
+    const r8Store = new RuleStore(r8Dir, (l) => r8Logs.push(l));
+    const r8Trigger = mkTrigger(r8Store);
+    const cid8 = '88888888-9999-4aaa-8bbb-cccccccccccc';
+    const base8 = mkDivConv(true, 'RB_IMG', false);
+    const canon8_1 = geminiToCanonical(ccpaReq(base8, cid8));
+    const sess8 = geminiSessionKey(ccpaReq(base8, cid8), canon8_1);
+    r8Trigger.onRequest(sess8, canon8_1);
+    const r8_1 = await r8Trigger.onUsage(sess8, { input_tokens: 1e6 }, canon8_1);
+    assert.ok(r8_1 && r8_1.mediaOmit.media.length === 1);
+    // Evict RB_IMG completely, grow conversation -> save reduced v2 R2 (media=[], mediaOmit carries RB_IMG)
+    const evBase8 = mkDivConv(false, 'RB_IMG', false);
+    const grown8_2 = [...evBase8.slice(0, -1),
+      ...Array.from({ length: 12 }, (_, i) => [
+        { role: 'user', parts: [{ text: `<USER_REQUEST>\nG2_${i}\n</USER_REQUEST>` }] },
+        { role: 'model', parts: [{ text: `A2_${i} ${pad}` }] },
+      ]).flat(),
+      { role: 'user', parts: [{ text: '<USER_REQUEST>\nEnd2.\n</USER_REQUEST>' }] },
+    ];
+    const canon8_2 = geminiToCanonical(ccpaReq(grown8_2, cid8));
+    r8Trigger.onRequest(sess8, canon8_2);
+    const r8_2 = await r8Trigger.onUsage(sess8, { input_tokens: 1e6 }, canon8_2);
+    assert.ok(r8_2 && r8_2.prefixLen > r8_1.prefixLen && r8_2.media.length === 0 && r8_2.mediaOmit.media.length === 1 && r8_2.mediaOmit.reduced === true);
+    // Grow further -> simulate rollback compaction R3 (no mediaOmit, made.from = ruleId(r8_2), carries r8_2.attachments)
+    const grown8_3 = [...grown8_2.slice(0, -1),
+      ...Array.from({ length: 12 }, (_, i) => [
+        { role: 'user', parts: [{ text: `<USER_REQUEST>\nG3_${i}\n</USER_REQUEST>` }] },
+        { role: 'model', parts: [{ text: `A3_${i} ${pad}` }] },
+      ]).flat(),
+      { role: 'user', parts: [{ text: '<USER_REQUEST>\nEnd3.\n</USER_REQUEST>' }] },
+    ];
+    const canon8_3 = geminiToCanonical(ccpaReq(grown8_3, cid8));
+    const cut3 = r8_2.prefixLen + 10;
+    const r8_3 = r8Store.publish(sess8, {
+      keepHead: 1, prefixLen: cut3,
+      prefixHash: resume2PrefixHash(canon8_3.messages, cut3, 1),
+      prefixCanon: RESUME2_CANON, media: [],
+      prefixDigests: prefixDigestsOf(canon8_3.messages, cut3, 1),
+      summary: 'RB_R3', attachments: r8_2.attachments, geminiCanon: 2,
+      made: { at: '2026-12-21T01:00:00.000Z', from: ruleId(r8_2) },
+    });
+    assert.equal(r8_3.mediaOmit, undefined, 'R8-H1: rollback R3 starts unbackfilled');
+    // Seed equal-cut media-free legacy fork B under legacy parser
+    const leg8_3 = legacyGeminiMessages(canon8_3.messages);
+    assert.ok(leg8_3);
+    assert.notEqual(resume2PrefixHash(leg8_3, cut3, 1), resume2PrefixHash(canon8_3.messages, cut3, 1));
+    r8Store.publish(sess8, {
+      keepHead: 1, prefixLen: cut3,
+      prefixHash: resume2PrefixHash(leg8_3, cut3, 1),
+      prefixCanon: RESUME2_CANON, media: [],
+      prefixDigests: prefixDigestsOf(leg8_3, cut3, 1),
+      summary: 'LEG_B3', attachments: [],
+    });
+    // First lookup, second lookup, restart, and runOnce MUST all refuse!
+    assert.equal(r8Store.matchAny(canon8_3.messages, sess8), null, 'R8-H1: first lookup refuses unbackfilled rollback R3 against equal-cut media-free legacy B');
+    assert.ok(r8Logs.some((l) => /ambiguous/.test(l)), 'R8-H1: ambiguity logged on first lookup');
+    assert.equal(r8Store.matchAny(canon8_3.messages, sess8), null, 'R8-H1: second lookup also refuses');
+    const r8Reopened = new RuleStore(r8Dir, () => {});
+    assert.equal(r8Reopened.matchAny(canon8_3.messages, sess8), null, 'R8-H1: refusal persists across restart');
+    const r8CountBefore = r8Reopened.rules(sess8).length;
+    const r8Trig2 = mkTrigger(r8Reopened);
+    r8Trig2.onRequest(sess8, canon8_3);
+    assert.equal(await r8Trig2.onUsage(sess8, { input_tokens: 1e6 }, canon8_3), null, 'R8-H1: runOnce refuses to publish while ambiguous');
+    assert.equal(r8Reopened.rules(sess8).length, r8CountBefore);
+
+    // R8-M1: Claude local marker ambiguity still allows safe exact shorter rule from another Claude conversation
+    const clDir = path.join(dir, 'r8m1-claude');
+    const clStore = new RuleStore(clDir, () => {});
+    const mkClaude = (imgOrMarker) => [
+      { role: 'user', content: [{ type: 'text', text: 'Claude head.' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Ok.' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Step 1.' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Done 1.' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Step 2.' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Done 2.' }] },
+      { role: 'user', content: [imgOrMarker, { type: 'text', text: 'Check img.' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Checked.' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Final.' }] },
+    ];
+    const clA = mkClaude({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: b64('CL_A') } });
+    const clB = mkClaude({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: b64('CL_B') } });
+    const clMarker = mkClaude({ type: 'text', text: '(media removed — rejected by API)' });
+    const sOwn = 'claude-own-1111';
+    const sOther = 'claude-other-2222';
+    clStore.publish(sOwn, {
+      keepHead: 1, prefixLen: 8, prefixHash: resume2PrefixHash(clA, 8, 1),
+      prefixCanon: RESUME2_CANON, media: resumeMediaDigests(clA, 1, 8), summary: 'CL_A',
+    });
+    clStore.publish(sOwn, {
+      keepHead: 1, prefixLen: 8, prefixHash: resume2PrefixHash(clB, 8, 1),
+      prefixCanon: RESUME2_CANON, media: resumeMediaDigests(clB, 1, 8), summary: 'CL_B',
+    });
+    clStore.publish(sOther, {
+      keepHead: 1, prefixLen: 6, prefixHash: resume2PrefixHash(clMarker, 6, 1),
+      prefixCanon: RESUME2_CANON, media: [], summary: 'CL_SHORT_OTHER',
+    });
+    const clHit = clStore.matchAny(clMarker, sOwn);
+    assert.ok(clHit && clHit.session === sOther && clHit.rule.summary === 'CL_SHORT_OTHER', 'R8-M1: Claude local marker ambiguity still falls back to safe exact shorter cross-conversation rule');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
