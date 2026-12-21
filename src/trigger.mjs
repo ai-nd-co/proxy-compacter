@@ -1607,22 +1607,23 @@ export class RuleStore {
     }
     const fresh = best && needsResumeFingerprint(best.rule) && this.recordResume(best.rule, matchedMessages);
     if (best && !best.rule.aligned && best.rule.geminiCanon === 2 && !isAnon) {
+      // Backfill shorter intact Gemini rules first in ascending prefixLen order so multi-generation rollback chains
+      // reconstruct original media lineage in predecessor order before backfilling `best`.
+      const shorterGemini = this.rules(best.session)
+        .filter((r) => r !== best.rule && r.prefixLen < best.rule.prefixLen && r.geminiCanon === 2 && !r.mediaOmit)
+        .sort((a, b) => a.prefixLen - b.prefixLen);
+      for (const r of shorterGemini) this.recordMediaOmit(r, matchedMessages, true, best.session);
       if (!best.rule.mediaOmit) {
         this.recordMediaOmit(best.rule, matchedMessages, false, best.session);
       } else if (best.rule._mediaOmitFromSidecar && isIntactResume2(matchedMessages, best.rule)) {
-        // Detect and heal valid-shaped sidecar corruption (e.g. a tampered hash) on the next intact match.
+        // Detect and heal valid-shaped sidecar drift on the next intact match.
         const expected = this.expectedMediaOmit(best.rule, matchedMessages, best.session);
         if (best.rule.mediaOmit.hash !== expected.hash || best.rule.mediaOmit.id !== expected.id
+          || best.rule.mediaOmit.sig !== expected.sig
           || best.rule.mediaOmit.media.length !== expected.media.length
           || best.rule.mediaOmit.media.some((e, i) => e !== expected.media[i])) {
           this.log(`ALARM rule store: mismatched media-omit fingerprint for ${best.rule._file}; healing from intact match`);
           this.recordMediaOmit(best.rule, matchedMessages, false, best.session);
-        }
-      }
-      // Independently backfill any intact shorter Gemini rules even when the longer winner already had media evicted.
-      for (const r of this.rules(best.session)) {
-        if (r !== best.rule && r.prefixLen < best.rule.prefixLen && r.geminiCanon === 2 && !r.mediaOmit) {
-          this.recordMediaOmit(r, matchedMessages, true, best.session);
         }
       }
     }
@@ -1664,6 +1665,8 @@ export class RuleStore {
     let out = null, diff = null;
     for (const r of all) {
       if ((eligible && !eligible(r)) || r === base || r.prefixLen <= base.prefixLen || messages.length <= r.prefixLen || (out && out.prefixLen >= r.prefixLen)) continue;
+      // Claude-only assistant tool-input re-encoding tolerance: never select an unverified Gemini assistant edit.
+      if (r.geminiCanon === 2) continue;
       if ((Array.isArray(r.media) && r.media.length) || (Array.isArray(r.mediaOmit?.media) && r.mediaOmit.media.length) || !carriesStack(r, base, byId)) continue;
       const d = typeof r.prefixDigests === 'string' ? r.prefixDigests : null;
       if (!d || d.length !== r.prefixLen * 8) continue;
@@ -1705,14 +1708,24 @@ export class RuleStore {
     }
     return true;
   }
-  // Compute expected mediaOmit fingerprint for `rule` from an intact match, carrying any ancestor's `mediaOmit.media`
-  // when `rule` was compacted on top of an already-evicted ancestor (e.g. during rollback to a pre-mediaOmit build).
+  // Compute expected mediaOmit fingerprint for `rule` from an intact match, walking the verified `made.from` lineage
+  // to find the nearest ancestor with `mediaOmit` (handles multi-generation rollback chains cleanly).
   expectedMediaOmit(rule, messages, session = null) {
     let carried = null;
     if (session && typeof rule.made?.from === 'string') {
-      const anc = this.rules(session).find((r) => ruleId(r) === rule.made.from) || null;
-      if (anc?.mediaOmit && anc.keepHead === rule.keepHead && anc.prefixLen <= rule.prefixLen) {
-        carried = [...anc.mediaOmit.media, ...mediaOmitEntries(messages, anc.prefixLen, rule.prefixLen)];
+      const byId = new Map();
+      for (const r of this.rules(session)) byId.set(ruleId(r), r);
+      const seen = new Set();
+      let cur = rule.made.from;
+      while (typeof cur === 'string' && !seen.has(cur)) {
+        seen.add(cur);
+        const anc = byId.get(cur) || null;
+        if (!anc) break;
+        if (anc.mediaOmit && anc.keepHead === rule.keepHead && anc.prefixLen <= rule.prefixLen) {
+          carried = [...anc.mediaOmit.media, ...mediaOmitEntries(messages, anc.prefixLen, rule.prefixLen)];
+          break;
+        }
+        cur = anc.made?.from;
       }
     }
     return mediaOmitFingerprint(messages, rule, carried);
