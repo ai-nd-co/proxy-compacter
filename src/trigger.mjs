@@ -9,7 +9,7 @@ import path from 'node:path';
 import { appendPrivate, readArchiveFile, writeFileAtomic } from './safefs.mjs';
 import { agedOutNote, agedOutOf, renderAgedSection, renderArchive } from './archive.mjs';
 import { applyGeminiRule, compactAttachmentForRule, GEMINI_PROTOCOL, geminiToCanonical, isAnonymousGeminiSession, legacyGeminiMessages } from './gemini.mjs';
-import { applyRule, canon, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isIntactResume2, isToolChange, matchesPrefixDigests, matchRule, mediaCompatible, mediaDigests, mediaOmitEntries, mediaOmitFingerprint, mediaOmitPrefixHash, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking, validMediaOmit } from './substitute.mjs';
+import { applyRule, canon, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isIntactResume2, isToolChange, matchesPrefixDigests, matchRule, mediaCompatible, mediaDigests, mediaOmitConflict, mediaOmitEntries, mediaOmitFingerprint, mediaOmitPrefixHash, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking, validMediaOmit } from './substitute.mjs';
 
 // Conversation key: Claude Code's session id plus a hash of the client's first message. Subagents share the
 // parent's session id but start from a different first message, so each conversation gets its own state/rules.
@@ -1551,6 +1551,9 @@ export class RuleStore {
   // Media that became Claude Code's marker is accepted only under this conversation's own key, and never under the
   // shared `default-` key of requests without a session id: a marker cannot tell which history's attachment it replaced.
   matchAny(messages, session) {
+    return this.matchAnyDetailed(messages, session).hit;
+  }
+  matchAnyDetailed(messages, session) {
     const isGeminiSess = typeof session === 'string' && /^gemini-/i.test(session);
     const isAnon = isGeminiSess ? isAnonymousGeminiSession(session) : session.startsWith('default-');
     // Gemini rules are strictly scoped to their own protocol + project + conversation session (never borrowed across
@@ -1580,22 +1583,42 @@ export class RuleStore {
       // longest wins; on a tie this conversation's own key (scanned first), which holds its own stack
       if (r && (!best || r.prefixLen > best.rule.prefixLen)) best = { session: s, rule: r };
     }
+    if (ambiguous) return { hit: null, ambiguous: true };
     // A longer rule of this conversation whose replaced span changed in place (see tolerantMatch).
     // never under an anonymous key: requests without a session id from different conversations share it
     if (best && best.session === session && !best.rule.aligned && !isAnon) {
       const t = this.tolerantMatch(messages, session, best.rule);
       if (t) best = { session, rule: t };
     }
-    // Compatibility fallback for pre-v2 Gemini rules hashed under the legacy AGY envelope unwrapper: only checks rules
-    // written without `geminiCanon: 2` that are longer than `best`, so newly written rules can never be matched by it.
-    // Never bypasses an ambiguity refusal from the primary scan above.
+    // Compatibility fallback for pre-v2 Gemini rules hashed under the legacy AGY envelope unwrapper:
+    // check exact legacy matches (including equal-cut or shorter media-free forks) for mediaOmit conflict against a
+    // primary v2 match, then consider strictly longer legacy rules if unambiguous.
     let matchedMessages = messages;
-    if (isGeminiSess && !ambiguous && legacy) {
+    if (isGeminiSess && legacy) {
       const scanKeys = legacyKey !== session ? [session, legacyKey] : [session];
+      const allSessionRules = extraLegacyCompetitors?.length
+        ? [...this.rules(session), ...extraLegacyCompetitors]
+        : this.rules(session);
       for (const sk of scanKeys) {
-        const legacyRules = this.rules(sk).filter((r) => !r.geminiCanon && (!best || r.prefixLen > best.rule.prefixLen));
+        const legacyRules = this.rules(sk).filter((r) => !r.geminiCanon);
         if (!legacyRules.length) continue;
-        const lr = matchRule(legacy, legacyRules, { exactMedia: isAnon, onAmbiguous: (a, b) => this.noteAmbiguous(sk, a, b), align: !isAnon });
+        if (best && !isAnon && best.rule.geminiCanon === 2) {
+          for (const lr0 of legacyRules) {
+            if (legacy.length <= lr0.prefixLen || !rulePrefixMatches(legacy, lr0, isAnon)) continue;
+            if (mediaOmitConflict(lr0, best.rule, messages, allSessionRules)) {
+              this.noteAmbiguous(session, best.rule, lr0);
+              return { hit: null, ambiguous: true };
+            }
+          }
+        }
+        const longerLegacy = legacyRules.filter((r) => !best || r.prefixLen > best.rule.prefixLen);
+        if (!longerLegacy.length) continue;
+        const lr = matchRule(legacy, longerLegacy, {
+          exactMedia: isAnon,
+          onAmbiguous: (a, b) => { ambiguous = true; this.noteAmbiguous(sk, a, b); },
+          align: !isAnon,
+        });
+        if (ambiguous) return { hit: null, ambiguous: true };
         let cand = lr ? { session: sk, rule: lr } : null;
         if (cand && !cand.rule.aligned && !isAnon) {
           const lt = this.tolerantMatch(legacy, sk, cand.rule, (r) => !r.geminiCanon);
@@ -1606,7 +1629,7 @@ export class RuleStore {
     }
     if (best) {
       const hydrated = this.hydrate(best.rule, best.session);
-      if (!hydrated) return null;
+      if (!hydrated) return { hit: null, ambiguous: false };
       best = { session: best.session, rule: hydrated };
     }
     if (best?.rule.aligned && !(this.notedAligned ??= new WeakSet()).has(best.rule)) {
@@ -1658,7 +1681,7 @@ export class RuleStore {
       }
       if (!shorter().length || seen.size >= BACKFILL_TRIES) this.backfilled.add(best.rule);
     }
-    return best;
+    return { hit: best, ambiguous: false };
   }
   // Tolerant match (live 2026-12-08: after a resume, Claude Code rebuilt one old tool call with the literal text
   // "\u0020" turned into a space; that one message made the conversation's newest rule miss, an older rule of its stack
@@ -2571,7 +2594,13 @@ export class Trigger {
 
   async runOnce(session, body, total, blocking, deadline, claim) {
     const M = body.messages;
-    let prev = this.store.matchAny(M, session)?.rule || null;
+    const matchRes = this.store.matchAnyDetailed(M, session);
+    if (matchRes.ambiguous) {
+      this.log(`[compact] ${session}: skipping compaction while rule matching is ambiguous`);
+      this.st(session).nextTryAt = Date.now() + this.retryMs;
+      return null;
+    }
+    let prev = matchRes.hit?.rule || null;
     const matched = prev;
     // Snapshot hydrated attachments immediately so a subsequent own-rule hydration or concurrent lookup during
     // `await this.compact(...)` cannot dehydrate `prev` or `matched` out from under this compaction.
@@ -2583,7 +2612,7 @@ export class Trigger {
     // that rule's cut compacts as usual.
     const ref = this.st(session).applied ? this.ruleById(session, this.st(session).applied, { hydrate: false }) : null;
     const byId = (id) => this.ruleById(session, id, { hydrate: false });
-    if (ref && !carriesStack(prev, ref, byId) && !session.startsWith('default-') && !isAnonymousGeminiSession(session)) {
+    if (ref && !carriesStack(prev, ref, byId) && !session.startsWith('default-') && !/^gemini-/i.test(session)) {
       // a longer rule of another conversation won the match, while one of this conversation's own carries the stack
       const own = matchRule(M, this.store.rules(session), { align: true, onAmbiguous: (a, b) => this.store.noteAmbiguous(session, a, b) });
       if (own && carriesStack(own, ref, byId)) {

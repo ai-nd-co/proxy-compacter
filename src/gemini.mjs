@@ -401,6 +401,10 @@ function contentToCanonical(c, index, { isCCPA, pendingCalls, nextSeq, legacyUnw
         // Neutralize any opening or closing system-reminder tag (including whitespace variants) so it stays enclosed.
         const safeText = p.text.replace(/<(\/?)\s*system-reminder\b/gi, '< $1system-reminder');
         blocks.push({ type: 'text', text: `<system-reminder>\n${safeText}\n</system-reminder>` });
+      } else if (!isCCPA && role === 'user') {
+        const ub = { type: 'text', text: p.text };
+        Object.defineProperty(ub, EXPLICIT_USER_TEXT, { value: true });
+        blocks.push(ub);
       } else {
         blocks.push({ type: 'text', text: p.text });
       }

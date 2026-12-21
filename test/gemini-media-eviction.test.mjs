@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { applyGeminiRule, geminiSessionKey, geminiToCanonical } from '../src/gemini.mjs';
+import { applyGeminiRule, geminiSessionKey, geminiToCanonical, legacyGeminiMessages } from '../src/gemini.mjs';
 import {
   AGY_TURN_MEDIA_OMITTED,
   matchRule,
@@ -1454,6 +1454,142 @@ test('R4-H1, R4-M1, R4-M3: intact subset refuses unbackfilled superset fork, rep
     const directDropDiff = structuredClone(directDropSame);
     directDropDiff[2].parts[0] = { text: '[Attachment omitted due to token budget: b.jpg]' };
     assert.equal(m1Store.matchAny(geminiToCanonical(directReq(directDropDiff)).messages, sessDirect), null, 'R6-M1 neg: direct Gemini rejects changed literal omission-shaped user text during eviction');
+
+    // R7-M1: direct Gemini user text beside a functionResponse in the SAME raw user turn is also protected!
+    const directToolConv = [
+      { role: 'user', parts: [{ text: 'Direct tool start.' }] },
+      { role: 'model', parts: [{ functionCall: { id: 'c_direct_0', name: 'read_file', args: { Path: '/tmp/a.jpg' } } }] },
+      { role: 'user', parts: [
+        { functionResponse: { id: 'c_direct_0', name: 'read_file', response: { output: 'ok' }, parts: [{ inlineData: { mimeType: 'image/jpeg', data: b64('direct_tool_img') } }] } },
+        { text: '[Attachment omitted due to token budget: a.jpg]' },
+      ] },
+      { role: 'model', parts: [{ text: `Reviewed. ${pad}` }] },
+      ...Array.from({ length: 8 }, (_, i) => [
+        { role: 'user', parts: [{ text: `DTQ${i}` }] },
+        { role: 'model', parts: [{ text: `DTA${i} ${pad}` }] },
+      ]).flat(),
+      { role: 'user', parts: [{ text: 'Direct tool tail.' }] },
+    ];
+    const dtReq = (contents) => ({ model: 'gemini-4-neon-high', sessionId: 'direct-sess-r7m1', contents });
+    const canonDT = geminiToCanonical(dtReq(directToolConv));
+    const sessDT = geminiSessionKey(dtReq(directToolConv), canonDT);
+    m1Trigger.onRequest(sessDT, canonDT);
+    const rDT = await m1Trigger.onUsage(sessDT, { input_tokens: 1e6 }, canonDT);
+    assert.ok(rDT && rDT.mediaOmit.media.length === 1);
+    const dtDropSame = structuredClone(directToolConv);
+    delete dtDropSame[2].parts[0].functionResponse.parts;
+    assert.equal(m1Store.matchAny(geminiToCanonical(dtReq(dtDropSame)).messages, sessDT)?.rule.prefixLen, rDT.prefixLen, 'R7-M1 pos: direct Gemini tool-turn eviction with verbatim sibling user text matches');
+    const dtDropDiff = structuredClone(dtDropSame);
+    dtDropDiff[2].parts[1] = { text: '[Attachment omitted due to token budget: b.jpg]' };
+    assert.equal(m1Store.matchAny(geminiToCanonical(dtReq(dtDropDiff)).messages, sessDT), null, 'R7-M1 neg: direct Gemini tool-turn rejects changed sibling user text during eviction');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R7-H1 & R7-H2: sibling legacy-key ambiguity holds across runOnce, and exact media-free legacy-parser forks refuse v2 eviction match', async () => {
+  const dir = tmpDir();
+  try {
+    const pad = 'l'.repeat(12_000);
+    // Use an opening user message whose legacy vs v2 AGY unwrapping genuinely differs (inline prose before <USER_REQUEST>)
+    // so `legacyKey !== session` AND `prefixHash` under legacy vs v2 unwrapping genuinely differs!
+    const mkDivConv = (withImg, imgTag = 'DIV_IMG', diffOpener = true) => [
+      { role: 'user', parts: [{ text: diffOpener ? 'Intro prose <USER_REQUEST>\nStart.\n</USER_REQUEST>' : '<USER_REQUEST>\nStart.\n</USER_REQUEST>' }] },
+      { role: 'model', parts: [{ text: 'Ready.' }] },
+      { role: 'user', parts: [
+        ...(withImg ? [{ inlineData: { mimeType: 'image/jpeg', data: b64(imgTag) } }] : []),
+        { text: 'Context note <USER_REQUEST>\nCheck turn.\n</USER_REQUEST>' },
+      ] },
+      { role: 'model', parts: [{ text: `Reply. ${pad}` }] },
+      ...Array.from({ length: 10 }, (_, i) => [
+        { role: 'user', parts: [{ text: `<USER_REQUEST>\nT${i}\n</USER_REQUEST>` }] },
+        { role: 'model', parts: [{ text: `R${i} ${pad}` }] },
+      ]).flat(),
+      { role: 'user', parts: [{ text: '<USER_REQUEST>\nEnd.\n</USER_REQUEST>' }] },
+    ];
+
+    // R7-H1: sibling legacyKey competitor with different image; previously applied v2 rule A must NOT be adopted by runOnce after eviction!
+    const h1Dir = path.join(dir, 'r7h1');
+    const h1Store = new RuleStore(h1Dir, () => {});
+    const h1Trigger = mkTrigger(h1Store);
+    const reqA = ccpaReq(mkDivConv(true, 'IMG_A', true), '55555555-6666-4777-8888-999999999999');
+    const reqB = ccpaReq(mkDivConv(true, 'IMG_B', true), '55555555-6666-4777-8888-999999999999');
+    const canonA = geminiToCanonical(reqA);
+    const canonB = geminiToCanonical(reqB);
+    const sess = geminiSessionKey(reqA, canonA);
+    const legB = legacyGeminiMessages(canonB.messages);
+    assert.ok(legB && JSON.stringify(legB[0]) !== JSON.stringify(canonB.messages[0]), 'R7-H1: legacy unwrapping genuinely changes messages[0]');
+    const legacyKey = geminiSessionKey(reqB, { messages: legB });
+    assert.notEqual(legacyKey, sess, 'R7-H1: legacyKey genuinely differs from v2 session key');
+
+    // Compact v2 rule A under `sess`, and simulate an earlier intact request applying A (so s.applied = ruleId(A))
+    h1Trigger.onRequest(sess, canonA);
+    const rV2A = await h1Trigger.onUsage(sess, { input_tokens: 1e6 }, canonA);
+    assert.ok(rV2A && rV2A.geminiCanon === 2 && rV2A.mediaOmit.media.length === 1);
+    h1Trigger.st(sess).applied = ruleId(rV2A);
+
+    // Publish competing legacy rule B (with IMG_B) under sibling `legacyKey`
+    h1Store.publish(legacyKey, {
+      keepHead: 1, prefixLen: rV2A.prefixLen,
+      prefixHash: resume2PrefixHash(legB, rV2A.prefixLen, 1),
+      prefixCanon: RESUME2_CANON, media: resumeMediaDigests(legB, 1, rV2A.prefixLen),
+      prefixDigests: prefixDigestsOf(legB, rV2A.prefixLen, 1),
+      summary: 'LEG_B', attachments: spanAttachments(legB.slice(1, rV2A.prefixLen), true),
+    });
+
+    // Evict distinguishing image -> matchAny refuses AND runOnce refuses (never adopts ambiguous rV2A via recovery branch!)
+    const evH1 = mkDivConv(false, 'IMG_A', true);
+    const canonEvH1 = geminiToCanonical(ccpaReq(evH1, '55555555-6666-4777-8888-999999999999'));
+    assert.equal(h1Store.matchAny(canonEvH1.messages, sess), null, 'R7-H1: matchAny refuses v2 A against sibling legacyKey competitor B');
+    const rulesBefore = h1Store.rules(sess).length;
+    h1Trigger.onRequest(sess, canonEvH1);
+    const rAfterAmbig = await h1Trigger.onUsage(sess, { input_tokens: 1e6 }, canonEvH1);
+    assert.equal(rAfterAmbig, null, 'R7-H1: runOnce refuses to compact/adopt ambiguous predecessor');
+    assert.equal(h1Store.rules(sess).length, rulesBefore, 'R7-H1: no successor rule published while ambiguous');
+
+    // R7-H2: exact media-free legacy fork under legacy parser (both same-key AND changed-opener legacyKey) refuses v2 eviction match, before & after restart!
+    for (const diffOpener of [false, true]) {
+      const tag = diffOpener ? 'diff-opener' : 'same-key';
+      const cid = diffOpener ? '66666666-7777-4888-8999-aaaaaaaaaaaa' : '77777777-8888-4999-8aaa-bbbbbbbbbbbb';
+      const h2Dir = path.join(dir, `r7h2-${tag}`);
+      const h2Logs = [];
+      const h2Store = new RuleStore(h2Dir, (l) => h2Logs.push(l));
+      const h2Trigger = mkTrigger(h2Store);
+      const reqImg = ccpaReq(mkDivConv(true, 'FORK_IMG', diffOpener), cid);
+      const reqNoImg = ccpaReq(mkDivConv(false, 'FORK_IMG', diffOpener), cid);
+      const canonImg = geminiToCanonical(reqImg);
+      const canonNoImg = geminiToCanonical(reqNoImg);
+      const s2 = geminiSessionKey(reqImg, canonImg);
+      const legNoImg = legacyGeminiMessages(canonNoImg.messages);
+      assert.ok(legNoImg);
+      const lKey2 = geminiSessionKey(reqNoImg, { messages: legNoImg });
+      if (diffOpener) assert.notEqual(lKey2, s2);
+      else assert.equal(lKey2, s2);
+
+      // Save v2 rule A (with 1 inline image) under s2
+      h2Trigger.onRequest(s2, canonImg);
+      const rA = await h2Trigger.onUsage(s2, { input_tokens: 1e6 }, canonImg);
+      assert.ok(rA && rA.geminiCanon === 2 && rA.mediaOmit.media.length === 1);
+      // Confirm legacy hash genuinely differs from v2 hash at rA.prefixLen
+      assert.notEqual(resume2PrefixHash(legNoImg, rA.prefixLen, 1), resume2PrefixHash(canonNoImg.messages, rA.prefixLen, 1), `R7-H2 (${tag}): legacy vs v2 prefixHash genuinely differs`);
+
+      // Publish equal-cut media-free legacy rule B under lKey2
+      h2Store.publish(lKey2, {
+        keepHead: 1, prefixLen: rA.prefixLen,
+        prefixHash: resume2PrefixHash(legNoImg, rA.prefixLen, 1),
+        prefixCanon: RESUME2_CANON, media: [],
+        prefixDigests: prefixDigestsOf(legNoImg, rA.prefixLen, 1),
+        summary: 'LEGACY_NO_IMG', attachments: [],
+      });
+
+      // Request without image (identical to B AND to A-after-eviction) -> MUST refuse as ambiguous, before & after restart!
+      assert.equal(h2Store.matchAny(canonNoImg.messages, s2), null, `R7-H2 (${tag}): media-free exact legacy fork refuses v2 eviction match`);
+      assert.ok(h2Logs.some((l) => /ambiguous/.test(l)), `R7-H2 (${tag}): ambiguity logged`);
+      const h2Reopened = new RuleStore(h2Dir, () => {});
+      assert.equal(h2Reopened.matchAny(canonNoImg.messages, s2), null, `R7-H2 (${tag}): refusal persists across restart`);
+      // Intact request WITH image still uniquely selects v2 rule A
+      assert.equal(h2Reopened.matchAny(canonImg.messages, s2)?.rule.prefixLen, rA.prefixLen, `R7-H2 (${tag}) pos: intact image request still selects v2 A`);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

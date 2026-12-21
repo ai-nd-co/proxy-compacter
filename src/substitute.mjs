@@ -607,13 +607,13 @@ function effectiveMediaOmitEntries(r, messages, allRules) {
   }
   return mediaOmitEntries(messages, r.keepHead, r.prefixLen);
 }
-function mediaOmitConflict(a, b, messages, allRules, usedOmit) {
+export function mediaOmitConflict(a, b, messages, allRules, usedOmit = null) {
   if (a.keepHead !== b.keepHead || (a.geminiCanon !== 2 && b.geminiCanon !== 2)) return false;
   if (!a.mediaOmit && !b.mediaOmit) return false;
   const aEff = effectiveMediaOmitEntries(a, messages, allRules);
   const bEff = effectiveMediaOmitEntries(b, messages, allRules);
-  const aHasEvicted = usedOmit.has(a) || !exactMediaOmitMatch(aEff, mediaOmitEntries(messages, a.keepHead, a.prefixLen));
-  const bHasEvicted = usedOmit.has(b) || !exactMediaOmitMatch(bEff, mediaOmitEntries(messages, b.keepHead, b.prefixLen));
+  const aHasEvicted = (usedOmit?.has(a) ?? false) || !exactMediaOmitMatch(aEff, mediaOmitEntries(messages, a.keepHead, a.prefixLen));
+  const bHasEvicted = (usedOmit?.has(b) ?? false) || !exactMediaOmitMatch(bEff, mediaOmitEntries(messages, b.keepHead, b.prefixLen));
   if (!aHasEvicted && !bHasEvicted) return false;
   const [shorter, longer] = a.prefixLen <= b.prefixLen ? [a, b] : [b, a];
   const sMap = groupMediaOmitByMsg(shorter === a ? aEff : bEff, shorter.prefixLen);
