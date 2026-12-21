@@ -18,6 +18,7 @@ import { canon, READS_NOTE, renderChangedFiles, renderSkillsText, sha } from './
 export const GEMINI_PROTOCOL = Symbol('proxy-compacter.gemini');
 export const SYNTHETIC_TOOL_MEDIA = Symbol.for('proxyCompacter.syntheticToolMedia');
 export const PROMOTED_TOOL_ID = Symbol.for('proxyCompacter.promotedToolId');
+export const FR_PART_TEXT = Symbol.for('proxyCompacter.frPartText');
 export const GEMINI_SKIP_THOUGHT_SIGNATURE = 'skip_thought_signature_validator';
 export const GEMINI_READS_CALL_ID = 'call_proxycompacter_read_';
 
@@ -309,7 +310,11 @@ function functionResponseContent(fr) {
       const tag = { type: 'text', text: `[tool media: ${m.source?.media_type || m.type}]` };
       tag[SYNTHETIC_TOOL_MEDIA] = true;
       blocks.push(tag);
-    } else if (typeof ep.text === 'string') blocks.push({ type: 'text', text: ep.text });
+    } else if (typeof ep.text === 'string') {
+      const tb = { type: 'text', text: ep.text };
+      tb[FR_PART_TEXT] = true;
+      blocks.push(tb);
+    }
     else { try { blocks.push({ type: 'text', text: JSON.stringify(ep) }); } catch {} }
   }
   return { content: blocks.length ? blocks : text, media };

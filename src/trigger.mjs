@@ -1283,15 +1283,18 @@ function ruleMedia(M, prev, c) {
   return carried ? [...prevMedia, ...resumeMediaDigests(M, prev.prefixLen, c.cut)] : resumeMediaDigests(M, c.keepHead, c.cut);
 }
 function ruleMediaOmit(M, prev, c) {
+  const cur = mediaOmitEntries(M, c.keepHead, c.cut);
   const prevOmit = prev?.mediaOmit;
   const carried = !!prevOmit && !prev.aligned && prev.keepHead === c.keepHead && prev.prefixLen <= c.cut;
   const media = carried
     ? [...prevOmit.media, ...mediaOmitEntries(M, prev.prefixLen, c.cut)]
-    : mediaOmitEntries(M, c.keepHead, c.cut);
+    : cur;
+  const reduced = carried && cur.length < media.length;
   return {
     v: 1,
     hash: mediaOmitPrefixHash(M, c.cut, c.keepHead, media),
     media,
+    ...(reduced ? { reduced: true } : {}),
   };
 }
 // The prefix a new rule stores: the resume form, except after an older media-tolerant rule that could not be
