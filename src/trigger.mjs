@@ -1284,7 +1284,7 @@ function ruleMedia(M, prev, c) {
 }
 function ruleMediaOmit(M, prev, c) {
   const prevOmit = prev?.mediaOmit;
-  const carried = !!prevOmit && prev.keepHead === c.keepHead && prev.prefixLen <= c.cut;
+  const carried = !!prevOmit && !prev.aligned && prev.keepHead === c.keepHead && prev.prefixLen <= c.cut;
   return {
     v: 1,
     hash: mediaOmitPrefixHash(M, c.cut, c.keepHead),
@@ -1650,7 +1650,7 @@ export class RuleStore {
     let out = null, diff = null;
     for (const r of all) {
       if ((eligible && !eligible(r)) || r === base || r.prefixLen <= base.prefixLen || messages.length <= r.prefixLen || (out && out.prefixLen >= r.prefixLen)) continue;
-      if ((Array.isArray(r.media) && r.media.length) || !carriesStack(r, base, byId)) continue;
+      if ((Array.isArray(r.media) && r.media.length) || (Array.isArray(r.mediaOmit?.media) && r.mediaOmit.media.length) || !carriesStack(r, base, byId)) continue;
       const d = typeof r.prefixDigests === 'string' ? r.prefixDigests : null;
       if (!d || d.length !== r.prefixLen * 8) continue;
       const now = prefixDigestsOf(messages, r.prefixLen, r.keepHead);
@@ -1748,7 +1748,7 @@ export class RuleStore {
     if (!this.ambiguous) this.ambiguous = new Set();
     if (this.ambiguous.has(key)) return;
     this.ambiguous.add(key);
-    this.log(`ALARM rule store: ${session}: ambiguous media-tolerant match, rules prefixLen=${a.prefixLen} hash=${a.prefixHash.slice(0, 12)} and prefixLen=${b.prefixLen} hash=${b.prefixHash.slice(0, 12)} stored different media where the request has a removal marker; not substituting with either`);
+    this.log(`ALARM rule store: ${session}: ambiguous media-tolerant match, rules prefixLen=${a.prefixLen} hash=${a.prefixHash.slice(0, 12)} and prefixLen=${b.prefixLen} hash=${b.prefixHash.slice(0, 12)} stored different media where the request has removed or omitted media; not substituting with either`);
   }
   // Provenance: signatures of thinking blocks produced by requests this rule was applied to. Append-only, and
   // persisted BEFORE it is trusted: a signature whose write failed is never trusted (its block is stripped,
@@ -2171,7 +2171,7 @@ export class Trigger {
     if (messages.length <= newest.prefixLen) return null;   // not this rule's conversation shape yet: no line used up
     this.notedMiss.add(key);
     const s = this.st(session);
-    const head = `no rule matches ${session} (newest prefixLen=${newest.prefixLen} hash=${newest.prefixHash.slice(0, 12)} canon=${newest.prefixCanon || 'exact'}${newest.resume ? '+resume' : ''}${newest.resume2 ? '+resume2' : ''}, request has ${messages.length} messages)`;
+    const head = `no rule matches ${session} (newest prefixLen=${newest.prefixLen} hash=${newest.prefixHash.slice(0, 12)} canon=${newest.prefixCanon || 'exact'}${newest.resume ? '+resume' : ''}${newest.resume2 ? '+resume2' : ''}${newest.mediaOmit ? '+mediaOmit' : ''}, request has ${messages.length} messages)`;
     const shape = (m) => `${m?.role}, blocks ${Array.isArray(m?.content) ? m.content.map((b) => b?.type ?? typeof b).join(',') : typeof m?.content}, ${JSON.stringify(m?.content ?? '').length} chars`;
     const parts = [];
     // against the digests stored with the rule (or its fingerprint): in the tolerant form, and across restarts
@@ -2531,9 +2531,9 @@ export class Trigger {
     // that rule's cut compacts as usual.
     const ref = this.st(session).applied ? this.ruleById(session, this.st(session).applied, { hydrate: false }) : null;
     const byId = (id) => this.ruleById(session, id, { hydrate: false });
-    if (ref && !carriesStack(prev, ref, byId) && !session.startsWith('default-')) {
+    if (ref && !carriesStack(prev, ref, byId) && !session.startsWith('default-') && !isAnonymousGeminiSession(session)) {
       // a longer rule of another conversation won the match, while one of this conversation's own carries the stack
-      const own = matchRule(M, this.store.rules(session), { align: true });
+      const own = matchRule(M, this.store.rules(session), { align: true, onAmbiguous: (a, b) => this.store.noteAmbiguous(session, a, b) });
       if (own && carriesStack(own, ref, byId)) {
         const hydratedOwn = this.store.hydrate(own, session);
         if (hydratedOwn) {

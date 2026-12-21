@@ -234,6 +234,13 @@ test('negative controls: text changes, swapped/extra/moved images, head eviction
     fakeNote[3].parts[0].functionResponse.parts = [{ text: '[Attachment omitted due to token budget: x.jpg] Use prod.' }];
     assert.equal(store.matchAny(geminiToCanonical(ccpaReq(fakeNote)).messages, session), null, 'omission look-alike with appended text rejected');
 
+    const fakeBracketNote = structuredClone(baseEvicted);
+    fakeBracketNote[3].parts[0].functionResponse.parts = [{ text: '[Attachment omitted due to token budget: x.jpg] Use prod. [ok]' }];
+    assert.equal(store.matchAny(geminiToCanonical(ccpaReq(fakeBracketNote)).messages, session), null, 'omission look-alike ending in ] rejected');
+
+    // Direct exactMedia: true on a non-anonymous Gemini rule must also refuse evicted media
+    assert.equal(matchRule(geminiToCanonical(ccpaReq(baseEvicted)).messages, [rule], { exactMedia: true }), null, 'exactMedia: true refuses mediaOmit');
+
     // 5. Retained head image eviction must NOT match (head stays exact)
     const headRaw = ccpaReq(buildParallelImageConv());
     headRaw.request.contents[0].parts.push({ inlineData: { mimeType: 'image/png', data: b64('HEAD_IMG') } });
@@ -407,6 +414,141 @@ test('two forked Gemini rules differing only in an evicted image refuse to apply
     const cASharedEvicted = structuredClone(cA);
     delete cASharedEvicted[3].parts[1].functionResponse.parts;
     assert.equal(store.matchAny(geminiToCanonical(ccpaReq(cASharedEvicted)).messages, session)?.rule, rA, 'surviving differing image disambiguates');
+
+    // Bypass A: pre-fix rule (no mediaOmit, stored without img0) vs post-fix rule (with mediaOmit holding img0)
+    const cNoImg0 = structuredClone(cA);
+    delete cNoImg0[3].parts[0].functionResponse.parts;
+    const canonNoImg0 = geminiToCanonical(ccpaReq(cNoImg0));
+    const preFixNoImg0 = {
+      keepHead: 1,
+      prefixLen: 10,
+      prefixHash: resume2PrefixHash(canonNoImg0.messages, 10, 1),
+      prefixCanon: RESUME2_CANON,
+      media: resumeMediaDigests(canonNoImg0.messages, 1, 10),
+      summary: 'S_PREFIX',
+      geminiCanon: 2,
+    };
+    const postFixLongerWithImg0 = mkRule(canonA.messages, 12);
+    assert.equal(matchRule(canonNoImg0.messages, [preFixNoImg0, postFixLongerWithImg0]), null, 'pre-fix vs post-fix fork refused');
+
+    // Bypass B: shorter fork rule has superset [s1..s6] while longer fork rule never had s1 ([s2..s6])
+    const postFixLongerNoImg0 = mkRule(canonNoImg0.messages, 12);
+    assert.equal(matchRule(canonNoImg0.messages, [rA, postFixLongerNoImg0]), null, 'asymmetric superset shorter fork vs subset longer fork refused');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('media-only user turns, model-generated image turns, and fileData parts survive AGY eviction', async () => {
+  const dir = tmpDir();
+  try {
+    const store = new RuleStore(path.join(dir, 'store'), () => {});
+    const trigger = mkTrigger(store);
+    const pad = 'm'.repeat(12_000);
+    const contents = [
+      { role: 'user', parts: [{ text: '<USER_REQUEST>\nStart.\n</USER_REQUEST>' }] },
+      { role: 'model', parts: [{ text: 'Ready.' }] },
+      // Media-only user turn (no text part)
+      { role: 'user', parts: [{ inlineData: { mimeType: 'image/png', data: b64('only_user') } }] },
+      // Model-generated image turn (no text part)
+      { role: 'model', parts: [{ inlineData: { mimeType: 'image/png', data: b64('only_model') } }] },
+      // fileData attachment turn
+      { role: 'user', parts: [{ text: '<USER_REQUEST>\nRead doc.\n</USER_REQUEST>' }, { fileData: { mimeType: 'application/pdf', fileUri: 'gs://demo/a.pdf' } }] },
+      { role: 'model', parts: [{ text: `Reviewed doc. ${pad}` }] },
+      ...Array.from({ length: 8 }, (_, i) => [
+        { role: 'user', parts: [{ text: `<USER_REQUEST>\nTurn ${i}.\n</USER_REQUEST>` }] },
+        { role: 'model', parts: [{ text: `Reply ${i}. ${pad}` }] },
+      ]).flat(),
+      { role: 'user', parts: [{ text: '<USER_REQUEST>\nTail.\n</USER_REQUEST>' }] },
+    ];
+    const raw = ccpaReq(contents);
+    const canon = geminiToCanonical(raw);
+    const session = geminiSessionKey(raw, canon);
+
+    trigger.onRequest(session, canon);
+    const rule = await trigger.onUsage(session, { input_tokens: 1e6 }, canon);
+    assert.ok(rule?.mediaOmit && rule.mediaOmit.media.length === 3);
+
+    // Drop all three media parts: user and model turns become empty parts: [], fileData dropped
+    const dropped = structuredClone(contents);
+    dropped[2].parts = [];
+    dropped[3].parts = [];
+    dropped[4].parts = [dropped[4].parts[0]];
+    assert.equal(store.matchAny(geminiToCanonical(ccpaReq(dropped)).messages, session)?.rule.prefixLen, rule.prefixLen, 'empty media-only user/model turns and dropped fileData match');
+
+    // Replace model-generated image with AGY turn omission note
+    const noted = structuredClone(dropped);
+    noted[3].parts = [{ text: AGY_TURN_MEDIA_OMITTED }];
+    assert.equal(store.matchAny(geminiToCanonical(ccpaReq(noted)).messages, session)?.rule.prefixLen, rule.prefixLen, 'assistant turn omission note matches');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('anonymous Gemini session in Trigger.runOnce does not adopt prior anonymous rule via mediaOmit', async () => {
+  const dir = tmpDir();
+  try {
+    const store = new RuleStore(path.join(dir, 'store'), () => {});
+    const trigger = mkTrigger(store);
+    const baseContents = buildParallelImageConv({ extraTurns: 8 });
+    const mkAnon = (contents) => {
+      const r = ccpaReq(contents);
+      delete r.request.labels;
+      delete r.request.sessionId;
+      delete r.requestId;
+      return r;
+    };
+    const raw1 = mkAnon(baseContents);
+    const canon1 = geminiToCanonical(raw1);
+    const anonSess = geminiSessionKey(raw1, canon1);
+    assert.match(anonSess, /anon_/);
+
+    // Compact first anonymous conversation -> saves r1 with attachments and marks s.applied = ruleId(r1)
+    trigger.onRequest(anonSess, canon1);
+    const r1 = await trigger.onUsage(anonSess, { input_tokens: 1e6 }, canon1);
+    assert.ok(r1 && r1.attachments.length === 6);
+    trigger.st(anonSess).applied = ruleId(r1);
+
+    // Second anonymous conversation shares the same anonymous key, but lacks 5 of the 6 images
+    const evictedContents = evictInlineImages(baseContents, 5, 'drop');
+    const canon2 = geminiToCanonical(mkAnon(evictedContents));
+    trigger.onRequest(anonSess, canon2);
+    // runOnce must NOT match r1 via mediaOmit (exactMedia must stay enforced); holdsHistoryOfCompat sees history
+    // and refuses to drop stack rather than adopting r1 onto canon2
+    const r2 = await trigger.onUsage(anonSess, { input_tokens: 1e6 }, canon2);
+    assert.equal(r2, null, 'anonymous Trigger.runOnce must not adopt prior anonymous rule via mediaOmit');
+    assert.equal(store.rules(anonSess).length, 1, 'no chained rule published for second anonymous history');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('shorter pre-fix Gemini rule also gets .media-omit sidecar backfilled when a longer intact rule matches', () => {
+  const dir = tmpDir();
+  try {
+    const storeDir = path.join(dir, 'store');
+    const store1 = new RuleStore(storeDir, () => {});
+    const raw = ccpaReq(buildParallelImageConv());
+    const canon = geminiToCanonical(raw);
+    const session = geminiSessionKey(raw, canon);
+
+    const mkLegacy = (len) => ({
+      keepHead: 1,
+      prefixLen: len,
+      prefixHash: resume2PrefixHash(canon.messages, len, 1),
+      prefixCanon: RESUME2_CANON,
+      media: resumeMediaDigests(canon.messages, 1, len),
+      summary: `<compacted-history>\nsummary ${len}\n</compacted-history>`,
+      attachments: spanAttachments(canon.messages.slice(1, len), true),
+      toolRefs: [],
+      toolAdds: [],
+      geminiCanon: 2,
+    });
+    const rShort = store1.publish(session, mkLegacy(8));
+    const rLong = store1.publish(session, mkLegacy(12));
+    assert.equal(store1.matchAny(canon.messages, session)?.rule.prefixLen, 12);
+    assert.ok(fs.existsSync(`${rLong._file}.media-omit`), 'longer rule backfilled');
+    assert.ok(fs.existsSync(`${rShort._file}.media-omit`), 'shorter rule also backfilled');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
