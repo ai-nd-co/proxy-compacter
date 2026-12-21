@@ -1485,7 +1485,7 @@ export class RuleStore {
             if (!mediaOmit) this.log(`ALARM rule store: unreadable media-omit fingerprint for ${file}; ignored, recorded again on the next intact match`);
           }
           delete r.resume; delete r.resume2;
-          if (r.prefixDigests !== undefined && !validDigests(r.prefixDigests, r.prefixLen)) delete r.prefixDigests;   // diagnostic only
+          if (r.prefixDigests !== undefined && !validDigests(r.prefixDigests, r.prefixLen)) delete r.prefixDigests;   // diagnostics + retained-head exclusion only
           const rule = { ...r, ...(resume ? { resume } : {}), ...(resume2 ? { resume2 } : {}), ...(mediaOmit ? { mediaOmit } : {}), _file: file, _sigs: sigs, _journalBroken: broken };
           if (mediaOmitFromSidecar) setHidden(rule, '_mediaOmitFromSidecar', true);
           setHidden(rule, '_sigFile', sigFile);
@@ -1558,13 +1558,25 @@ export class RuleStore {
     const others = isGeminiSess ? [] : (fs.existsSync(this.dir)
       ? fs.readdirSync(this.dir, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name !== session && !/^gemini-/i.test(e.name)).map((e) => e.name).sort()
       : []);
+    const legacy = isGeminiSess ? legacyGeminiMessages(messages) : null;
+    const legacyKey = legacy && !isAnon && legacy.length
+      ? session.replace(/-[0-9a-f]{10}$/, `-${sha(canon(legacy[0])).slice(0, 10)}`)
+      : session;
+    const extraLegacyCompetitors = isGeminiSess && legacyKey !== session
+      ? this.rules(legacyKey).filter((r) => !r.geminiCanon)
+      : null;
     const sessions = [session, ...others];
     let best = null;
+    let ambiguous = false;
     for (const s of sessions) {
       const sAnon = isGeminiSess ? isAnonymousGeminiSession(s) : s.startsWith('default-');
       // lined up in every conversation (a fork borrows another's rule), never under an anonymous key
-      const r = matchRule(messages, this.rules(s), { exactMedia: s !== session || sAnon, onAmbiguous: (a, b) => this.noteAmbiguous(s, a, b),
-        align: !sAnon && !isAnon });
+      const r = matchRule(messages, this.rules(s), {
+        exactMedia: s !== session || sAnon,
+        onAmbiguous: (a, b) => { ambiguous = true; this.noteAmbiguous(s, a, b); },
+        align: !sAnon && !isAnon,
+        ...(s === session && isGeminiSess ? { extraCompetitors: extraLegacyCompetitors, legacyMessages: legacy } : {}),
+      });
       // longest wins; on a tie this conversation's own key (scanned first), which holds its own stack
       if (r && (!best || r.prefixLen > best.rule.prefixLen)) best = { session: s, rule: r };
     }
@@ -1576,26 +1588,20 @@ export class RuleStore {
     }
     // Compatibility fallback for pre-v2 Gemini rules hashed under the legacy AGY envelope unwrapper: only checks rules
     // written without `geminiCanon: 2` that are longer than `best`, so newly written rules can never be matched by it.
-    // If legacy unwrapping also changed messages[0], check that legacy session key under the same non-anonymous sid.
+    // Never bypasses an ambiguity refusal from the primary scan above.
     let matchedMessages = messages;
-    if (isGeminiSess) {
-      const legacy = legacyGeminiMessages(messages);
-      if (legacy) {
-        const legacyKey = !isAnon && legacy.length
-          ? session.replace(/-[0-9a-f]{10}$/, `-${sha(canon(legacy[0])).slice(0, 10)}`)
-          : session;
-        const scanKeys = legacyKey !== session ? [session, legacyKey] : [session];
-        for (const sk of scanKeys) {
-          const legacyRules = this.rules(sk).filter((r) => !r.geminiCanon && (!best || r.prefixLen > best.rule.prefixLen));
-          if (!legacyRules.length) continue;
-          const lr = matchRule(legacy, legacyRules, { exactMedia: isAnon, onAmbiguous: (a, b) => this.noteAmbiguous(sk, a, b), align: !isAnon });
-          let cand = lr ? { session: sk, rule: lr } : null;
-          if (cand && !cand.rule.aligned && !isAnon) {
-            const lt = this.tolerantMatch(legacy, sk, cand.rule, (r) => !r.geminiCanon);
-            if (lt) cand = { session: sk, rule: lt };
-          }
-          if (cand && (!best || cand.rule.prefixLen > best.rule.prefixLen)) { best = cand; matchedMessages = legacy; }
+    if (isGeminiSess && !ambiguous && legacy) {
+      const scanKeys = legacyKey !== session ? [session, legacyKey] : [session];
+      for (const sk of scanKeys) {
+        const legacyRules = this.rules(sk).filter((r) => !r.geminiCanon && (!best || r.prefixLen > best.rule.prefixLen));
+        if (!legacyRules.length) continue;
+        const lr = matchRule(legacy, legacyRules, { exactMedia: isAnon, onAmbiguous: (a, b) => this.noteAmbiguous(sk, a, b), align: !isAnon });
+        let cand = lr ? { session: sk, rule: lr } : null;
+        if (cand && !cand.rule.aligned && !isAnon) {
+          const lt = this.tolerantMatch(legacy, sk, cand.rule, (r) => !r.geminiCanon);
+          if (lt) cand = { session: sk, rule: lt };
         }
+        if (cand && (!best || cand.rule.prefixLen > best.rule.prefixLen)) { best = cand; matchedMessages = legacy; }
       }
     }
     if (best) {

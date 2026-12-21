@@ -376,7 +376,8 @@ export function mediaOmitFingerprint(messages, rule, carriedMedia = null) {
 export const isIntactResume2 = (messages, rule) => rule.prefixCanon === RESUME2_CANON
   && resume2Matches(messages, rule, rule.prefixHash, rule.media, true);
 // Per message of a prefix, 8 hex digits of its line in the second resume form: stored with a rule (and a fingerprint) so
-// a miss can name the first message that differs even after a restart (log only; never used to match).
+// a miss can name the first message that differs even after a restart, and so `unbackfilledForkConflict` can exclude
+// competitors whose retained head demonstrably differs (never used to accept a match on its own).
 export const prefixDigestsOf = (messages, len, keepHead) => messages.slice(0, len).map((m, i) => sha(resume2Line(m, i, keepHead)).slice(0, 8)).join('');
 
 // Hashes in the first resume form (rules with `prefixCanon: RESUME_CANON`, fingerprints in `<rule>.resume`) were taken on
@@ -607,7 +608,7 @@ function effectiveMediaOmitEntries(r, messages, allRules) {
   return mediaOmitEntries(messages, r.keepHead, r.prefixLen);
 }
 function mediaOmitConflict(a, b, messages, allRules, usedOmit) {
-  if (a.keepHead !== b.keepHead || a.geminiCanon !== 2 || b.geminiCanon !== 2) return false;
+  if (a.keepHead !== b.keepHead || (a.geminiCanon !== 2 && b.geminiCanon !== 2)) return false;
   if (!a.mediaOmit && !b.mediaOmit) return false;
   const aEff = effectiveMediaOmitEntries(a, messages, allRules);
   const bEff = effectiveMediaOmitEntries(b, messages, allRules);
@@ -627,13 +628,14 @@ function mediaOmitConflict(a, b, messages, allRules, usedOmit) {
 function ruleHasAnyMedia(r) {
   return (Array.isArray(r.media) && r.media.length > 0) || ruleAttachmentCount(r) > 0;
 }
-// Check for unbackfilled pre-fix Gemini competitors in the same session that could be ambiguous forks:
+// Check for unbackfilled pre-fix (v2 or legacy) Gemini competitors in the same session that could be ambiguous forks:
 // - When `best` itself is missing original media (including an unbackfilled rollback successor whose ancestry carries
-//   evicted media), any unbackfilled media-bearing non-lineage competitor not ruled out by surviving user media conflicts.
+//   evicted media), any unbackfilled media-bearing non-lineage competitor not ruled out by retained head or surviving
+//   user media conflicts.
 // - Even when `best`'s own media are intact, an unbackfilled non-lineage superset competitor (holding strictly more
-//   media than `now` in `[r.keepHead, r.prefixLen)` and not ruled out by surviving user media) could have evicted its
-//   extra media to look like `best`, and therefore also conflicts.
-function unbackfilledForkConflict(best, messages, allRules) {
+//   media than `now` in `[r.keepHead, r.prefixLen)` and not ruled out by retained head or surviving user media) could
+//   have evicted its extra media to look like `best`, and therefore also conflicts.
+function unbackfilledForkConflict(best, messages, allRules, extraCompetitors = null, legacyMessages = null) {
   if (best.geminiCanon !== 2) return null;
   const baseBest = best.alignedFrom || best;
   const effBest = effectiveMediaOmitEntries(best, messages, allRules);
@@ -642,18 +644,20 @@ function unbackfilledForkConflict(best, messages, allRules) {
     || (!baseBest.mediaOmit && ruleAttachmentCount(baseBest) > nowBestEntries.length);
   const bestIntact = !best.aligned && !bestMissingOriginal
     && (baseBest.mediaOmit || resume2Matches(messages, baseBest, baseBest.prefixHash, baseBest.media, true));
-  for (const r of allRules || []) {
-    if (r === baseBest || r === best || r.geminiCanon !== 2 || r.mediaOmit) continue;
+  const candidates = extraCompetitors?.length ? [...(allRules || []), ...extraCompetitors] : (allRules || []);
+  for (const r of candidates) {
+    if (r === baseBest || r === best || r.mediaOmit) continue;
     if (r.keepHead !== baseBest.keepHead || r.prefixLen >= messages.length) continue;
     if (!ruleHasAnyMedia(r)) continue;
-    if (isAncestorByFrom(baseBest, r, allRules) || isAncestorByFrom(r, baseBest, allRules)) continue;
+    if (isAncestorByFrom(baseBest, r, candidates) || isAncestorByFrom(r, baseBest, candidates)) continue;
     // Eliminate competitors whose retained head demonstrably differs (the retained head is never subject to eviction).
     const rDigests = typeof r.prefixDigests === 'string' ? r.prefixDigests
       : (typeof r.resume2?.digests === 'string' ? r.resume2.digests : null);
-    if (rDigests && rDigests.length >= r.keepHead * 8) {
+    const headMsgs = !r.geminiCanon && legacyMessages ? legacyMessages : messages;
+    if (rDigests && rDigests.length >= r.keepHead * 8 && headMsgs.length >= r.keepHead) {
       let headDiff = false;
       for (let i = 0; i < r.keepHead; i++) {
-        if (rDigests.slice(i * 8, i * 8 + 8) !== lineDigest(messages[i])) { headDiff = true; break; }
+        if (rDigests.slice(i * 8, i * 8 + 8) !== lineDigest(headMsgs[i])) { headDiff = true; break; }
       }
       if (headDiff) continue;
     }
@@ -773,7 +777,7 @@ export function alignedMatch(messages, rule, exactMedia = false) {
 // called. A rule whose media no longer match never conflicts (it does not match), so surviving media still decide.
 // `align`: a rule that misses only because the request's head holds more or fewer effort messages matches through
 // its view in the request's positions (`alignedMatch`); never under the shared `default-` key.
-export function matchRule(messages, rules, { exactMedia = false, onAmbiguous = null, align = false } = {}) {
+export function matchRule(messages, rules, { exactMedia = false, onAmbiguous = null, align = false, extraCompetitors = null, legacyMessages = null } = {}) {
   let best = null;
   const hits = [];
   const usedOmit = new WeakSet();
@@ -807,7 +811,7 @@ export function matchRule(messages, rules, { exactMedia = false, onAmbiguous = n
         || hits.find((r) => r !== best && mediaOmitConflict(r, best, messages, rules, usedOmit));
       if (rival) { onAmbiguous?.(best, rival); return null; }
     }
-    const unbackfilled = unbackfilledForkConflict(best, messages, rules);
+    const unbackfilled = unbackfilledForkConflict(best, messages, rules, extraCompetitors, legacyMessages);
     if (unbackfilled) { onAmbiguous?.(best, unbackfilled); return null; }
   }
   return best;

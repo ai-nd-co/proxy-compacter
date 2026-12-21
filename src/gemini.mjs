@@ -391,7 +391,11 @@ function contentToCanonical(c, index, { isCCPA, pendingCalls, nextSeq, legacyUnw
     } else if (typeof p.text === 'string') {
       if (role === 'user' && !hasFuncResp) {
         if (isCCPA) blocks.push(...(legacyUnwrap ? legacyUnwrapAgyUserText(p.text) : unwrapAgyUserText(p.text)));
-        else blocks.push({ type: 'text', text: p.text });
+        else {
+          const ub = { type: 'text', text: p.text };
+          Object.defineProperty(ub, EXPLICIT_USER_TEXT, { value: true });
+          blocks.push(ub);
+        }
       } else if (hasFuncResp && rawRole === 'model') {
         // Model text sharing a Content with functionResponse must never be attributed to the user/owner.
         // Neutralize any opening or closing system-reminder tag (including whitespace variants) so it stays enclosed.

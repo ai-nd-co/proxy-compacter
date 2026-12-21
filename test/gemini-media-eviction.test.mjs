@@ -1007,8 +1007,11 @@ test('R2-H2 & R4-M2: end-to-end matchAny -> runOnce never selects a Gemini rule 
     claudeStore.publish(claudeSess, { ...rPreFixA, geminiCanon: undefined, _file: undefined, _sigs: undefined });
     assert.equal(claudeStore.matchAny(canonB.messages, claudeSess)?.rule.prefixLen, rPreFixA.prefixLen, 'R4-M2/R5-H2 neg control: Claude session still uses tolerantMatch on this fixture');
 
-    // R5-H2: legacy Gemini rules (no geminiCanon, under gemini-* session key) ALSO refuse tolerantMatch and never contaminate v2 successors!
-    const legacyStore = new RuleStore(path.join(dir, 'lstore'), () => {});
+    // R5-H2 & R6-H1: legacy Gemini rules (no geminiCanon, under gemini-* session key) ALSO refuse tolerantMatch,
+    // never contaminate v2 successors, AND participate in ambiguity detection when the distinguishing image is evicted!
+    const legacyLogs = [];
+    const legacyDir = path.join(dir, 'lstore');
+    const legacyStore = new RuleStore(legacyDir, (l) => legacyLogs.push(l));
     const legacyTrigger = mkTrigger(legacyStore);
     legacyStore.publish(sess, { ...rShort, geminiCanon: undefined, _file: undefined, _sigs: undefined });
     legacyStore.publish(sess, { ...rPreFixA, geminiCanon: undefined, _file: undefined, _sigs: undefined });
@@ -1016,6 +1019,35 @@ test('R2-H2 & R4-M2: end-to-end matchAny -> runOnce never selects a Gemini rule 
     legacyTrigger.onRequest(sess, canonB);
     const rLegacyB = await legacyTrigger.onUsage(sess, { input_tokens: 1e6 }, canonB);
     assert.ok(rLegacyB && rLegacyB.geminiCanon === 2 && rLegacyB.attachments.length === 1 && rLegacyB.attachments[0].source.data === b64('GEN_B'), 'R5-H2: v2 successor after legacy Gemini rules carries GEN_B, never GEN_A');
+
+    // R6-H1: evict GEN_A/GEN_B at message index 9 -> v2 rLegacyB MUST refuse as ambiguous against legacy rPreFixA (and NOT fall back to legacy rShort!), before AND after reopen!
+    const evictedMixed = mk('GEN_B');
+    evictedMixed[9].parts.pop();
+    const canonEvMixed = geminiToCanonical(ccpaReq(evictedMixed));
+    assert.equal(legacyStore.matchAny(canonEvMixed.messages, sess), null, 'R6-H1: evicted mixed-generation legacy/v2 fork refused as ambiguous');
+    assert.ok(legacyLogs.some((l) => /ambiguous/.test(l)), 'R6-H1: ambiguity logged for legacy vs v2 fork');
+    const legacyStoreReopened = new RuleStore(legacyDir, () => {});
+    assert.equal(legacyStoreReopened.matchAny(canonEvMixed.messages, sess), null, 'R6-H1: mixed-generation refusal persists after reopen');
+
+    // R6-H1 positive control: healthy legacy predecessor -> v2 successor (made.from chain) still matches after eviction!
+    const linStore = new RuleStore(path.join(dir, 'lin-legacy'), () => {});
+    const linTrigger = mkTrigger(linStore);
+    const linPre = linStore.publish(sess, { ...rPreFixA, geminiCanon: undefined, _file: undefined, _sigs: undefined });
+    const linGrown = [...mk('GEN_A').slice(0, -1),
+      ...Array.from({ length: 12 }, (_, i) => [
+        { role: 'user', parts: [{ text: `<USER_REQUEST>\nGrow ${i}\n</USER_REQUEST>` }] },
+        { role: 'model', parts: [{ text: `GR ${i} ${pad}` }] },
+      ]).flat(),
+      { role: 'user', parts: [{ text: '<USER_REQUEST>\nEndGrow.\n</USER_REQUEST>' }] },
+    ];
+    const canonLinGrown = geminiToCanonical(ccpaReq(linGrown));
+    assert.equal(linStore.matchAny(canonLinGrown.messages, sess)?.rule.prefixLen, linPre.prefixLen);
+    linTrigger.onRequest(sess, canonLinGrown);
+    const linV2Succ = await linTrigger.onUsage(sess, { input_tokens: 1e6 }, canonLinGrown);
+    assert.ok(linV2Succ && linV2Succ.geminiCanon === 2 && linV2Succ.made?.from === ruleId(linPre));
+    const linEvicted = structuredClone(linGrown);
+    linEvicted[9].parts.pop();
+    assert.equal(linStore.matchAny(geminiToCanonical(ccpaReq(linEvicted)).messages, sess)?.rule.prefixLen, linV2Succ.prefixLen, 'R6-H1 pos: v2 successor of legacy media predecessor still matches after eviction');
 
     // Incoming Gemini request with edited assistant image GEN_B must NOT match rPreFixA via tolerantMatch
     const hitB = store2.matchAny(canonB.messages, sess);
@@ -1361,11 +1393,12 @@ test('R4-H1, R4-M1, R4-M3: intact subset refuses unbackfilled superset fork, rep
     ownerEvictDiff[2].parts[0] = { text: '<USER_REQUEST>\n[Attachment omitted due to token budget: b.jpg]\n</USER_REQUEST>' };
     assert.equal(m1Store.matchAny(geminiToCanonical(ccpaReq(ownerEvictDiff, '33333333-4444-4555-8666-777777777777')).messages, sessOwner), null, 'R5-H1 neg: changing explicit owner omission-shaped text during eviction is rejected');
 
-    // R5-M1: unbackfilled superset competitor with a demonstrably incompatible retained head (keepHead=2, different msg[1]) does NOT suppress intact A!
+    // R5-M1 & R6-L1: unbackfilled superset competitor with a demonstrably incompatible retained head (two leading user turns -> keepHead=2, different msg[1]) does NOT suppress intact A!
     const khStore = new RuleStore(path.join(dir, 'kh'), () => {});
-    const mkKH2 = (headReply, withImg) => [
+    const mkKH2 = (headSecondUser, withImg) => [
       { role: 'user', parts: [{ text: '<USER_REQUEST>\nShared head 0.\n</USER_REQUEST>' }] },
-      { role: 'model', parts: [{ text: headReply }] },
+      { role: 'user', parts: [{ text: `<USER_REQUEST>\n${headSecondUser}\n</USER_REQUEST>` }] },
+      { role: 'model', parts: [{ text: 'First model reply.' }] },
       { role: 'user', parts: withImg
         ? [{ inlineData: { mimeType: 'image/jpeg', data: b64('kh_img') } }, { text: '<USER_REQUEST>\nBody.\n</USER_REQUEST>' }]
         : [{ text: '<USER_REQUEST>\nBody.\n</USER_REQUEST>' }] },
@@ -1374,8 +1407,8 @@ test('R4-H1, R4-M1, R4-M3: intact subset refuses unbackfilled superset fork, rep
         { role: 'user', parts: [{ text: `<USER_REQUEST>\nQ${i}\n</USER_REQUEST>` }] },
       ]).flat(),
     ];
-    const reqKhA = ccpaReq(mkKH2('Head reply A', false), '44444444-5555-4666-8777-888888888888');
-    const reqKhB = ccpaReq(mkKH2('Head reply B', true), '44444444-5555-4666-8777-888888888888');
+    const reqKhA = ccpaReq(mkKH2('Head user A', false), '44444444-5555-4666-8777-888888888888');
+    const reqKhB = ccpaReq(mkKH2('Head user B', true), '44444444-5555-4666-8777-888888888888');
     const canonKhA = geminiToCanonical(reqKhA), canonKhB = geminiToCanonical(reqKhB);
     const sessKh = geminiSessionKey(reqKhA, canonKhA);
     khStore.publish(sessKh, {
@@ -1390,6 +1423,37 @@ test('R4-H1, R4-M1, R4-M3: intact subset refuses unbackfilled superset fork, rep
       summary: 'KHB', attachments: spanAttachments(canonKhB.messages.slice(2, 10), true), geminiCanon: 2,
     });
     assert.equal(khStore.matchAny(canonKhA.messages, sessKh)?.rule.summary, 'KHA', 'R5-M1: unbackfilled superset with incompatible retained head does not block intact A');
+
+    // R6-M1: named direct Gemini (non-CCPA) user text with omission-shaped literal text stays protected during silent eviction!
+    const directConv = [
+      { role: 'user', parts: [{ text: 'Direct start.' }] },
+      { role: 'model', parts: [{ text: 'Ready.' }] },
+      { role: 'user', parts: [
+        { inlineData: { mimeType: 'image/jpeg', data: b64('direct_img') } },
+        { text: '[Attachment omitted due to token budget: a.jpg]' },
+      ] },
+      { role: 'model', parts: [{ text: `Seen. ${pad}` }] },
+      ...Array.from({ length: 8 }, (_, i) => [
+        { role: 'user', parts: [{ text: `Direct Q${i}` }] },
+        { role: 'model', parts: [{ text: `Direct A${i} ${pad}` }] },
+      ]).flat(),
+      { role: 'user', parts: [{ text: 'Direct tail.' }] },
+    ];
+    const directReq = (contents) => ({ model: 'gemini-4-neon-high', sessionId: 'direct-sess-r6m1', contents });
+    const canonDirect = geminiToCanonical(directReq(directConv));
+    const sessDirect = geminiSessionKey(directReq(directConv), canonDirect);
+    assert.match(sessDirect, /^gemini-direct-/);
+    m1Trigger.onRequest(sessDirect, canonDirect);
+    const rDirect = await m1Trigger.onUsage(sessDirect, { input_tokens: 1e6 }, canonDirect);
+    assert.ok(rDirect && rDirect.mediaOmit.media.length === 1);
+    // Silent drop of direct_img with unchanged omission-shaped literal user text matches:
+    const directDropSame = structuredClone(directConv);
+    directDropSame[2].parts.shift();
+    assert.equal(m1Store.matchAny(geminiToCanonical(directReq(directDropSame)).messages, sessDirect)?.rule.prefixLen, rDirect.prefixLen, 'R6-M1 pos: direct Gemini silent eviction with verbatim omission-shaped user text matches');
+    // Changing literal user text from a.jpg to b.jpg during eviction MUST reject!
+    const directDropDiff = structuredClone(directDropSame);
+    directDropDiff[2].parts[0] = { text: '[Attachment omitted due to token budget: b.jpg]' };
+    assert.equal(m1Store.matchAny(geminiToCanonical(directReq(directDropDiff)).messages, sessDirect), null, 'R6-M1 neg: direct Gemini rejects changed literal omission-shaped user text during eviction');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
