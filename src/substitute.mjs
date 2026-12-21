@@ -31,6 +31,8 @@ const AGY_ATTACHMENT_OMITTED_RE = /^(?:  - )?\[Attachment omitted due to token b
 const SYNTHETIC_TOOL_MEDIA = Symbol.for('proxyCompacter.syntheticToolMedia');
 const PROMOTED_TOOL_ID = Symbol.for('proxyCompacter.promotedToolId');
 const FR_PART_TEXT = Symbol.for('proxyCompacter.frPartText');
+const EXPLICIT_USER_TEXT = Symbol.for('proxyCompacter.explicitUserText');
+const isExplicitUserText = (b) => b?.type === 'text' && b[EXPLICIT_USER_TEXT] === true;
 const isMarker = (b) => b.type === 'text' && MEDIA_MARKERS.has(b.text);
 const isMedia = (b) => b.type === 'image' || b.type === 'document' || isMarker(b);
 const isAgyMediaOmissionText = (t) => t === AGY_TURN_MEDIA_OMITTED || AGY_ATTACHMENT_OMITTED_RE.test(t);
@@ -242,8 +244,8 @@ export function mediaOmitCanon(msg, msgIdx = -1, info = null) {
       content = content
         .filter((b, j, all) => !isTrailingToolLoaded(all, j)
           && !(b && (b.type === 'image' || b.type === 'document'
-            || ((hasTopMedia || hasToolResult) && isAgyMediaOmission(b))
-            || (hasTopMedia && isEmptyText(b)))))
+            || (!isExplicitUserText(b) && (hasTopMedia || hasToolResult) && isAgyMediaOmission(b))
+            || (!isExplicitUserText(b) && hasTopMedia && isEmptyText(b)))))
         .map((b) => (b?.type === 'tool_result' ? (toolSlotSet ? stripToolResultMediaOmit(b, msgIdx, toolSlotSet) : stripCC(b, false)) : stripCC(b, false)));
     } else {
       content = content.map((b) => stripCC(b, false));
@@ -332,16 +334,6 @@ function isSubseqExact(stored, now) {
   let si = 0;
   for (let ni = 0; ni < now.length; ni++) {
     while (si < stored.length && stored[si] !== now[ni]) si++;
-    if (si >= stored.length) return false;
-    si++;
-  }
-  return true;
-}
-function isSubseqMedia(stored, now) {
-  let si = 0;
-  for (let ni = 0; ni < now.length; ni++) {
-    const n = now[ni];
-    while (si < stored.length && stored[si] !== n && !(stored[si].startsWith('m:') && n.startsWith('x:'))) si++;
     if (si >= stored.length) return false;
     si++;
   }
@@ -655,6 +647,16 @@ function unbackfilledForkConflict(best, messages, allRules) {
     if (r.keepHead !== baseBest.keepHead || r.prefixLen >= messages.length) continue;
     if (!ruleHasAnyMedia(r)) continue;
     if (isAncestorByFrom(baseBest, r, allRules) || isAncestorByFrom(r, baseBest, allRules)) continue;
+    // Eliminate competitors whose retained head demonstrably differs (the retained head is never subject to eviction).
+    const rDigests = typeof r.prefixDigests === 'string' ? r.prefixDigests
+      : (typeof r.resume2?.digests === 'string' ? r.resume2.digests : null);
+    if (rDigests && rDigests.length >= r.keepHead * 8) {
+      let headDiff = false;
+      for (let i = 0; i < r.keepHead; i++) {
+        if (rDigests.slice(i * 8, i * 8 + 8) !== lineDigest(messages[i])) { headDiff = true; break; }
+      }
+      if (headDiff) continue;
+    }
     // Eliminate demonstrably incompatible forks using surviving user real media on the request.
     const nowUserReal = resumeMediaDigests(messages, r.keepHead, r.prefixLen).filter((d) => d.startsWith('m:'));
     const rUserReal = (r.media || []).filter((d) => d.startsWith('m:'));

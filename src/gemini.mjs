@@ -19,6 +19,7 @@ export const GEMINI_PROTOCOL = Symbol('proxy-compacter.gemini');
 export const SYNTHETIC_TOOL_MEDIA = Symbol.for('proxyCompacter.syntheticToolMedia');
 export const PROMOTED_TOOL_ID = Symbol.for('proxyCompacter.promotedToolId');
 export const FR_PART_TEXT = Symbol.for('proxyCompacter.frPartText');
+export const EXPLICIT_USER_TEXT = Symbol.for('proxyCompacter.explicitUserText');
 export const GEMINI_SKIP_THOUGHT_SIGNATURE = 'skip_thought_signature_validator';
 export const GEMINI_READS_CALL_ID = 'call_proxycompacter_read_';
 
@@ -237,8 +238,11 @@ function unwrapAgyCore(text, legacy) {
     }
     const inner = stripEnvelopeNewlines(text.slice(bodyStart, closeIdx));
     if (inner.length > 0) {
-      if (spec.kind === 'user') blocks.push({ type: 'text', text: inner });
-      else if (spec.kind === 'reminder') blocks.push({ type: 'text', text: `<system-reminder>\n${inner}\n</system-reminder>` });
+      if (spec.kind === 'user') {
+        const ub = { type: 'text', text: inner };
+        Object.defineProperty(ub, EXPLICIT_USER_TEXT, { value: true });
+        blocks.push(ub);
+      } else if (spec.kind === 'reminder') blocks.push({ type: 'text', text: `<system-reminder>\n${inner}\n</system-reminder>` });
       else if (spec.kind === 'notification') blocks.push({ type: 'text', text: `<task-notification>\n${inner}\n</task-notification>` });
     }
     pos = closeIdx + spec.close.length;

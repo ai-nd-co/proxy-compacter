@@ -1663,6 +1663,9 @@ export class RuleStore {
   // Those messages sit inside the span the rule replaces with its summary, so what the model sees is what it saw.
   // Logged once per rule and process. Never across conversations, never for a lined-up match.
   tolerantMatch(messages, session, base, eligible = null) {
+    // Claude-only assistant tool-input re-encoding tolerance: never select an unverified Gemini assistant edit
+    // (covers both v2 and legacy Gemini rules under the disjoint `gemini-` session namespace).
+    if (typeof session === 'string' && session.toLowerCase().startsWith('gemini-')) return null;
     const all = this.rules(session);
     const byId = (id) => all.find((r) => ruleId(r) === id) || null;
     let out = null, diff = null;

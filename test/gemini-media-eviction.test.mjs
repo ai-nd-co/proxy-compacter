@@ -13,6 +13,7 @@ import {
   matchRule,
   mediaOmitEntries,
   mediaOmitPrefixHash,
+  prefixDigestsOf,
   RESUME2_CANON,
   resume2PrefixHash,
   resumeMediaDigests,
@@ -999,11 +1000,22 @@ test('R2-H2 & R4-M2: end-to-end matchAny -> runOnce never selects a Gemini rule 
     assert.equal(rPreFixA.mediaOmit, undefined, 'R4-M2: rPreFixA truly has no mediaOmit');
     assert.equal(rPreFixA.compactedAt[0], rShort.compactedAt[0], 'R4-M2: carriesStack(rPreFixA, rShort) holds');
 
-    // Negative control: an identical non-Gemini (Claude) fixture WITHOUT geminiCanon: 2 DOES select rPreFixA via tolerantMatch
+    // Negative control: an identical Claude session (non-gemini session key, no geminiCanon) DOES select rPreFixA via tolerantMatch
     const claudeStore = new RuleStore(path.join(dir, 'cstore'), () => {});
-    claudeStore.publish(sess, { ...rShort, geminiCanon: undefined, _file: undefined, _sigs: undefined });
-    claudeStore.publish(sess, { ...rPreFixA, geminiCanon: undefined, _file: undefined, _sigs: undefined });
-    assert.equal(claudeStore.matchAny(canonB.messages, sess)?.rule.prefixLen, rPreFixA.prefixLen, 'R4-M2 neg control: without geminiCanon: 2, tolerantMatch DOES fire on this fixture');
+    const claudeSess = 'claude-session-12345678';
+    claudeStore.publish(claudeSess, { ...rShort, geminiCanon: undefined, _file: undefined, _sigs: undefined });
+    claudeStore.publish(claudeSess, { ...rPreFixA, geminiCanon: undefined, _file: undefined, _sigs: undefined });
+    assert.equal(claudeStore.matchAny(canonB.messages, claudeSess)?.rule.prefixLen, rPreFixA.prefixLen, 'R4-M2/R5-H2 neg control: Claude session still uses tolerantMatch on this fixture');
+
+    // R5-H2: legacy Gemini rules (no geminiCanon, under gemini-* session key) ALSO refuse tolerantMatch and never contaminate v2 successors!
+    const legacyStore = new RuleStore(path.join(dir, 'lstore'), () => {});
+    const legacyTrigger = mkTrigger(legacyStore);
+    legacyStore.publish(sess, { ...rShort, geminiCanon: undefined, _file: undefined, _sigs: undefined });
+    legacyStore.publish(sess, { ...rPreFixA, geminiCanon: undefined, _file: undefined, _sigs: undefined });
+    assert.equal(legacyStore.matchAny(canonB.messages, sess)?.rule.prefixLen, rShort.prefixLen, 'R5-H2: legacy Gemini rule does NOT match via tolerantMatch');
+    legacyTrigger.onRequest(sess, canonB);
+    const rLegacyB = await legacyTrigger.onUsage(sess, { input_tokens: 1e6 }, canonB);
+    assert.ok(rLegacyB && rLegacyB.geminiCanon === 2 && rLegacyB.attachments.length === 1 && rLegacyB.attachments[0].source.data === b64('GEN_B'), 'R5-H2: v2 successor after legacy Gemini rules carries GEN_B, never GEN_A');
 
     // Incoming Gemini request with edited assistant image GEN_B must NOT match rPreFixA via tolerantMatch
     const hitB = store2.matchAny(canonB.messages, sess);
@@ -1318,12 +1330,66 @@ test('R4-H1, R4-M1, R4-M3: intact subset refuses unbackfilled superset fork, rep
     assert.ok(rUser && rUser.mediaOmit.media.length === 1);
     const userDropB = structuredClone(partialUser);
     userDropB[2].parts.splice(1, 1);
-    assert.equal(m1Store.matchAny(geminiToCanonical(ccpaReq(userDropB, '22222222-3333-4444-8555-666666666666')).messages, sessUser)?.rule.prefixLen, rUser.prefixLen, 'R4-M1b: standalone user turn eviction after prior omission note still matches');
+    assert.equal(m1Store.matchAny(geminiToCanonical(ccpaReq(userDropB, '22222222-3333-4444-8555-666666666666')).messages, sessUser)?.rule.prefixLen, rUser.prefixLen, 'R4-M1b: standalone user turn silent eviction after prior omission note still matches');
+    const userNoteB = structuredClone(partialUser);
+    userNoteB[2].parts[1] = { text: '[Attachment omitted due to token budget: surviving_u.jpg]' };
+    assert.equal(m1Store.matchAny(geminiToCanonical(ccpaReq(userNoteB, '22222222-3333-4444-8555-666666666666')).messages, sessUser)?.rule.prefixLen, rUser.prefixLen, 'R4-M1b: standalone user turn second-note eviction after prior omission note still matches');
 
     // R4-M3: ordinary Gemini resume2 matching MUST reject replacing a standalone user image with a Claude removal marker!
     const userClaudeMarker = structuredClone(partialUser);
     userClaudeMarker[2].parts[1] = { text: '(media removed — rejected by API)' };
     assert.equal(m1Store.matchAny(geminiToCanonical(ccpaReq(userClaudeMarker, '22222222-3333-4444-8555-666666666666')).messages, sessUser), null, 'R4-M3: Gemini rejects substituting a user image with Claude removal-marker text');
+
+    // R5-H1: explicit owner <USER_REQUEST> text that resembles an AGY omission note on a media turn is NEVER stripped!
+    const ownerOmitConv = structuredClone(partialUser);
+    ownerOmitConv[2].parts = [
+      { inlineData: { mimeType: 'image/jpeg', data: b64('owner_img') } },
+      { text: '<USER_REQUEST>\n[Attachment omitted due to token budget: a.jpg]\n</USER_REQUEST>' },
+    ];
+    const reqOwner = ccpaReq(ownerOmitConv, '33333333-4444-4555-8666-777777777777');
+    const canonOwner = geminiToCanonical(reqOwner);
+    const sessOwner = geminiSessionKey(reqOwner, canonOwner);
+    m1Trigger.onRequest(sessOwner, canonOwner);
+    const rOwner = await m1Trigger.onUsage(sessOwner, { input_tokens: 1e6 }, canonOwner);
+    assert.ok(rOwner && rOwner.mediaOmit.media.length === 1);
+    // Evicting the image while keeping the exact owner <USER_REQUEST> text still matches:
+    const ownerEvictSame = structuredClone(ownerOmitConv);
+    ownerEvictSame[2].parts.shift();
+    assert.equal(m1Store.matchAny(geminiToCanonical(ccpaReq(ownerEvictSame, '33333333-4444-4555-8666-777777777777')).messages, sessOwner)?.rule.prefixLen, rOwner.prefixLen, 'R5-H1 pos: eviction with verbatim omission-shaped owner text matches');
+    // Evicting the image AND changing the owner <USER_REQUEST> text from a.jpg to b.jpg MUST reject!
+    const ownerEvictDiff = structuredClone(ownerEvictSame);
+    ownerEvictDiff[2].parts[0] = { text: '<USER_REQUEST>\n[Attachment omitted due to token budget: b.jpg]\n</USER_REQUEST>' };
+    assert.equal(m1Store.matchAny(geminiToCanonical(ccpaReq(ownerEvictDiff, '33333333-4444-4555-8666-777777777777')).messages, sessOwner), null, 'R5-H1 neg: changing explicit owner omission-shaped text during eviction is rejected');
+
+    // R5-M1: unbackfilled superset competitor with a demonstrably incompatible retained head (keepHead=2, different msg[1]) does NOT suppress intact A!
+    const khStore = new RuleStore(path.join(dir, 'kh'), () => {});
+    const mkKH2 = (headReply, withImg) => [
+      { role: 'user', parts: [{ text: '<USER_REQUEST>\nShared head 0.\n</USER_REQUEST>' }] },
+      { role: 'model', parts: [{ text: headReply }] },
+      { role: 'user', parts: withImg
+        ? [{ inlineData: { mimeType: 'image/jpeg', data: b64('kh_img') } }, { text: '<USER_REQUEST>\nBody.\n</USER_REQUEST>' }]
+        : [{ text: '<USER_REQUEST>\nBody.\n</USER_REQUEST>' }] },
+      ...Array.from({ length: 6 }, (_, i) => [
+        { role: 'model', parts: [{ text: `M${i} ${pad}` }] },
+        { role: 'user', parts: [{ text: `<USER_REQUEST>\nQ${i}\n</USER_REQUEST>` }] },
+      ]).flat(),
+    ];
+    const reqKhA = ccpaReq(mkKH2('Head reply A', false), '44444444-5555-4666-8777-888888888888');
+    const reqKhB = ccpaReq(mkKH2('Head reply B', true), '44444444-5555-4666-8777-888888888888');
+    const canonKhA = geminiToCanonical(reqKhA), canonKhB = geminiToCanonical(reqKhB);
+    const sessKh = geminiSessionKey(reqKhA, canonKhA);
+    khStore.publish(sessKh, {
+      keepHead: 2, prefixLen: 10, prefixHash: resume2PrefixHash(canonKhA.messages, 10, 2),
+      prefixCanon: RESUME2_CANON, media: [], prefixDigests: prefixDigestsOf(canonKhA.messages, 10, 2),
+      summary: 'KHA', attachments: [], geminiCanon: 2,
+    });
+    khStore.publish(sessKh, {
+      keepHead: 2, prefixLen: 10, prefixHash: resume2PrefixHash(canonKhB.messages, 10, 2),
+      prefixCanon: RESUME2_CANON, media: resumeMediaDigests(canonKhB.messages, 2, 10),
+      prefixDigests: prefixDigestsOf(canonKhB.messages, 10, 2),
+      summary: 'KHB', attachments: spanAttachments(canonKhB.messages.slice(2, 10), true), geminiCanon: 2,
+    });
+    assert.equal(khStore.matchAny(canonKhA.messages, sessKh)?.rule.summary, 'KHA', 'R5-M1: unbackfilled superset with incompatible retained head does not block intact A');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
