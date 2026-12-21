@@ -1279,7 +1279,7 @@ function ruleMedia(M, prev, c) {
   // (not merely length) so an alternative surviving media subset after Gemini eviction never corrupts ordinary `media`.
   const prevMedia = prev ? ruleMediaList(prev) : null;
   const curPrevMedia = prev && prev.keepHead === c.keepHead && prev.prefixLen <= c.cut ? resumeMediaDigests(M, c.keepHead, prev.prefixLen) : null;
-  const carried = !!prevMedia && !!curPrevMedia && mediaCompatible(prevMedia, curPrevMedia, false);
+  const carried = !!prevMedia && !!curPrevMedia && mediaCompatible(prevMedia, curPrevMedia, prev.geminiCanon === 2);
   return carried ? [...prevMedia, ...resumeMediaDigests(M, prev.prefixLen, c.cut)] : resumeMediaDigests(M, c.keepHead, c.cut);
 }
 function ruleMediaOmit(M, prev, c) {

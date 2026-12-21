@@ -956,53 +956,62 @@ test('R2-H1 & R2-M1: assistant-only unbackfilled fork blocked, while surviving d
   }
 });
 
-test('R2-H2: end-to-end matchAny -> runOnce never selects a Gemini rule via tolerantMatch when assistant image changed', async () => {
+test('R2-H2 & R4-M2: end-to-end matchAny -> runOnce never selects a Gemini rule via tolerantMatch when assistant image changed', async () => {
   const dir = tmpDir();
   try {
     const store = new RuleStore(path.join(dir, 'store'), () => {});
     const trigger = mkTrigger(store);
     const pad = 'e'.repeat(12_000);
+    // Place the assistant image at i === 3 (message index 9): strictly inside [max(keepHead, rShort.prefixLen), rA.prefixLen - 3)
     const mk = (tag) => [
       { role: 'user', parts: [{ text: '<USER_REQUEST>\nStart.\n</USER_REQUEST>' }] },
       { role: 'model', parts: [{ text: 'Ready.' }] },
       ...Array.from({ length: 14 }, (_, i) => [
         { role: 'user', parts: [{ text: `<USER_REQUEST>\nTurn ${i}.\n</USER_REQUEST>` }] },
-        { role: 'model', parts: i === 6 ? [{ text: `Img ${pad}` }, { inlineData: { mimeType: 'image/png', data: b64(tag) } }] : [{ text: `Reply ${i} ${pad}` }] },
+        { role: 'model', parts: i === 3 ? [{ text: `Img ${pad}` }, { inlineData: { mimeType: 'image/png', data: b64(tag) } }] : [{ text: `Reply ${i} ${pad}` }] },
       ]).flat(),
       { role: 'user', parts: [{ text: '<USER_REQUEST>\nTail.\n</USER_REQUEST>' }] },
     ];
     const canonA = geminiToCanonical(ccpaReq(mk('GEN_A')));
     const canonB = geminiToCanonical(ccpaReq(mk('GEN_B')));
     const sess = geminiSessionKey(ccpaReq(mk('GEN_A')), canonA);
-    // Compact A -> produces rule with real prefixDigests and attachment GEN_A
+    // Compact A in scratch `store` purely to obtain real prefixLen / prefixHash / prefixDigests / attachments
     trigger.onRequest(sess, canonA);
     const rA = await trigger.onUsage(sess, { input_tokens: 1e6 }, canonA);
     assert.ok(rA && rA.attachments.length === 1);
-    // Seed a pre-fix rule rA (no mediaOmit, real prefixDigests, assistant image GEN_A) plus shorter ancestor rShort
-    // with 2 shared compactedAt timestamps so carriesStack(rA, rShort) is TRUE and tolerantMatch would fire if allowed
-    const rShort = store.publish(sess, {
+    const editedIdx = 9;
+    assert.ok(editedIdx >= 6 && editedIdx < rA.prefixLen - 3, `editedIdx=${editedIdx} must lie outside TOLERANT_TAIL (prefixLen=${rA.prefixLen})`);
+
+    // Publish rShort + genuine pre-fix rPreFixA (NO mediaOmit) DIRECTLY into fresh store2 (no ruleId collision!)
+    const store2 = new RuleStore(path.join(dir, 'store2'), () => {});
+    const trigger2 = mkTrigger(store2);
+    const rShort = store2.publish(sess, {
       keepHead: 1, prefixLen: 6, prefixHash: resume2PrefixHash(canonA.messages, 6, 1),
       prefixCanon: RESUME2_CANON, media: [], compactedAt: ['2026-12-20T00:00:00.000Z'],
       summary: 'S0', geminiCanon: 2,
     });
-    const rPreFixA = store.publish(sess, {
+    const rPreFixA = store2.publish(sess, {
       keepHead: 1, prefixLen: rA.prefixLen, prefixHash: rA.prefixHash,
       prefixCanon: RESUME2_CANON, media: [], prefixDigests: rA.prefixDigests,
       compactedAt: ['2026-12-20T00:00:00.000Z', '2026-12-20T01:00:00.000Z'],
       summary: 'SA', attachments: rA.attachments, geminiCanon: 2,
     });
-    // Remove rA (which has mediaOmit) from a fresh store holding only rShort + pre-fix rPreFixA
-    const store2 = new RuleStore(path.join(dir, 'store2'), () => {});
-    const trigger2 = mkTrigger(store2);
-    store2.publish(sess, { ...rShort, _file: undefined, _sigs: undefined });
-    store2.publish(sess, { ...rPreFixA, _file: undefined, _sigs: undefined });
-    // Incoming request with edited assistant image GEN_B must NOT match rPreFixA via tolerantMatch
+    assert.equal(rPreFixA.mediaOmit, undefined, 'R4-M2: rPreFixA truly has no mediaOmit');
+    assert.equal(rPreFixA.compactedAt[0], rShort.compactedAt[0], 'R4-M2: carriesStack(rPreFixA, rShort) holds');
+
+    // Negative control: an identical non-Gemini (Claude) fixture WITHOUT geminiCanon: 2 DOES select rPreFixA via tolerantMatch
+    const claudeStore = new RuleStore(path.join(dir, 'cstore'), () => {});
+    claudeStore.publish(sess, { ...rShort, geminiCanon: undefined, _file: undefined, _sigs: undefined });
+    claudeStore.publish(sess, { ...rPreFixA, geminiCanon: undefined, _file: undefined, _sigs: undefined });
+    assert.equal(claudeStore.matchAny(canonB.messages, sess)?.rule.prefixLen, rPreFixA.prefixLen, 'R4-M2 neg control: without geminiCanon: 2, tolerantMatch DOES fire on this fixture');
+
+    // Incoming Gemini request with edited assistant image GEN_B must NOT match rPreFixA via tolerantMatch
     const hitB = store2.matchAny(canonB.messages, sess);
-    assert.equal(hitB?.rule.prefixLen, rShort.prefixLen, 'R2-H2/R3-L1: Gemini tolerantMatch disabled, rPreFixA not selected');
+    assert.equal(hitB?.rule.prefixLen, rShort.prefixLen, 'R2-H2/R4-M2: Gemini tolerantMatch disabled, rPreFixA not selected');
     // And running full compaction on GEN_B publishes a rule carrying GEN_B (never GEN_A from rPreFixA)
     trigger2.onRequest(sess, canonB);
     const rB = await trigger2.onUsage(sess, { input_tokens: 1e6 }, canonB);
-    assert.ok(rB && rB.attachments.length === 1 && rB.attachments[0].source.data === b64('GEN_B'), 'R2-H2/R3-L1: published successor carries GEN_B, never contaminated by GEN_A');
+    assert.ok(rB && rB.attachments.length === 1 && rB.attachments[0].source.data === b64('GEN_B'), 'R2-H2/R4-M2: published successor carries GEN_B, never contaminated by GEN_A');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1223,10 +1232,98 @@ test('R3-H3 & R3-M2: unaffected tool slot response.output stays verbatim during 
     const canonRestored = geminiToCanonical(ccpaReq(fullyRestored));
     assert.equal(store.matchAny(canonRestored.messages, sess)?.rule.prefixLen, r2.prefixLen, 'R3-M2: full restoration of all 6 original images still matches reduced chained rule R2');
 
-    // Negative control on restored R2: changing text on the restored request still fails (evictedSlots is empty!)
+    // Negative control on restored R2: changing text on the restored request still fails
     const restoredDiffText = structuredClone(fullyRestored);
     restoredDiffText[3].parts[5].functionResponse.response.output = '[Attachment omitted due to token budget: b.jpg]';
     assert.equal(store.matchAny(geminiToCanonical(ccpaReq(restoredDiffText)).messages, sess), null, 'R3-M2 neg: text change on fully restored request is rejected');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R4-H1, R4-M1, R4-M3: intact subset refuses unbackfilled superset fork, repeated eviction after prior omission survives, and ordinary Gemini rejects Claude markers', async () => {
+  const dir = tmpDir();
+  try {
+    // R4-H1: A has [s2..s6] (5 images, fingerprinted); B has [B1, s2..s6] (6 images, pre-fix unbackfilled).
+    // When B1 is evicted from B, the request matches A intact — MUST still refuse as ambiguous (before & after restart)!
+    const h1Dir = path.join(dir, 'h1');
+    const cB = buildParallelImageConv({ imageTags: ['B1', 's2', 's3', 's4', 's5', 's6'] });
+    const cA = evictInlineImages(cB, 1, 'drop');
+    const canonA = geminiToCanonical(ccpaReq(cA));
+    const canonB = geminiToCanonical(ccpaReq(cB));
+    const sess1 = geminiSessionKey(ccpaReq(cB), canonB);
+    const h1Store1 = new RuleStore(h1Dir, () => {});
+    h1Store1.publish(sess1, {
+      keepHead: 1, prefixLen: 10, prefixHash: resume2PrefixHash(canonA.messages, 10, 1),
+      prefixCanon: RESUME2_CANON, media: resumeMediaDigests(canonA.messages, 1, 10),
+      mediaOmit: { v: 1, hash: mediaOmitPrefixHash(canonA.messages, 10, 1), media: mediaOmitEntries(canonA.messages, 1, 10) },
+      summary: 'SA', attachments: spanAttachments(canonA.messages.slice(1, 10), true), geminiCanon: 2,
+    });
+    h1Store1.publish(sess1, {
+      keepHead: 1, prefixLen: 10, prefixHash: resume2PrefixHash(canonB.messages, 10, 1),
+      prefixCanon: RESUME2_CANON, media: resumeMediaDigests(canonB.messages, 1, 10),
+      summary: 'SB', attachments: spanAttachments(canonB.messages.slice(1, 10), true), geminiCanon: 2,
+    });
+    assert.equal(h1Store1.matchAny(canonA.messages, sess1), null, 'R4-H1: intact subset A refused against unbackfilled superset B');
+    const h1Store2 = new RuleStore(h1Dir, () => {});
+    assert.equal(h1Store2.matchAny(canonA.messages, sess1), null, 'R4-H1: refusal persists across restart');
+    // Intact B (all 6 images present) still matches B cleanly (A is subset, not superset)
+    assert.equal(h1Store2.matchAny(canonB.messages, sess1)?.rule.summary, 'SB', 'R4-H1 pos: intact superset B still matches cleanly');
+
+    // R4-M1a: tool slot starts with an existing fr.parts omission note + surviving image B -> save R1 -> evict B silently AND with note -> still matches!
+    const m1Store = new RuleStore(path.join(dir, 'm1'), () => {});
+    const m1Trigger = mkTrigger(m1Store);
+    const partialTool = buildParallelImageConv({ imageTags: ['imgB'], extraTurns: 8 });
+    partialTool[3].parts[0].functionResponse.parts = [
+      { text: '[Attachment omitted due to token budget: a.jpg]' },
+      { inlineData: { mimeType: 'image/jpeg', data: b64('imgB') } },
+    ];
+    const canonPartialTool = geminiToCanonical(ccpaReq(partialTool));
+    const sessTool = geminiSessionKey(ccpaReq(partialTool), canonPartialTool);
+    m1Trigger.onRequest(sessTool, canonPartialTool);
+    const rTool = await m1Trigger.onUsage(sessTool, { input_tokens: 1e6 }, canonPartialTool);
+    assert.ok(rTool && rTool.mediaOmit.media.length === 1);
+    const toolDropB = structuredClone(partialTool);
+    toolDropB[3].parts[0].functionResponse.parts = [{ text: '[Attachment omitted due to token budget: a.jpg]' }];
+    assert.equal(m1Store.matchAny(geminiToCanonical(ccpaReq(toolDropB)).messages, sessTool)?.rule.prefixLen, rTool.prefixLen, 'R4-M1a: silent eviction of B after prior fr.parts omission note still matches');
+    const toolNoteB = structuredClone(partialTool);
+    toolNoteB[3].parts[0].functionResponse.parts = [
+      { text: '[Attachment omitted due to token budget: a.jpg]' },
+      { text: '[Attachment omitted due to token budget: b.jpg]' },
+    ];
+    assert.equal(m1Store.matchAny(geminiToCanonical(ccpaReq(toolNoteB)).messages, sessTool)?.rule.prefixLen, rTool.prefixLen, 'R4-M1a: note-based eviction of B after prior fr.parts omission note still matches');
+
+    // R4-M1b: standalone user media turn starts with existing omission note + surviving image B -> save R1 -> evict B -> still matches!
+    const pad = 'm'.repeat(12_000);
+    const partialUser = [
+      { role: 'user', parts: [{ text: '<USER_REQUEST>\nStart.\n</USER_REQUEST>' }] },
+      { role: 'model', parts: [{ text: 'Ok.' }] },
+      { role: 'user', parts: [
+        { text: '[Attachment omitted due to token budget: prev.jpg]' },
+        { inlineData: { mimeType: 'image/jpeg', data: b64('surviving_u') } },
+        { text: '<USER_REQUEST>\nInspect.\n</USER_REQUEST>' },
+      ] },
+      { role: 'model', parts: [{ text: `Done. ${pad}` }] },
+      ...Array.from({ length: 8 }, (_, i) => [
+        { role: 'user', parts: [{ text: `<USER_REQUEST>\nU${i}\n</USER_REQUEST>` }] },
+        { role: 'model', parts: [{ text: `A${i} ${pad}` }] },
+      ]).flat(),
+      { role: 'user', parts: [{ text: '<USER_REQUEST>\nTail.\n</USER_REQUEST>' }] },
+    ];
+    const reqUser = ccpaReq(partialUser, '22222222-3333-4444-8555-666666666666');
+    const canonPartialUser = geminiToCanonical(reqUser);
+    const sessUser = geminiSessionKey(reqUser, canonPartialUser);
+    m1Trigger.onRequest(sessUser, canonPartialUser);
+    const rUser = await m1Trigger.onUsage(sessUser, { input_tokens: 1e6 }, canonPartialUser);
+    assert.ok(rUser && rUser.mediaOmit.media.length === 1);
+    const userDropB = structuredClone(partialUser);
+    userDropB[2].parts.splice(1, 1);
+    assert.equal(m1Store.matchAny(geminiToCanonical(ccpaReq(userDropB, '22222222-3333-4444-8555-666666666666')).messages, sessUser)?.rule.prefixLen, rUser.prefixLen, 'R4-M1b: standalone user turn eviction after prior omission note still matches');
+
+    // R4-M3: ordinary Gemini resume2 matching MUST reject replacing a standalone user image with a Claude removal marker!
+    const userClaudeMarker = structuredClone(partialUser);
+    userClaudeMarker[2].parts[1] = { text: '(media removed — rejected by API)' };
+    assert.equal(m1Store.matchAny(geminiToCanonical(ccpaReq(userClaudeMarker, '22222222-3333-4444-8555-666666666666')).messages, sessUser), null, 'R4-M3: Gemini rejects substituting a user image with Claude removal-marker text');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

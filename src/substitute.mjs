@@ -186,10 +186,11 @@ export const resume2PrefixHash = (messages, len, keepHead) => sha(messages.slice
 // from old functionResponse/user turns (or substitutes an AGY budget-omission note), which removes both the promoted
 // top-level image/document block and gemini.mjs's synthetic `[tool media: <mime>]` tag inside tool_result.content.
 // `mediaOmitCanon` is applied ONLY to message indices that actually held media in `rule.mediaOmit.media` (every other
-// prefix message uses strict `resume2Canon`, and the retained head uses `canon()`), so literal non-media text on
-// non-media turns is never stripped. `mediaOmitEntries` tags every media block with its message index (and originating
-// tool_use_id for promoted/nested tool media) so surviving media per slot must be an ordered subsequence of stored media.
-// Scoped strictly to non-anonymous Gemini rules (`rule.geminiCanon === 2`) that actually held media (`media.length > 0`).
+// prefix message uses strict `geminiStrictCanon`, and the retained head uses `canon()`), so literal non-media text and
+// Claude removal markers on non-media turns are never stripped or collapsed. `mediaOmitEntries` tags every media block
+// with its message index (and originating tool_use_id for promoted/nested tool media) so surviving media per slot must
+// be an ordered subsequence of stored media. Scoped strictly to non-anonymous Gemini rules (`rule.geminiCanon === 2`)
+// that actually held media (`media.length > 0`).
 const isEmptyText = (b) => b?.type === 'text' && b.text === '';
 // Strict non-media canonicalization for Gemini turns that held NO media: identical to resume2Canon except
 // Claude MEDIA_MARKERS are NOT collapsed to MEDIA placeholders, so literal marker text stays exact.
@@ -206,47 +207,44 @@ function geminiStrictCanon(msg) {
   if (msg && typeof msg === 'object') geminiStrictCache.set(msg, s);
   return s;
 }
-const stripToolResultMediaOmit = (b, msgIdx, toolSlotSet, evictedSlots) => {
+const stripToolResultMediaOmit = (b, msgIdx, toolSlotSet) => {
   const { cache_control, ...rest } = b;
   const tid = typeof rest.tool_use_id === 'string' ? rest.tool_use_id : null;
   const slotKey = tid ? `${msgIdx}@${tid}` : null;
   // Only normalize tool_result blocks whose tool_use_id actually had stored media in this rule; unrelated tool results
   // keep their content 100% verbatim. Within an affected tool_result, `fr.response.output` is NEVER stripped — only
-  // synthetic `[tool media: ...]` tags, media blocks, and `fr.parts` omission notes (when that slot actually lost media).
+  // synthetic `[tool media: ...]` tags, media blocks, and AGY `fr.parts` omission notes (tagged with `FR_PART_TEXT`)
+  // are stripped symmetrically at both save and match time so repeated evictions in one slot stay hash-invariant.
   if (!slotKey || !toolSlotSet.has(slotKey)) return stripCC(b, false);
-  const slotEvicted = evictedSlots ? evictedSlots.has(slotKey) : false;
   const items = typeof rest.content === 'string'
     ? (rest.content.length ? [{ type: 'text', text: rest.content }] : [])
     : (Array.isArray(rest.content) ? rest.content : null);
   if (items) {
     rest.content = items
       .filter((x) => x && typeof x === 'object' && x.type !== 'image' && x.type !== 'document' && !isSyntheticToolMedia(x)
-        && !(slotEvicted && x[FR_PART_TEXT] === true && isAgyMediaOmission(x)))
+        && !(x[FR_PART_TEXT] === true && isAgyMediaOmission(x)))
       .map((x) => stripCC(x, false));
   }
   return rest;
 };
-export function mediaOmitCanon(msg, msgIdx = -1, toolSlotSet = null, evictedSlots = null) {
+export function mediaOmitCanon(msg, msgIdx = -1, info = null) {
   let content = typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : msg.content;
-  const msgKey = String(msgIdx);
-  // Top-level omission notes / empty fallback placeholders are stripped ONLY when top-level media on this message
-  // (or, for sibling model-role functionResponse omission notes, any media on this message) actually went missing.
-  const topEvicted = evictedSlots ? evictedSlots.has(msgKey) : false;
-  const anyMsgEvicted = evictedSlots ? (topEvicted || evictedSlots.has(`msg:${msgIdx}`)) : false;
+  const toolSlotSet = info?.toolSlots || null;
+  const hasTopMedia = info ? info.topMsgs.has(msgIdx) : true;
   if (Array.isArray(content)) {
     if (msg.role === 'assistant') {
       content = content
         .filter((b) => !(b && (isThinking(b) || b.type === 'image' || b.type === 'document'
-          || (topEvicted && (isAgyMediaOmission(b) || isEmptyText(b))))))
+          || (hasTopMedia && (isAgyMediaOmission(b) || isEmptyText(b))))))
         .map((b) => stripCC(b, false));
     } else if (msg.role === 'user') {
       const hasToolResult = content.some((b) => b?.type === 'tool_result');
       content = content
         .filter((b, j, all) => !isTrailingToolLoaded(all, j)
           && !(b && (b.type === 'image' || b.type === 'document'
-            || ((hasToolResult ? anyMsgEvicted : topEvicted) && isAgyMediaOmission(b))
-            || (topEvicted && isEmptyText(b)))))
-        .map((b) => (b?.type === 'tool_result' ? (toolSlotSet ? stripToolResultMediaOmit(b, msgIdx, toolSlotSet, evictedSlots) : stripCC(b, false)) : stripCC(b, false)));
+            || ((hasTopMedia || hasToolResult) && isAgyMediaOmission(b))
+            || (hasTopMedia && isEmptyText(b)))))
+        .map((b) => (b?.type === 'tool_result' ? (toolSlotSet ? stripToolResultMediaOmit(b, msgIdx, toolSlotSet) : stripCC(b, false)) : stripCC(b, false)));
     } else {
       content = content.map((b) => stripCC(b, false));
     }
@@ -255,6 +253,7 @@ export function mediaOmitCanon(msg, msgIdx = -1, toolSlotSet = null, evictedSlot
 }
 function mediaSlotInfoOf(entries) {
   const msgIndices = new Set();
+  const topMsgs = new Set();
   const toolSlots = new Set();
   for (const e of entries || []) {
     const m = MEDIA_OMIT_ENTRY_RE.exec(e);
@@ -262,35 +261,16 @@ function mediaSlotInfoOf(entries) {
     const idx = Number(m[1]);
     msgIndices.add(idx);
     if (m[2]) toolSlots.add(`${idx}@${m[2]}`);
+    else topMsgs.add(idx);
   }
-  return { msgIndices, toolSlots };
+  return { msgIndices, topMsgs, toolSlots };
 }
-function evictedSlotSetOf(storedEntries, nowEntries) {
-  const countBySlot = (list) => {
-    const map = new Map();
-    for (const e of list || []) {
-      const m = MEDIA_OMIT_ENTRY_RE.exec(e);
-      if (!m) continue;
-      const key = m[2] ? `${m[1]}@${m[2]}` : m[1];
-      map.set(key, (map.get(key) || 0) + 1);
-      const mk = `msg:${m[1]}`;
-      map.set(mk, (map.get(mk) || 0) + 1);
-    }
-    return map;
-  };
-  const s = countBySlot(storedEntries), n = countBySlot(nowEntries);
-  const out = new Set();
-  for (const [k, sc] of s) if ((n.get(k) || 0) < sc) out.add(k);
-  return out;
-}
-const mediaOmitLine = (m, i, keepHead, info, evictedSlots) => (i < keepHead ? canon(m)
-  : info.msgIndices.has(i) ? mediaOmitCanon(m, i, info.toolSlots, evictedSlots) : geminiStrictCanon(m));
-export function mediaOmitPrefixHash(messages, len, keepHead, entries = null, evictedSlots = undefined) {
-  const nowEntries = mediaOmitEntries(messages, keepHead, len);
-  const stored = entries ?? nowEntries;
+const mediaOmitLine = (m, i, keepHead, info) => (i < keepHead ? canon(m)
+  : info.msgIndices.has(i) ? mediaOmitCanon(m, i, info) : geminiStrictCanon(m));
+export function mediaOmitPrefixHash(messages, len, keepHead, entries = null) {
+  const stored = entries ?? mediaOmitEntries(messages, keepHead, len);
   const info = mediaSlotInfoOf(stored);
-  const ev = evictedSlots !== undefined ? evictedSlots : evictedSlotSetOf(stored, nowEntries);
-  return sha(messages.slice(0, len).map((m, i) => mediaOmitLine(m, i, keepHead, info, ev)).join('\n'));
+  return sha(messages.slice(0, len).map((m, i) => mediaOmitLine(m, i, keepHead, info)).join('\n'));
 }
 export function mediaOmitEntries(messages, from, to) {
   const out = [];
@@ -380,9 +360,9 @@ function exactMediaOmitMatch(storedEntries, nowEntries) {
   return storedEntries.length === nowEntries.length && storedEntries.every((e, i) => e === nowEntries[i]);
 }
 // Eviction fallback activates when stored media exist AND either:
-// (a) at least one stored media item is actually missing (strictly scoped to slots that lost media), or
+// (a) at least one stored media item is actually missing, or
 // (b) a reduced chained rule (`mo.reduced === true` or `rule.media` has fewer user media than restored) observes full
-// restoration of all original media (`exactMediaOmitMatch` with `evictedSlots` empty, so all text stays verbatim).
+// restoration of all original media (`exactMediaOmitMatch`).
 // Never excuses a text-only change when all media remain intact on an un-reduced rule.
 function mediaOmitMatches(messages, rule, mo) {
   if (!mo || !Array.isArray(mo.media) || mo.media.length === 0) return false;
@@ -391,8 +371,7 @@ function mediaOmitMatches(messages, rule, mo) {
     && (mo.reduced === true || !mediaCompatible(rule.media, resumeMediaDigests(messages, rule.keepHead, rule.prefixLen), true));
   if (nowEntries.length >= mo.media.length && !restoredReduced) return false;
   if (!mediaOmitCompatible(mo.media, nowEntries)) return false;
-  const evictedSlots = evictedSlotSetOf(mo.media, nowEntries);
-  return mediaOmitPrefixHash(messages, rule.prefixLen, rule.keepHead, mo.media, evictedSlots) === mo.hash;
+  return mediaOmitPrefixHash(messages, rule.prefixLen, rule.keepHead, mo.media) === mo.hash;
 }
 export function mediaOmitFingerprint(messages, rule, carriedMedia = null) {
   const id = ruleId(rule);
@@ -499,7 +478,9 @@ function ruleAttachmentCount(rule) {
 }
 export function rulePrefixMatches(messages, rule, exactMedia = false) {
   if (rule.prefixCanon === RESUME2_CANON) {
-    if (resume2Matches(messages, rule, rule.prefixHash, rule.media, exactMedia)) {
+    // Gemini v2 uses exact ordinary media compatibility (never Claude's removal-marker substitution); Gemini eviction
+    // tolerance runs exclusively through the dedicated `mediaOmitMatches` path below.
+    if (resume2Matches(messages, rule, rule.prefixHash, rule.media, exactMedia || rule.geminiCanon === 2)) {
       // Under exactMedia: true (cross-conversation or anonymous), a Gemini rule that carries evicted original media
       // (either recorded in `mediaOmit.media` or carried in `attachments` across a rollback compaction before backfill)
       // only matches when the request still holds every original media item.
@@ -571,10 +552,8 @@ const mediaConflict = (aligned, a, b, slots) => a.keepHead === b.keepHead && slo
   return true;
 });
 // Two Gemini rules matching one request after media eviction conflict if, within their shared prefix, any message/slot
-// has differing stored media lists (exact equality is required on shared indices, because chained compactions carry
-// their predecessor's `mediaOmit.media` verbatim). One narrow exemption preserves rollback -> re-compaction -> re-upgrade:
-// if the longer rule has no `mediaOmit` (written while rolled back) and its verified `made.from` chain reaches the shorter
-// rule, it is a genuine successor carrying the same attachments, not a competing fork.
+// has differing effective original media lists (reconstructed via `effectiveMediaOmitEntries` across `made.from` ancestry
+// so both chained compactions and rollback successors preserve their ancestor's original media verbatim).
 function shiftedMediaOmitEntries(r) {
   const entries = r?.mediaOmit?.media;
   if (!Array.isArray(entries)) return null;
@@ -656,10 +635,12 @@ function mediaOmitConflict(a, b, messages, allRules, usedOmit) {
 function ruleHasAnyMedia(r) {
   return (Array.isArray(r.media) && r.media.length > 0) || ruleAttachmentCount(r) > 0;
 }
-// When a Gemini rule matches with evicted original media (including an unbackfilled rollback successor whose verified
-// ancestry carries evicted original media), an unbackfilled pre-fix rule in the same session that held any media
-// (user or assistant attachments), could apply to this request length, is neither an ancestor nor a descendant of
-// `best`, and is NOT ruled out by surviving user media could be a competing fork. Refuse ambiguously.
+// Check for unbackfilled pre-fix Gemini competitors in the same session that could be ambiguous forks:
+// - When `best` itself is missing original media (including an unbackfilled rollback successor whose ancestry carries
+//   evicted media), any unbackfilled media-bearing non-lineage competitor not ruled out by surviving user media conflicts.
+// - Even when `best`'s own media are intact, an unbackfilled non-lineage superset competitor (holding strictly more
+//   media than `now` in `[r.keepHead, r.prefixLen)` and not ruled out by surviving user media) could have evicted its
+//   extra media to look like `best`, and therefore also conflicts.
 function unbackfilledForkConflict(best, messages, allRules) {
   if (best.geminiCanon !== 2) return null;
   const baseBest = best.alignedFrom || best;
@@ -667,16 +648,23 @@ function unbackfilledForkConflict(best, messages, allRules) {
   const nowBestEntries = mediaOmitEntries(messages, best.keepHead, best.prefixLen);
   const bestMissingOriginal = !exactMediaOmitMatch(effBest, nowBestEntries)
     || (!baseBest.mediaOmit && ruleAttachmentCount(baseBest) > nowBestEntries.length);
-  // If every original media item of `best` is still intact on this request, no eviction ambiguity exists.
-  if (!best.aligned && !bestMissingOriginal && (baseBest.mediaOmit || resume2Matches(messages, baseBest, baseBest.prefixHash, baseBest.media, false))) return null;
+  const bestIntact = !best.aligned && !bestMissingOriginal
+    && (baseBest.mediaOmit || resume2Matches(messages, baseBest, baseBest.prefixHash, baseBest.media, true));
   for (const r of allRules || []) {
     if (r === baseBest || r === best || r.geminiCanon !== 2 || r.mediaOmit) continue;
     if (r.keepHead !== baseBest.keepHead || r.prefixLen >= messages.length) continue;
     if (!ruleHasAnyMedia(r)) continue;
     if (isAncestorByFrom(baseBest, r, allRules) || isAncestorByFrom(r, baseBest, allRules)) continue;
-    // Eliminate demonstrably incompatible forks using surviving user media on the request.
-    const nowUserMedia = resumeMediaDigests(messages, r.keepHead, r.prefixLen);
-    if (nowUserMedia.length > 0 && !isSubseqMedia(r.media || [], nowUserMedia)) continue;
+    // Eliminate demonstrably incompatible forks using surviving user real media on the request.
+    const nowUserReal = resumeMediaDigests(messages, r.keepHead, r.prefixLen).filter((d) => d.startsWith('m:'));
+    const rUserReal = (r.media || []).filter((d) => d.startsWith('m:'));
+    if (nowUserReal.length > 0 && !isSubseqExact(rUserReal, nowUserReal)) continue;
+    if (bestIntact) {
+      const nowREntries = r.prefixLen === best.prefixLen && r.keepHead === best.keepHead
+        ? nowBestEntries : mediaOmitEntries(messages, r.keepHead, r.prefixLen);
+      const isSuperset = rUserReal.length > nowUserReal.length || ruleAttachmentCount(r) > nowREntries.length;
+      if (!isSuperset) continue;
+    }
     return r;
   }
   return null;

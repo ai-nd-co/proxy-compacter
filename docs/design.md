@@ -456,8 +456,9 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    (`<rule>.resume` / `<rule>.resume2`) on their next exact match. Non-anonymous Gemini rules (`geminiCanon: 2`) that hold media
    also carry `mediaOmit` (and pre-existing rules backfill a rule-bound `<rule>.media-omit` sidecar on their first intact
    `resume2` match) so AGY rolling inline-image eviction inside compacted turns continues matching while non-media turns
-   stay hashed in strict `resume2` form, promoted media stay bound to their `tool_use_id`, and competing or unbackfilled
-   forks are refused as ambiguous. On rollback to a pre-`mediaOmit` build (`a13576c`), new rules stay readable via their
+   stay hashed in strict non-marker form, promoted media stay bound to their `tool_use_id`, and competing or unbackfilled
+   forks are refused as ambiguous (unbackfilled pre-fix assistant-image-only forks fail closed conservatively until
+   backfilled, as pre-fix rules do not store per-message assistant image digests). On rollback to a pre-`mediaOmit` build (`a13576c`), new rules stay readable via their
    standard `resume2` hash, and any successor compacted while rolled back is recognized by its `made.from` lineage on
    re-upgrade. A conversation with rules that matches none logs where it differs
    from its previous request (`note #N no rule matches …`: message index, role, block types, thinking counts; no content).
