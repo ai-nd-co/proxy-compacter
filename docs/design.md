@@ -451,9 +451,16 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
 4. Cut only at an assistant-turn boundary, never inside a tool round.
 5. Match a rule's compacted span in a form a resume cannot change: Claude Code resumed on another model re-sends the
    history without that model's thinking blocks (and without a "Tool loaded." text after a ToolSearch result), so
-   rules hash the span without them and with sorted keys (`prefixCanon: "resume"`); text, tool calls and results and
+   rules hash the span without them and with sorted keys (`prefixCanon: "resume"` / `"resume2"`); text, tool calls and results and
    their order count exactly, the retained head exactly. Older rules record that fingerprint next to them
-   (`<rule>.resume`) on their next exact match. A conversation with rules that matches none logs where it differs
+   (`<rule>.resume` / `<rule>.resume2`) on their next exact match. Non-anonymous Gemini rules (`geminiCanon: 2`) that hold media
+   also carry `mediaOmit` (and pre-existing rules backfill a rule-bound `<rule>.media-omit` sidecar on their first intact
+   `resume2` match) so AGY rolling inline-image eviction inside compacted turns continues matching while non-media turns
+   stay hashed in strict non-marker form, promoted media stay bound to their `tool_use_id`, and competing or unbackfilled
+   forks are refused as ambiguous (unbackfilled pre-fix assistant-image-only forks fail closed conservatively until
+   backfilled, as pre-fix rules do not store per-message assistant image digests). On rollback to a pre-`mediaOmit` build (`a13576c`), new rules stay readable via their
+   standard `resume2` hash, and any successor compacted while rolled back is recognized by its `made.from` lineage on
+   re-upgrade. A conversation with rules that matches none logs where it differs
    from its previous request (`note #N no rule matches …`: message index, role, block types, thinking counts; no content).
 6. Line up the retained head when only Claude Code's effort message moved: a system message with no content and an
    `output_config`, sent after `messages[0]` only to models that take it. A fallback to another model drops it and every

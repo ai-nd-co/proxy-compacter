@@ -16,6 +16,10 @@ import crypto from 'node:crypto';
 import { canon, READS_NOTE, renderChangedFiles, renderSkillsText, sha } from './substitute.mjs';
 
 export const GEMINI_PROTOCOL = Symbol('proxy-compacter.gemini');
+export const SYNTHETIC_TOOL_MEDIA = Symbol.for('proxyCompacter.syntheticToolMedia');
+export const PROMOTED_TOOL_ID = Symbol.for('proxyCompacter.promotedToolId');
+export const FR_PART_TEXT = Symbol.for('proxyCompacter.frPartText');
+export const EXPLICIT_USER_TEXT = Symbol.for('proxyCompacter.explicitUserText');
 export const GEMINI_SKIP_THOUGHT_SIGNATURE = 'skip_thought_signature_validator';
 export const GEMINI_READS_CALL_ID = 'call_proxycompacter_read_';
 
@@ -234,8 +238,11 @@ function unwrapAgyCore(text, legacy) {
     }
     const inner = stripEnvelopeNewlines(text.slice(bodyStart, closeIdx));
     if (inner.length > 0) {
-      if (spec.kind === 'user') blocks.push({ type: 'text', text: inner });
-      else if (spec.kind === 'reminder') blocks.push({ type: 'text', text: `<system-reminder>\n${inner}\n</system-reminder>` });
+      if (spec.kind === 'user') {
+        const ub = { type: 'text', text: inner };
+        Object.defineProperty(ub, EXPLICIT_USER_TEXT, { value: true });
+        blocks.push(ub);
+      } else if (spec.kind === 'reminder') blocks.push({ type: 'text', text: `<system-reminder>\n${inner}\n</system-reminder>` });
       else if (spec.kind === 'notification') blocks.push({ type: 'text', text: `<task-notification>\n${inner}\n</task-notification>` });
     }
     pos = closeIdx + spec.close.length;
@@ -304,8 +311,14 @@ function functionResponseContent(fr) {
     const m = mediaPartToCanonical(ep);
     if (m) {
       media.push(m);
-      blocks.push({ type: 'text', text: `[tool media: ${m.source?.media_type || m.type}]` });
-    } else if (typeof ep.text === 'string') blocks.push({ type: 'text', text: ep.text });
+      const tag = { type: 'text', text: `[tool media: ${m.source?.media_type || m.type}]` };
+      tag[SYNTHETIC_TOOL_MEDIA] = true;
+      blocks.push(tag);
+    } else if (typeof ep.text === 'string') {
+      const tb = { type: 'text', text: ep.text };
+      tb[FR_PART_TEXT] = true;
+      blocks.push(tb);
+    }
     else { try { blocks.push({ type: 'text', text: JSON.stringify(ep) }); } catch {} }
   }
   return { content: blocks.length ? blocks : text, media };
@@ -352,7 +365,10 @@ function contentToCanonical(c, index, { isCCPA, pendingCalls, nextSeq, legacyUnw
         ...(isError ? { is_error: true } : {}),
       });
       // Promote multimodal tool-response parts to top-level user media so spanAttachments & applyGeminiRule carry them.
-      for (const m of frMedia) blocks.push(m);
+      for (const m of frMedia) {
+        m[PROMOTED_TOOL_ID] = callId;
+        blocks.push(m);
+      }
     } else if (p.functionCall) {
       const fc = p.functionCall;
       const fname = typeof fc.name === 'string' ? fc.name : 'unknown';
@@ -375,12 +391,20 @@ function contentToCanonical(c, index, { isCCPA, pendingCalls, nextSeq, legacyUnw
     } else if (typeof p.text === 'string') {
       if (role === 'user' && !hasFuncResp) {
         if (isCCPA) blocks.push(...(legacyUnwrap ? legacyUnwrapAgyUserText(p.text) : unwrapAgyUserText(p.text)));
-        else blocks.push({ type: 'text', text: p.text });
+        else {
+          const ub = { type: 'text', text: p.text };
+          Object.defineProperty(ub, EXPLICIT_USER_TEXT, { value: true });
+          blocks.push(ub);
+        }
       } else if (hasFuncResp && rawRole === 'model') {
         // Model text sharing a Content with functionResponse must never be attributed to the user/owner.
         // Neutralize any opening or closing system-reminder tag (including whitespace variants) so it stays enclosed.
         const safeText = p.text.replace(/<(\/?)\s*system-reminder\b/gi, '< $1system-reminder');
         blocks.push({ type: 'text', text: `<system-reminder>\n${safeText}\n</system-reminder>` });
+      } else if (!isCCPA && role === 'user') {
+        const ub = { type: 'text', text: p.text };
+        Object.defineProperty(ub, EXPLICIT_USER_TEXT, { value: true });
+        blocks.push(ub);
       } else {
         blocks.push({ type: 'text', text: p.text });
       }
