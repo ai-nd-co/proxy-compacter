@@ -9,7 +9,7 @@ import path from 'node:path';
 import { appendPrivate, readArchiveFile, writeFileAtomic } from './safefs.mjs';
 import { agedOutNote, agedOutOf, renderAgedSection, renderArchive } from './archive.mjs';
 import { applyGeminiRule, compactAttachmentForRule, GEMINI_PROTOCOL, geminiToCanonical, isAnonymousGeminiSession, legacyGeminiMessages } from './gemini.mjs';
-import { applyRule, canon, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isToolChange, matchesPrefixDigests, matchRule, mediaDigests, mediaOmitEntries, mediaOmitFingerprint, mediaOmitPrefixHash, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking, validMediaOmit } from './substitute.mjs';
+import { applyRule, canon, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isIntactResume2, isToolChange, matchesPrefixDigests, matchRule, mediaCompatible, mediaDigests, mediaOmitEntries, mediaOmitFingerprint, mediaOmitPrefixHash, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking, validMediaOmit } from './substitute.mjs';
 
 // Conversation key: Claude Code's session id plus a hash of the client's first message. Subagents share the
 // parent's session id but start from a different first message, so each conversation gets its own state/rules.
@@ -1275,22 +1275,23 @@ export const ruleIdOf = (rule) => (rule ? ruleId(rule) : null);
 // request matched them, and an image there that has since become a marker still stands for the original.
 function ruleMedia(M, prev, c) {
   // the previous rule matched this request, so an older one was fingerprinted by matchAny when its media were intact
-  // (ruleMediaList); otherwise the new rule's digests are this request's own. Guard length so a Gemini rule matched
-  // after AGY dropped inlineData (fewer slots than prev.media) keeps `media` aligned with `resume2PrefixHash(M)`.
+  // (ruleMediaList); otherwise the new rule's digests are this request's own. Verify actual per-slot digest compatibility
+  // (not merely length) so an alternative surviving media subset after Gemini eviction never corrupts ordinary `media`.
   const prevMedia = prev ? ruleMediaList(prev) : null;
-  const carried = !!prevMedia && prev.keepHead === c.keepHead && prev.prefixLen <= c.cut
-    && prevMedia.length === resumeMediaDigests(M, c.keepHead, prev.prefixLen).length;
+  const curPrevMedia = prev && prev.keepHead === c.keepHead && prev.prefixLen <= c.cut ? resumeMediaDigests(M, c.keepHead, prev.prefixLen) : null;
+  const carried = !!prevMedia && !!curPrevMedia && mediaCompatible(prevMedia, curPrevMedia, false);
   return carried ? [...prevMedia, ...resumeMediaDigests(M, prev.prefixLen, c.cut)] : resumeMediaDigests(M, c.keepHead, c.cut);
 }
 function ruleMediaOmit(M, prev, c) {
   const prevOmit = prev?.mediaOmit;
   const carried = !!prevOmit && !prev.aligned && prev.keepHead === c.keepHead && prev.prefixLen <= c.cut;
+  const media = carried
+    ? [...prevOmit.media, ...mediaOmitEntries(M, prev.prefixLen, c.cut)]
+    : mediaOmitEntries(M, c.keepHead, c.cut);
   return {
     v: 1,
-    hash: mediaOmitPrefixHash(M, c.cut, c.keepHead),
-    media: carried
-      ? [...prevOmit.media, ...mediaOmitEntries(M, prev.prefixLen, c.cut)]
-      : mediaOmitEntries(M, c.keepHead, c.cut),
+    hash: mediaOmitPrefixHash(M, c.cut, c.keepHead, media),
+    media,
   };
 }
 // The prefix a new rule stores: the resume form, except after an older media-tolerant rule that could not be
@@ -1472,16 +1473,18 @@ export class RuleStore {
             if (!resume2) this.log(`ALARM rule store: unreadable resume fingerprint for ${file}; ignored, recorded again on the next match`);
           }
           let mediaOmit = r.mediaOmit;
+          let mediaOmitFromSidecar = false;
           if (r.geminiCanon === 2 && !mediaOmit && fs.existsSync(mediaOmitFileFor(file))) {
             try {
               const f = JSON.parse(fs.readFileSync(mediaOmitFileFor(file), 'utf8'));
-              if (validMediaOmit(f, r.prefixLen, r.keepHead)) mediaOmit = f;
+              if (validMediaOmit(f, r.prefixLen, r.keepHead, ruleId(r))) { mediaOmit = f; mediaOmitFromSidecar = true; }
             } catch {}
             if (!mediaOmit) this.log(`ALARM rule store: unreadable media-omit fingerprint for ${file}; ignored, recorded again on the next intact match`);
           }
           delete r.resume; delete r.resume2;
           if (r.prefixDigests !== undefined && !validDigests(r.prefixDigests, r.prefixLen)) delete r.prefixDigests;   // diagnostic only
           const rule = { ...r, ...(resume ? { resume } : {}), ...(resume2 ? { resume2 } : {}), ...(mediaOmit ? { mediaOmit } : {}), _file: file, _sigs: sigs, _journalBroken: broken };
+          if (mediaOmitFromSidecar) setHidden(rule, '_mediaOmitFromSidecar', true);
           setHidden(rule, '_sigFile', sigFile);
           setHidden(rule, '_dehydrated', false);
           if (this.keepHydrated > 0) {
@@ -1603,8 +1606,25 @@ export class RuleStore {
       this.log(`[compact] rule store: ${session}: rule prefixLen=${best.rule.alignedFrom.prefixLen} hash=${best.rule.prefixHash.slice(0, 12)} matched with its head lined up (the request has ${Math.abs(d)} effort message(s) ${d > 0 ? 'more' : 'fewer'} before the first answer); applied at prefixLen=${best.rule.prefixLen}`);
     }
     const fresh = best && needsResumeFingerprint(best.rule) && this.recordResume(best.rule, matchedMessages);
-    if (best && !best.rule.aligned && best.rule.geminiCanon === 2 && !best.rule.mediaOmit) {
-      this.recordMediaOmit(best.rule, matchedMessages);
+    if (best && !best.rule.aligned && best.rule.geminiCanon === 2 && !isAnon) {
+      if (!best.rule.mediaOmit) {
+        this.recordMediaOmit(best.rule, matchedMessages, false, best.session);
+      } else if (best.rule._mediaOmitFromSidecar && isIntactResume2(matchedMessages, best.rule)) {
+        // Detect and heal valid-shaped sidecar corruption (e.g. a tampered hash) on the next intact match.
+        const expected = this.expectedMediaOmit(best.rule, matchedMessages, best.session);
+        if (best.rule.mediaOmit.hash !== expected.hash || best.rule.mediaOmit.id !== expected.id
+          || best.rule.mediaOmit.media.length !== expected.media.length
+          || best.rule.mediaOmit.media.some((e, i) => e !== expected.media[i])) {
+          this.log(`ALARM rule store: mismatched media-omit fingerprint for ${best.rule._file}; healing from intact match`);
+          this.recordMediaOmit(best.rule, matchedMessages, false, best.session);
+        }
+      }
+      // Independently backfill any intact shorter Gemini rules even when the longer winner already had media evicted.
+      for (const r of this.rules(best.session)) {
+        if (r !== best.rule && r.prefixLen < best.rule.prefixLen && r.geminiCanon === 2 && !r.mediaOmit) {
+          this.recordMediaOmit(r, matchedMessages, true, best.session);
+        }
+      }
     }
     // Once per process for each selected older rule, from a request holding its images: the shorter older rules of that
     // conversation it matches are fingerprinted too, so a chain compares its images in one form later (mediaConflict),
@@ -1617,20 +1637,14 @@ export class RuleStore {
       && canFingerprint(matchedMessages, best.rule) && (fresh || own(best.rule))) {
       // done once every shorter older rule has its fingerprint; otherwise tried again (a request with stripped thinking
       // cannot verify an older rule's own hash), at most BACKFILL_TRIES times per selected rule and process
-      const shorter = () => this.rules(best.session).filter((r) => r !== best.rule && r.prefixLen < best.rule.prefixLen
-        && (needsResumeFingerprint(r) || (r.geminiCanon === 2 && !r.mediaOmit)));
+      const shorter = () => this.rules(best.session).filter((r) => r !== best.rule && r.prefixLen < best.rule.prefixLen && needsResumeFingerprint(r));
       // only for a prefix not tried before (the same stripped prefix again cannot do better)
       const seen = (this.backfillTries ??= new WeakMap()).get(best.rule) || new Set();
       this.backfillTries.set(best.rule, seen);
       const at = prefixHash(matchedMessages, best.rule.prefixLen);
       if (!seen.has(at)) {
         seen.add(at);
-        for (const r of shorter()) {
-          if (rulePrefixMatches(matchedMessages, r, false)) {
-            if (needsResumeFingerprint(r)) this.recordResume(r, matchedMessages, true);
-            if (r.geminiCanon === 2 && !r.mediaOmit) this.recordMediaOmit(r, matchedMessages, true);
-          }
-        }
+        for (const r of shorter()) if (rulePrefixMatches(matchedMessages, r, false)) this.recordResume(r, matchedMessages, true);
       }
       if (!shorter().length || seen.size >= BACKFILL_TRIES) this.backfilled.add(best.rule);
     }
@@ -1691,12 +1705,25 @@ export class RuleStore {
     }
     return true;
   }
-  // An existing Gemini rule (saved before `mediaOmit` existed) that just matched with its media intact: record its
-  // media-omission fingerprint sidecar so future AGY rolling image evictions keep matching it.
-  recordMediaOmit(rule, messages, quiet = false) {
-    if (rule.geminiCanon !== 2 || !canFingerprint(messages, rule)) return false;
-    const mo = mediaOmitFingerprint(messages, rule);
+  // Compute expected mediaOmit fingerprint for `rule` from an intact match, carrying any ancestor's `mediaOmit.media`
+  // when `rule` was compacted on top of an already-evicted ancestor (e.g. during rollback to a pre-mediaOmit build).
+  expectedMediaOmit(rule, messages, session = null) {
+    let carried = null;
+    if (session && typeof rule.made?.from === 'string') {
+      const anc = this.rules(session).find((r) => ruleId(r) === rule.made.from) || null;
+      if (anc?.mediaOmit && anc.keepHead === rule.keepHead && anc.prefixLen <= rule.prefixLen) {
+        carried = [...anc.mediaOmit.media, ...mediaOmitEntries(messages, anc.prefixLen, rule.prefixLen)];
+      }
+    }
+    return mediaOmitFingerprint(messages, rule, carried);
+  }
+  // An existing Gemini rule (saved before `mediaOmit` existed) that just matched intact: verify exact intact `resume2`
+  // prefix + user/assistant media (never persisting a tolerantMatch assistant edit) and record its bound sidecar.
+  recordMediaOmit(rule, messages, quiet = false, session = null) {
+    if (rule.geminiCanon !== 2 || messages.length <= rule.prefixLen || !isIntactResume2(messages, rule)) return false;
+    const mo = this.expectedMediaOmit(rule, messages, session);
     rule.mediaOmit = mo;
+    setHidden(rule, '_mediaOmitFromSidecar', true);
     if (!rule._file) return true;
     try {
       writeFileAtomic(mediaOmitFileFor(rule._file), JSON.stringify(mo));

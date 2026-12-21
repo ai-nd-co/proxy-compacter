@@ -16,6 +16,8 @@ import crypto from 'node:crypto';
 import { canon, READS_NOTE, renderChangedFiles, renderSkillsText, sha } from './substitute.mjs';
 
 export const GEMINI_PROTOCOL = Symbol('proxy-compacter.gemini');
+export const SYNTHETIC_TOOL_MEDIA = Symbol.for('proxyCompacter.syntheticToolMedia');
+export const PROMOTED_TOOL_ID = Symbol.for('proxyCompacter.promotedToolId');
 export const GEMINI_SKIP_THOUGHT_SIGNATURE = 'skip_thought_signature_validator';
 export const GEMINI_READS_CALL_ID = 'call_proxycompacter_read_';
 
@@ -304,7 +306,9 @@ function functionResponseContent(fr) {
     const m = mediaPartToCanonical(ep);
     if (m) {
       media.push(m);
-      blocks.push({ type: 'text', text: `[tool media: ${m.source?.media_type || m.type}]` });
+      const tag = { type: 'text', text: `[tool media: ${m.source?.media_type || m.type}]` };
+      tag[SYNTHETIC_TOOL_MEDIA] = true;
+      blocks.push(tag);
     } else if (typeof ep.text === 'string') blocks.push({ type: 'text', text: ep.text });
     else { try { blocks.push({ type: 'text', text: JSON.stringify(ep) }); } catch {} }
   }
@@ -352,7 +356,10 @@ function contentToCanonical(c, index, { isCCPA, pendingCalls, nextSeq, legacyUnw
         ...(isError ? { is_error: true } : {}),
       });
       // Promote multimodal tool-response parts to top-level user media so spanAttachments & applyGeminiRule carry them.
-      for (const m of frMedia) blocks.push(m);
+      for (const m of frMedia) {
+        m[PROMOTED_TOOL_ID] = callId;
+        blocks.push(m);
+      }
     } else if (p.functionCall) {
       const fc = p.functionCall;
       const fname = typeof fc.name === 'string' ? fc.name : 'unknown';
