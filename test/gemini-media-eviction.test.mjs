@@ -1693,6 +1693,53 @@ test('R7-H1 & R7-H2: sibling legacy-key ambiguity holds across runOnce, and exac
     });
     const clHit = clStore.matchAny(clMarker, sOwn);
     assert.ok(clHit && clHit.session === sOther && clHit.rule.summary === 'CL_SHORT_OTHER', 'R8-M1: Claude local marker ambiguity still falls back to safe exact shorter cross-conversation rule');
+
+    // R9-M1: shorter intact v2 rule S still backfills (and heals corrupt sidecars) when a longer legacy Gemini rule L wins
+    // (tested for BOTH same-key and changed-opener legacy lookup, surviving restart + rewind + image eviction!)
+    for (const diffOpener of [false, true]) {
+      const tag = diffOpener ? 'diff-opener' : 'same-key';
+      const cid9 = diffOpener ? '99999999-aaaa-4bbb-8ccc-dddddddddddd' : 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+      const r9Dir = path.join(dir, `r9m1-${tag}`);
+      const r9Store = new RuleStore(r9Dir, () => {});
+      const conv9 = mkDivConv(true, 'R9_IMG', diffOpener);
+      const req9 = ccpaReq(conv9, cid9);
+      const canon9 = geminiToCanonical(req9);
+      const sess9 = geminiSessionKey(req9, canon9);
+      const leg9 = legacyGeminiMessages(canon9.messages);
+      assert.ok(leg9);
+      const lKey9 = geminiSessionKey(req9, { messages: leg9 });
+      if (diffOpener) assert.notEqual(lKey9, sess9);
+      else assert.equal(lKey9, sess9);
+
+      // Shorter pre-fix v2 rule S (cut=8, holding R9_IMG, no mediaOmit) + longer legacy rule L (cut=14, same intact R9_IMG)
+      const rShortV2 = r9Store.publish(sess9, {
+        keepHead: 1, prefixLen: 8,
+        prefixHash: resume2PrefixHash(canon9.messages, 8, 1),
+        prefixCanon: RESUME2_CANON, media: resumeMediaDigests(canon9.messages, 1, 8),
+        prefixDigests: prefixDigestsOf(canon9.messages, 8, 1),
+        summary: 'V2_SHORT', attachments: spanAttachments(canon9.messages.slice(1, 8), true), geminiCanon: 2,
+      });
+      const rLongLegacy = r9Store.publish(lKey9, {
+        keepHead: 1, prefixLen: 14,
+        prefixHash: resume2PrefixHash(leg9, 14, 1),
+        prefixCanon: RESUME2_CANON, media: resumeMediaDigests(leg9, 1, 14),
+        prefixDigests: prefixDigestsOf(leg9, 14, 1),
+        summary: 'LEG_LONG', attachments: spanAttachments(leg9.slice(1, 14), true),
+      });
+      assert.equal(rShortV2.mediaOmit, undefined);
+
+      // Intact match selects longer legacy L, AND backfills shorter intact v2 S's .media-omit sidecar!
+      const hitIntact = r9Store.matchAny(canon9.messages, sess9);
+      assert.ok(hitIntact && ruleId(hitIntact.rule) === ruleId(rLongLegacy), `R9-M1 (${tag}): longer legacy rule L wins`);
+      assert.ok(fs.existsSync(`${rShortV2._file}.media-omit`), `R9-M1 (${tag}): shorter v2 rule S sidecar backfilled beneath legacy winner L`);
+
+      // After restart, rewind to length 10 (< L.prefixLen=14, > S.prefixLen=8) with R9_IMG evicted -> S matches cleanly!
+      const r9Reopened = new RuleStore(r9Dir, () => {});
+      const rewoundEvicted = mkDivConv(false, 'R9_IMG', diffOpener).slice(0, 10);
+      const canonRewound = geminiToCanonical(ccpaReq(rewoundEvicted, cid9));
+      const hitRewound = r9Reopened.matchAny(canonRewound.messages, sess9);
+      assert.ok(hitRewound && ruleId(hitRewound.rule) === ruleId(rShortV2), `R9-M1 (${tag}): shorter v2 S survives restart, rewind, and eviction`);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

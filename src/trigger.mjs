@@ -1640,24 +1640,27 @@ export class RuleStore {
       this.log(`[compact] rule store: ${session}: rule prefixLen=${best.rule.alignedFrom.prefixLen} hash=${best.rule.prefixHash.slice(0, 12)} matched with its head lined up (the request has ${Math.abs(d)} effort message(s) ${d > 0 ? 'more' : 'fewer'} before the first answer); applied at prefixLen=${best.rule.prefixLen}`);
     }
     const fresh = best && needsResumeFingerprint(best.rule) && this.recordResume(best.rule, matchedMessages);
-    if (best && !best.rule.aligned && best.rule.geminiCanon === 2 && !isAnon) {
-      // Backfill shorter intact Gemini rules first in ascending prefixLen order so multi-generation rollback chains
-      // reconstruct original media lineage in predecessor order before backfilling `best`.
-      const shorterGemini = this.rules(best.session)
-        .filter((r) => r !== best.rule && r.prefixLen < best.rule.prefixLen && r.geminiCanon === 2 && !r.mediaOmit)
+    if (isGeminiSess && best && !best.rule.aligned && !isAnon) {
+      // Backfill/heal eligible intact v2 Gemini rules in ascending prefixLen order (using original v2 `messages` and
+      // `session`) so multi-generation rollback chains reconstruct original media lineage in predecessor order AND
+      // shorter intact v2 rules still backfill/heal even when a longer legacy Gemini rule wins this lookup.
+      const v2Candidates = this.rules(session)
+        .filter((r) => r.geminiCanon === 2 && r.prefixLen <= best.rule.prefixLen)
         .sort((a, b) => a.prefixLen - b.prefixLen);
-      for (const r of shorterGemini) this.recordMediaOmit(r, matchedMessages, true, best.session);
-      if (!best.rule.mediaOmit) {
-        this.recordMediaOmit(best.rule, matchedMessages, false, best.session);
-      } else if (best.rule._mediaOmitFromSidecar && isIntactResume2(matchedMessages, best.rule)) {
-        // Detect and heal valid-shaped sidecar drift on the next intact match.
-        const expected = this.expectedMediaOmit(best.rule, matchedMessages, best.session);
-        if (best.rule.mediaOmit.hash !== expected.hash || best.rule.mediaOmit.id !== expected.id
-          || best.rule.mediaOmit.sig !== expected.sig
-          || best.rule.mediaOmit.media.length !== expected.media.length
-          || best.rule.mediaOmit.media.some((e, i) => e !== expected.media[i])) {
-          this.log(`ALARM rule store: mismatched media-omit fingerprint for ${best.rule._file}; healing from intact match`);
-          this.recordMediaOmit(best.rule, matchedMessages, false, best.session);
+      for (const r of v2Candidates) {
+        const isWinner = r === best.rule;
+        if (!r.mediaOmit) {
+          this.recordMediaOmit(r, messages, !isWinner, session);
+        } else if (r._mediaOmitFromSidecar && isIntactResume2(messages, r)) {
+          // Detect and heal valid-shaped sidecar drift on the next intact match.
+          const expected = this.expectedMediaOmit(r, messages, session);
+          if (r.mediaOmit.hash !== expected.hash || r.mediaOmit.id !== expected.id
+            || r.mediaOmit.sig !== expected.sig
+            || r.mediaOmit.media.length !== expected.media.length
+            || r.mediaOmit.media.some((e, i) => e !== expected.media[i])) {
+            this.log(`ALARM rule store: mismatched media-omit fingerprint for ${r._file}; healing from intact match`);
+            this.recordMediaOmit(r, messages, !isWinner, session);
+          }
         }
       }
     }
