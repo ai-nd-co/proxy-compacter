@@ -28,6 +28,19 @@ export const MEDIA_MARKERS = new Set([
 // silently between parallel tool responses in the same message.
 export const AGY_TURN_MEDIA_OMITTED = '[Attached images and documents from this turn were omitted to fit the context budget; request fewer media files in parallel if needed.]';
 const AGY_ATTACHMENT_OMITTED_RE = /^(?:  - )?\[Attachment omitted due to token budget: [^\n\]]+\]$/;
+// AGY's usual form (measured 2026-12-22): it removes the picture AND writes a descriptor into the text of the same tool
+// result, `<output>\n\n[image "a.jpg" (image/jpeg, 162.9 KB) at file:///tmp/a.jpg; omitted: unavailable]`.
+const AGY_DESCRIPTOR_RE = /^\[[a-z]+ "[^"\n]*" \([\w.+-]+\/[\w.+-]+, [\d.]+ [KMG]?B\) at file:\/\/(?:(?!; omitted: )[^\n])*; omitted: [^\n\]]+\]$/;
+// Drop at most `max` whole trailing descriptor lines, each with the separator AGY put before it; the rest stays exact.
+function stripAgyDescriptors(text, max) {
+  let t = text;
+  for (let n = 0; n < max && t.endsWith(']'); n++) {
+    const nl = t.lastIndexOf('\n');
+    if (t.length - nl > 8192 || !AGY_DESCRIPTOR_RE.test(t.slice(nl + 1))) break;
+    t = nl < 0 ? '' : t.slice(0, nl > 0 && t[nl - 1] === '\n' ? nl - 1 : nl);
+  }
+  return t;
+}
 const SYNTHETIC_TOOL_MEDIA = Symbol.for('proxyCompacter.syntheticToolMedia');
 const PROMOTED_TOOL_ID = Symbol.for('proxyCompacter.promotedToolId');
 const FR_PART_TEXT = Symbol.for('proxyCompacter.frPartText');
@@ -184,8 +197,8 @@ const resume2Line = (m, i, keepHead) => (i < keepHead ? canon(m) : resume2Canon(
 export const resume2PrefixHash = (messages, len, keepHead) => sha(messages.slice(0, len).map((m, i) => resume2Line(m, i, keepHead)).join('\n'));
 
 // Gemini/AGY rolling media-eviction tolerance (`rule.mediaOmit`): unlike Claude Code (which replaces evicted media
-// in place with a fixed text marker, preserving block count and slot positions), AGY drops inlineData parts outright
-// from old functionResponse/user turns (or substitutes an AGY budget-omission note), which removes both the promoted
+// in place with a fixed text marker, preserving block count and slot positions), AGY drops inlineData parts
+// from old functionResponse/user turns and writes an omission descriptor or note as text, which removes both the promoted
 // top-level image/document block and gemini.mjs's synthetic `[tool media: <mime>]` tag inside tool_result.content.
 // `mediaOmitCanon` is applied ONLY to message indices that actually held media in `rule.mediaOmit.media` (every other
 // prefix message uses strict `geminiStrictCanon`, and the retained head uses `canon()`), so literal non-media text and
@@ -209,14 +222,15 @@ function geminiStrictCanon(msg) {
   if (msg && typeof msg === 'object') geminiStrictCache.set(msg, s);
   return s;
 }
-const stripToolResultMediaOmit = (b, msgIdx, toolSlotSet) => {
+const stripToolResultMediaOmit = (b, msgIdx, toolSlotSet, missing) => {
   const { cache_control, ...rest } = b;
   const tid = typeof rest.tool_use_id === 'string' ? rest.tool_use_id : null;
   const slotKey = tid ? `${msgIdx}@${tid}` : null;
   // Only normalize tool_result blocks whose tool_use_id actually had stored media in this rule; unrelated tool results
-  // keep their content 100% verbatim. Within an affected tool_result, `fr.response.output` is NEVER stripped — only
-  // synthetic `[tool media: ...]` tags, media blocks, and AGY `fr.parts` omission notes (tagged with `FR_PART_TEXT`)
-  // are stripped symmetrically at both save and match time so repeated evictions in one slot stay hash-invariant.
+  // keep their content 100% verbatim. Within an affected tool_result, synthetic `[tool media: ...]` tags, media blocks,
+  // and AGY `fr.parts` omission notes (tagged with `FR_PART_TEXT`) are stripped symmetrically at both save and match time
+  // so repeated evictions in one slot stay hash-invariant. `fr.response.output` stays verbatim, except that a slot
+  // missing N of its stored media loses at most N trailing AGY descriptors: the hash is of the original text.
   if (!slotKey || !toolSlotSet.has(slotKey)) return stripCC(b, false);
   const items = typeof rest.content === 'string'
     ? (rest.content.length ? [{ type: 'text', text: rest.content }] : [])
@@ -225,7 +239,12 @@ const stripToolResultMediaOmit = (b, msgIdx, toolSlotSet) => {
     rest.content = items
       .filter((x) => x && typeof x === 'object' && x.type !== 'image' && x.type !== 'document' && !isSyntheticToolMedia(x)
         && !(x[FR_PART_TEXT] === true && isAgyMediaOmission(x)))
-      .map((x) => stripCC(x, false));
+      .flatMap((x) => {
+        const max = missing?.get(slotKey) ?? 0;
+        if (!max || x.type !== 'text' || typeof x.text !== 'string' || x[FR_PART_TEXT] === true) return [stripCC(x, false)];
+        const text = stripAgyDescriptors(x.text, max);
+        return text === '' && x.text !== '' ? [] : [stripCC({ ...x, text }, false)];
+      });
   }
   return rest;
 };
@@ -246,32 +265,42 @@ export function mediaOmitCanon(msg, msgIdx = -1, info = null) {
           && !(b && (b.type === 'image' || b.type === 'document'
             || (!isExplicitUserText(b) && (hasTopMedia || hasToolResult) && isAgyMediaOmission(b))
             || (!isExplicitUserText(b) && hasTopMedia && isEmptyText(b)))))
-        .map((b) => (b?.type === 'tool_result' ? (toolSlotSet ? stripToolResultMediaOmit(b, msgIdx, toolSlotSet) : stripCC(b, false)) : stripCC(b, false)));
+        .map((b) => (b?.type === 'tool_result' ? (toolSlotSet ? stripToolResultMediaOmit(b, msgIdx, toolSlotSet, info?.missing) : stripCC(b, false)) : stripCC(b, false)));
     } else {
       content = content.map((b) => stripCC(b, false));
     }
   }
   return sortedString({ ...msg, content });
 }
-function mediaSlotInfoOf(entries) {
+// `now`: the entries the messages in hand hold; `missing` counts, per tool slot, the stored media they no longer have.
+function mediaSlotInfoOf(entries, now) {
   const msgIndices = new Set();
   const topMsgs = new Set();
   const toolSlots = new Set();
+  const missing = new Map();
   for (const e of entries || []) {
     const m = MEDIA_OMIT_ENTRY_RE.exec(e);
     if (!m) continue;
     const idx = Number(m[1]);
     msgIndices.add(idx);
-    if (m[2]) toolSlots.add(`${idx}@${m[2]}`);
+    if (m[2]) {
+      const slot = `${idx}@${m[2]}`;
+      toolSlots.add(slot);
+      missing.set(slot, (missing.get(slot) ?? 0) + 1);
+    }
     else topMsgs.add(idx);
   }
-  return { msgIndices, topMsgs, toolSlots };
+  for (const e of now) {
+    const m = MEDIA_OMIT_ENTRY_RE.exec(e);
+    const slot = m?.[2] ? `${Number(m[1])}@${m[2]}` : null;
+    if (slot && missing.has(slot)) missing.set(slot, missing.get(slot) - 1);
+  }
+  return { msgIndices, topMsgs, toolSlots, missing };
 }
 const mediaOmitLine = (m, i, keepHead, info) => (i < keepHead ? canon(m)
   : info.msgIndices.has(i) ? mediaOmitCanon(m, i, info) : geminiStrictCanon(m));
-export function mediaOmitPrefixHash(messages, len, keepHead, entries = null) {
-  const stored = entries ?? mediaOmitEntries(messages, keepHead, len);
-  const info = mediaSlotInfoOf(stored);
+export function mediaOmitPrefixHash(messages, len, keepHead, entries = null, now = mediaOmitEntries(messages, keepHead, len)) {
+  const info = mediaSlotInfoOf(entries ?? now, now);
   return sha(messages.slice(0, len).map((m, i) => mediaOmitLine(m, i, keepHead, info)).join('\n'));
 }
 export function mediaOmitEntries(messages, from, to) {
@@ -363,14 +392,14 @@ function mediaOmitMatches(messages, rule, mo) {
     && (mo.reduced === true || !mediaCompatible(rule.media, resumeMediaDigests(messages, rule.keepHead, rule.prefixLen), true));
   if (nowEntries.length >= mo.media.length && !restoredReduced) return false;
   if (!mediaOmitCompatible(mo.media, nowEntries)) return false;
-  return mediaOmitPrefixHash(messages, rule.prefixLen, rule.keepHead, mo.media) === mo.hash;
+  return mediaOmitPrefixHash(messages, rule.prefixLen, rule.keepHead, mo.media, nowEntries) === mo.hash;
 }
 export function mediaOmitFingerprint(messages, rule, carriedMedia = null) {
   const id = ruleId(rule);
   const now = mediaOmitEntries(messages, rule.keepHead, rule.prefixLen);
   const media = carriedMedia ?? now;
   const reduced = !!carriedMedia && now.length < media.length;
-  const hash = mediaOmitPrefixHash(messages, rule.prefixLen, rule.keepHead, media);
+  const hash = mediaOmitPrefixHash(messages, rule.prefixLen, rule.keepHead, media, now);
   return { v: 1, id, hash, media, ...(reduced ? { reduced: true } : {}), sig: mediaOmitSig(id, hash, media, reduced) };
 }
 export const isIntactResume2 = (messages, rule) => rule.prefixCanon === RESUME2_CANON
