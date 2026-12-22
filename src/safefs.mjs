@@ -44,7 +44,7 @@ export function appendPrivate(file, data, { uid = process.getuid?.() } = {}) {
 // `data` published at `file` only if nothing is there yet (an exclusive temporary file hard-linked into place): two
 // writers racing end with one file, never one overwriting the other. Returns false when `file` already existed.
 // Without hard links (some Windows file systems) the file is created with O_EXCL directly.
-export function createPrivate(file, data, { mode = 0o600 } = {}) {
+export function createPrivate(file, data, { mode = 0o600, strictHardLink = false } = {}) {
   const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${crypto.randomBytes(6).toString('hex')}.tmp`);
   let fd = null;
   try {
@@ -54,7 +54,7 @@ export function createPrivate(file, data, { mode = 0o600 } = {}) {
     fs.closeSync(fd); fd = null;
     try { fs.linkSync(tmp, file); return true; } catch (e) {
       if (e.code === 'EEXIST') return false;
-      if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'].includes(e.code)) throw e;
+      if (strictHardLink || !['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'].includes(e.code)) throw e;
     }
     try { fs.writeFileSync(file, data, { mode, flag: 'wx' }); return true; } catch (e) { if (e.code === 'EEXIST') return false; throw e; }
   } finally {

@@ -4134,3 +4134,294 @@ test('R18-H1/H2 & R18-M1/M2/M3/M4 & R18-L1: persistent EIO fails closed across m
   );
   assert.equal(allowedPlan.tx.moves.some((m) => m.kind === 'json' && m.srcName === path.basename(rL1._file)), true, 'R18-L1: forbidGraft:false permits retirement when predecessor carries graft');
 });
+
+test('R19-H1/H2/H3 & R19-M1/M2/M3/M4 & R19-L1: sidecar OS I/O errors (.resume/.resume2/.media-omit) never cache partial rules; unreadable superseded borrower ref blocks compaction; strictHardLink createPrivate never falls back to direct write; onUsage checks full completeness without caching held; conflicting active .sigs freezes generation preserving both files; reservedSigDstName collisions & malformed/non-regular late journals rejected; null-publish EIO retains WAL; root/dir readdir errors fail closed', async () => {
+  // R19-H1: Independent .resume, .resume2, and .media-omit OS I/O errors mark incompleteReads, suppress caching, and heal cleanly on next request!
+  // (a) .media-omit on evicted Gemini conversation
+  const dirH1g = tmp();
+  const hH1g = makeHarness(dirH1g, { hardCap: 9000 });
+  const cidH1 = 'r19h1-media-omit-eio';
+  const gH1 = geminiBody(geminiRaw(16, { cascadeId: cidH1 }));
+  const rH1g = await hH1g.t.run(gH1.key, gH1.body, 5e5, true);
+  // Force sidecar-backed mediaOmit (strip inline mediaOmit, then match intact once to write .media-omit sidecar)
+  const gObjH1 = JSON.parse(fs.readFileSync(rH1g._file, 'utf8'));
+  delete gObjH1.mediaOmit;
+  fs.writeFileSync(rH1g._file, JSON.stringify(gObjH1));
+  hH1g.store.cache.delete(gH1.key);
+  assert.ok(hH1g.store.matchAny(gH1.body.messages, gH1.key), 'R19-H1: intact match backfilled .media-omit sidecar');
+  const moPath = `${rH1g._file}.media-omit`;
+  assert.ok(fs.existsSync(moPath), 'R19-H1: .media-omit sidecar created on disk');
+  const gH1Evict = geminiBody(geminiRaw(20, { cascadeId: cidH1, evicted: new Set([1, 2]) }));
+  hH1g.store.cache.delete(gH1.key);
+  const origReadH1g = fs.readFileSync;
+  let moEioFired = 0;
+  fs.readFileSync = (p, ...rest) => {
+    if (p === moPath) { moEioFired++; throw Object.assign(new Error('media-omit EIO'), { code: 'EIO' }); }
+    return origReadH1g.call(fs, p, ...rest);
+  };
+  try {
+    const mEio = hH1g.store.matchAnyDetailed(gH1Evict.body.messages, gH1.key);
+    assert.equal(mEio.hit, null, 'R19-H1 (.media-omit): fails closed during sidecar EIO');
+    assert.equal(mEio.ambiguous, true, 'R19-H1 (.media-omit): signals ambiguous during sidecar EIO');
+    assert.equal(hH1g.store.cache.has(gH1.key), false, 'R19-H1 (.media-omit): incomplete rule NOT cached without sidecar');
+  } finally {
+    fs.readFileSync = origReadH1g;
+  }
+  assert.ok(moEioFired >= 1);
+  // Immediately after EIO clears, evicted Gemini request matches cleanly through the intact sidecar!
+  const mHealed = hH1g.store.matchAnyDetailed(gH1Evict.body.messages, gH1.key);
+  assert.equal(mHealed.ambiguous, false);
+  assert.equal(ruleIdOf(mHealed.hit?.rule), ruleIdOf(rH1g), 'R19-H1 (.media-omit): evicted Gemini request matches cleanly right after EIO clears');
+
+  // (b) Independent .resume and .resume2 OS I/O errors suppress caching and mark incompleteReads
+  for (const ext of ['.resume', '.resume2']) {
+    const dirSc = tmp();
+    const hSc = makeHarness(dirSc, { hardCap: 9000 });
+    const cSc = claudeConv(20);
+    const kSc = sessionKey(cSc);
+    const rSc = await hSc.t.run(kSc, cSc, 5e5, true);
+    const scObj = JSON.parse(fs.readFileSync(rSc._file, 'utf8'));
+    delete scObj.prefixCanon; delete scObj.media; // pre-canon rule so loader reads both .resume and .resume2 sidecars
+    fs.writeFileSync(rSc._file, JSON.stringify(scObj));
+    const scPath = `${rSc._file}${ext}`;
+    fs.writeFileSync(scPath, JSON.stringify({ v: 2, hash: sha('sc'), media: [] }));
+    hSc.store.cache.delete(kSc);
+    const origReadSc = fs.readFileSync;
+    let scEio = 0;
+    fs.readFileSync = (p, ...rest) => {
+      if (p === scPath) { scEio++; throw Object.assign(new Error(`${ext} EIO`), { code: 'EIO' }); }
+      return origReadSc.call(fs, p, ...rest);
+    };
+    try {
+      const mSc = hSc.store.matchAnyDetailed(cSc.messages, kSc);
+      assert.equal(mSc.hit, null, `R19-H1 (${ext}): fails closed on sidecar EIO`);
+      assert.equal(mSc.ambiguous, true, `R19-H1 (${ext}): ambiguous on sidecar EIO`);
+      assert.equal(hSc.store.cache.has(kSc), false, `R19-H1 (${ext}): NOT cached without sidecar`);
+    } finally {
+      fs.readFileSync = origReadSc;
+    }
+    assert.ok(scEio >= 1);
+    assert.equal(hSc.store.matchAnyDetailed(cSc.messages, kSc).ambiguous, false, `R19-H1 (${ext}): reloads cleanly after EIO clears`);
+  }
+
+  // R19-H2: Borrower B references parent A's superseded R1 -> EIO on superseded/<R1>.json blocks background/idle/hard-cap compaction & onUsage transitions until I/O clears!
+  const dirH2 = tmp();
+  const hH2 = makeHarness(dirH2, { hardCap: 9000 });
+  const cParent = claudeConv(20);
+  const kParent = sessionKey(cParent);
+  const rParent1 = await hH2.t.run(kParent, cParent, 5e5, true);
+  hH2.t.onUsage(kParent, { input_tokens: 4000 }, cParent, 4000, ruleIdOf(rParent1));
+  // Borrower B shares parent's rule R1
+  const kBorrower = 'borrower-r19h2-bbbbbbbbbb';
+  hH2.t.onUsage(kBorrower, { input_tokens: 4000 }, cParent, 4000, ruleIdOf(rParent1));
+  // Parent recovers and retires R1 into superseded/
+  const cParentMut = claudeConv(35, { editAt: rParent1.keepHead + 3, editText: 'parent retire r1' });
+  assert.equal(await hH2.t.ensureUnder(kParent, cParentMut), null);
+  assert.ok(await hH2.t.ensureUnder(kParent, cParentMut), 'R19-H2: parent retired R1 into superseded/');
+  const supR1Path = path.join(dirH2, 'store', kParent, 'superseded', path.basename(rParent1._file));
+  assert.ok(fs.existsSync(supR1Path), 'R19-H2: R1 sits in parent superseded/');
+  const cBorrowerEdit = claudeConv(35, { editAt: rParent1.keepHead + 3, editText: 'borrower edited span' });
+  const origReadH2 = fs.readFileSync;
+  let supEioHits = 0;
+  fs.readFileSync = (p, ...rest) => {
+    if (p === supR1Path) { supEioHits++; throw Object.assign(new Error('superseded EIO'), { code: 'EIO' }); }
+    return origReadH2.call(fs, p, ...rest);
+  };
+  try {
+    hH2.logs.length = 0;
+    assert.equal(await hH2.t.run(kBorrower, cBorrowerEdit, 5e5, false), null, 'R19-H2: background compaction refused while superseded borrower ref is unreadable');
+    assert.ok(hH2.logs.some((l) => l.includes('could not be verified due to store I/O error')));
+    assert.equal(await hH2.t.ensureUnder(kBorrower, cBorrowerEdit), null, 'R19-H2: ensureUnder refused while superseded borrower ref is unreadable');
+    hH2.t.onUsage(kBorrower, { input_tokens: 4500 }, cBorrowerEdit, 4500, sha('unrelated-rule'), { start: false });
+    assert.equal(hH2.t.st(kBorrower).applied, ruleIdOf(rParent1), 'R19-H2: onUsage preserved borrower applied ref during superseded EIO');
+    assert.equal(hH2.t.st(kBorrower).held, null, 'R19-H1/M1: onUsage did not cache held decision during indeterminate lookup');
+  } finally {
+    fs.readFileSync = origReadH2;
+  }
+  assert.ok(supEioHits >= 2, 'R19-H2: superseded EIO actually hit during lookup');
+  assert.equal(hH2.store.rules(kBorrower).length, 0, 'R19-H2: zero unauthorized replacement rule published for borrower');
+
+  // R19-H3: Preflight link probe succeeds, PENDING_RECOVERY is written, then candidate createPrivate(..., { strictHardLink: true }) linkSync fails with EPERM -> throws without writing final pathname, clears WAL cleanly, A stays usable!
+  const dirH3 = tmp();
+  const hH3 = makeHarness(dirH3, { hardCap: 9000 });
+  const cH3 = claudeConv(20);
+  const kH3 = sessionKey(cH3);
+  const rH3 = await hH3.t.run(kH3, cH3, 5e5, true);
+  hH3.t.onUsage(kH3, { input_tokens: 4000 }, cH3, 4000, ruleIdOf(rH3));
+  const cH3Mut = claudeConv(35, { editAt: rH3.keepHead + 3, editText: 'r19h3 strictHardLink' });
+  assert.equal(await hH3.t.ensureUnder(kH3, cH3Mut), null);
+  const origLinkH3 = fs.linkSync;
+  let failCandLink = false;
+  let candLinkEperm = 0;
+  let plannedCandPathH3 = null;
+  const origWritePendH3 = hH3.store.writePendingRecovery.bind(hH3.store);
+  hH3.store.writePendingRecovery = (s, tx) => {
+    plannedCandPathH3 = path.join(dirH3, 'store', s, tx.candidateFile);
+    failCandLink = true;
+    return origWritePendH3(s, tx);
+  };
+  fs.linkSync = (src, dst) => {
+    if (failCandLink && dst === plannedCandPathH3) {
+      candLinkEperm++;
+      throw Object.assign(new Error('late EPERM on candidate link'), { code: 'EPERM' });
+    }
+    return origLinkH3.call(fs, src, dst);
+  };
+  let caughtH3 = null;
+  try {
+    await hH3.t.ensureUnder(kH3, cH3Mut);
+  } catch (e) {
+    caughtH3 = e;
+  } finally {
+    fs.linkSync = origLinkH3;
+    hH3.store.writePendingRecovery = origWritePendH3;
+  }
+  assert.equal(candLinkEperm, 1, 'R19-H3: candidate strictHardLink hit EPERM');
+  assert.ok(caughtH3 === null || caughtH3.code === 'EPERM');
+  assert.ok(!fs.existsSync(plannedCandPathH3), 'R19-H3: strictHardLink NEVER fell back to direct writeFileSync at final candidate pathname');
+  assert.ok(!fs.existsSync(hH3.store.pendingRecoveryFile(kH3)), 'R19-H3: WAL cleared cleanly after confirmed ENOENT');
+  assert.equal(hH3.store.unresolvedPending.has(kH3), false);
+  assert.equal(ruleIdOf(hH3.store.matchAnyDetailed(cH3.messages, kH3).hit?.rule), ruleIdOf(rH3), 'R19-H3: original stack A remains cleanly usable');
+
+  // R19-M1: onUsage with s.applied === null during incomplete read does NOT advance s.applied or cache held!
+  const dirM1 = tmp();
+  const hM1 = makeHarness(dirM1, { hardCap: 9000 });
+  const cM1 = claudeConv(20);
+  const kM1 = sessionKey(cM1);
+  const rM1 = await hM1.t.run(kM1, cM1, 5e5, true);
+  assert.equal(hM1.t.st(kM1).applied, null);
+  hM1.store.cache.delete(kM1);
+  const origReadM1 = fs.readFileSync;
+  fs.readFileSync = (p, ...rest) => {
+    if (p === rM1._file) throw Object.assign(new Error('EIO'), { code: 'EIO' });
+    return origReadM1.call(fs, p, ...rest);
+  };
+  try {
+    hM1.t.onUsage(kM1, { input_tokens: 4000 }, cM1, 4000, ruleIdOf(rM1), { start: false });
+    assert.equal(hM1.t.st(kM1).applied, null, 'R19-M1: s.applied === null NOT advanced during incomplete read');
+    assert.equal(hM1.t.st(kM1).held ?? null, null, 'R19-M1: held NOT cached during incomplete read');
+  } finally {
+    fs.readFileSync = origReadM1;
+  }
+
+  // R19-M2: Conflicting independent file at active origSigFile during full restoreSuperseded -> freezes generation & preserves BOTH independent active file AND superseded journal!
+  const dirM2 = tmp();
+  const hM2 = makeHarness(dirM2, { hardCap: 9000 });
+  const cM2 = claudeConv(20);
+  const kM2 = sessionKey(cM2);
+  const rM2 = await hM2.t.run(kM2, cM2, 5e5, true);
+  assert.equal(hM2.store.addSig(rM2, `${'1'.repeat(32)}:${'1'.repeat(16)}`), true);
+  const origSupSigBytes = fs.readFileSync(rM2._sigFile, 'utf8');
+  hM2.t.onUsage(kM2, { input_tokens: 4000 }, cM2, 4000, ruleIdOf(rM2));
+  const cM2Mut = claudeConv(35, { editAt: rM2.keepHead + 3, editText: 'r19m2 conflicting sig' });
+  assert.equal(await hM2.t.ensureUnder(kM2, cM2Mut), null);
+  const independentActiveSig = 'independent-unverified-active-occupant\n';
+  const origWriteCalibM2 = hM2.t.writeCalibration.bind(hM2.t);
+  hM2.t.writeCalibration = () => {
+    // At calibration time, rM2._sigFile has been retired to superseded/; plant an independent file at active origSigFile!
+    fs.writeFileSync(rM2._sigFile, independentActiveSig);
+    hM2.t.calibFailed = true;
+  };
+  assert.equal(await hM2.t.ensureUnder(kM2, cM2Mut), null);
+  hM2.t.writeCalibration = origWriteCalibM2;
+  // Stale handle rM2 MUST be frozen and MUST NOT modify the independent active file OR the superseded journal!
+  assert.equal(hM2.store.addSig(rM2, `${'2'.repeat(32)}:${'2'.repeat(16)}`), false, 'R19-M2: failed restoreSuperseded froze generation across all handles');
+  assert.equal(fs.readFileSync(rM2._sigFile, 'utf8'), independentActiveSig, 'R19-M2: independent active file untouched byte-for-byte');
+  const supSigsM2 = fs.readdirSync(path.join(dirM2, 'store', kM2, 'superseded')).filter((x) => x.endsWith('.sigs'));
+  assert.equal(supSigsM2.length, 1);
+  assert.equal(fs.readFileSync(path.join(dirM2, 'store', kM2, 'superseded', supSigsM2[0]), 'utf8'), origSupSigBytes, 'R19-M2: superseded journal preserved byte-for-byte');
+
+  // R19-M3: Reserved late-sig validation: duplicate destination & mutual-exclusivity rejected in manifest; malformed late journal rejected in replay; non-regular late journal rejected in live restore!
+  const dirM3 = tmp();
+  const hM3 = makeHarness(dirM3, { hardCap: 9000 });
+  const cM3 = claudeConv(20);
+  const kM3 = sessionKey(cM3);
+  const rM3 = await hM3.t.run(kM3, cM3, 5e5, true);
+  const planM3 = hM3.store.planSupersedeManifest(
+    kM3, new Map([[kM3, new Set([ruleIdOf(rM3)])]]),
+    `000030-${sha('r19m3').slice(0, 16)}.json`, sha('r19m3'), sha('r19m3-b'), false, ruleIdOf(rM3), new Set([kM3]),
+  );
+  const jMoveM3 = planM3.tx.moves.find((m) => m.kind === 'json');
+  assert.ok(jMoveM3.reservedSigDstName, 'R19-M3: sig-free victim has reservedSigDstName');
+  // (a) Mutual exclusivity: declaring BOTH reservedSigDstName AND an explicit kind:'sig' move for same generation -> rejected!
+  const conflictTx = structuredClone(planM3.tx);
+  conflictTx.moves.push({ key: kM3, kind: 'sig', srcName: jMoveM3.origSigName, dstName: jMoveM3.reservedSigDstName, sha256: sha('x'), size: 0 });
+  hM3.store.writePendingRecovery(kM3, conflictTx);
+  assert.equal(new RuleStore(path.join(dirM3, 'store'), () => {}).reconcilePendingRecovery(kM3), false, 'R19-M3: conflicting reservedSigDstName + explicit sig move rejected');
+  // (b) Malformed late-created reserved journal -> replay rejects & freezes!
+  const supDirM3 = path.join(dirM3, 'store', kM3, 'superseded');
+  fs.mkdirSync(supDirM3, { recursive: true });
+  const lateMalformed = path.join(supDirM3, jMoveM3.reservedSigDstName);
+  fs.writeFileSync(lateMalformed, 'malformed-no-newline');
+  hM3.store.writePendingRecovery(kM3, planM3.tx);
+  const sM3Replay = new RuleStore(path.join(dirM3, 'store'), () => {});
+  assert.equal(sM3Replay.reconcilePendingRecovery(kM3), false, 'R19-M3: malformed late reserved journal rejected in replay');
+  assert.equal(sM3Replay.summaryThinkingKeys(kM3), null, 'R19-M3: malformed late journal froze provenance');
+  // (c) Non-regular (directory) nextSigFile in live restoreSuperseded -> fails & freezes instead of clearing redirect!
+  fs.rmSync(lateMalformed);
+  const dirAsSig = path.join(supDirM3, 'not-a-regular-file.sigs');
+  fs.mkdirSync(dirAsSig);
+  const sM3Live = new RuleStore(path.join(dirM3, 'store'), () => {});
+  sM3Live.sigRedirects.set(rM3._sigFile, dirAsSig);
+  const rbResM3 = sM3Live.restoreSuperseded([{ key: kM3, rule: rM3, origSigFile: rM3._sigFile, nextSigFile: dirAsSig, fileMoves: [] }]);
+  assert.equal(rbResM3.failed, 1, 'R19-M3: non-regular late reserved sig failed live restore');
+  assert.equal(sM3Live.sigRedirects.has(rM3._sigFile), true, 'R19-M3: redirect NOT cleared on non-regular late sig');
+  assert.equal(sM3Live.brokenSigJournals.has(rM3._sigFile), true, 'R19-M3: non-regular late sig froze generation');
+
+  // R19-M4: Null publication + EIO while checking candidate state retains PENDING_RECOVERY fail-closed!
+  const dirM4 = tmp();
+  const hM4 = makeHarness(dirM4, { hardCap: 9000 });
+  const cM4 = claudeConv(20);
+  const kM4 = sessionKey(cM4);
+  const rM4 = await hM4.t.run(kM4, cM4, 5e5, true);
+  hM4.t.onUsage(kM4, { input_tokens: 4000 }, cM4, 4000, ruleIdOf(rM4));
+  const cM4Mut = claudeConv(35, { editAt: rM4.keepHead + 3, editText: 'r19m4 null publish eio' });
+  assert.equal(await hM4.t.ensureUnder(kM4, cM4Mut), null);
+  const origPubM4 = hM4.store.publish.bind(hM4.store);
+  const origLstatM4 = fs.lstatSync;
+  let candFileM4 = null;
+  let failCandStat = false;
+  hM4.store.publish = (s, rule, opts) => {
+    if (opts?.allowActivePending) {
+      candFileM4 = path.join(dirM4, 'store', s, `${String(rule.prefixLen).padStart(6, '0')}-${ruleIdOf(rule).slice(0, 16)}.json`);
+      failCandStat = true;
+      return null;
+    }
+    return origPubM4(s, rule, opts);
+  };
+  fs.lstatSync = (p, ...rest) => {
+    if (failCandStat && p === candFileM4) throw Object.assign(new Error('cand stat EIO'), { code: 'EIO' });
+    return origLstatM4.call(fs, p, ...rest);
+  };
+  try {
+    assert.equal(await hM4.t.ensureUnder(kM4, cM4Mut), null);
+  } finally {
+    fs.lstatSync = origLstatM4;
+    hM4.store.publish = origPubM4;
+  }
+  assert.ok(fs.existsSync(hM4.store.pendingRecoveryFile(kM4)), 'R19-M4: unknown EIO candidate state on null publish retained WAL');
+  assert.equal(hM4.store.unresolvedPending.has(kM4), true, 'R19-M4: session held unresolved fail-closed');
+
+  // R19-L1: Failing readdirSync on session dir (no SUBSTITUTED) AND on store root fails closed cleanly without throwing!
+  const dirL1 = tmp();
+  const storeRootL1 = path.join(dirL1, 'store');
+  const sessDirL1 = path.join(storeRootL1, 'r19l1-sess-1234567890');
+  fs.mkdirSync(sessDirL1, { recursive: true });
+  const sL1 = new RuleStore(storeRootL1, () => {});
+  const origReaddirL1 = fs.readdirSync;
+  fs.readdirSync = (p, ...rest) => {
+    if (p === sessDirL1 || p === storeRootL1) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    return origReaddirL1.call(fs, p, ...rest);
+  };
+  try {
+    assert.deepEqual(sL1.rules('r19l1-sess-1234567890'), [], 'R19-L1: rules() did not throw on session dir EACCES without SUBSTITUTED');
+    assert.equal(sL1.incompleteReads.has('r19l1-sess-1234567890'), true);
+    const mRoot = sL1.matchAnyDetailed(claudeConv(4).messages, 'r19l1-sess-1234567890');
+    assert.equal(mRoot.hit, null);
+    assert.equal(mRoot.ambiguous, true, 'R19-L1: matchAnyDetailed fails closed on root EACCES without throwing');
+    assert.equal(sL1.summaryThinkingKeys('r19l1-sess-1234567890'), null, 'R19-L1: strict summaryThinkingKeys returns null on root EACCES');
+    assert.equal(sL1.summaryThinkingKeys('r19l1-sess-1234567890', { partial: true })?.frozen, true, 'R19-L1: partial summaryThinkingKeys marks frozen on root EACCES');
+  } finally {
+    fs.readdirSync = origReaddirL1;
+  }
+});

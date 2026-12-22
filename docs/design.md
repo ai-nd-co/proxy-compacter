@@ -510,9 +510,11 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    JSON (including a collision-free `reservedSigDstName` for signature-free victims), sidecar, and `.sigs` move (with
    exact byte length + prefix SHA-256 for append-only `.sigs` journals, strictly disjoint from the candidate path
    including case-insensitive aliases; for anonymous recovery, a candidate-only journal with `anonCandidateOnly: true`
-   and `moves: []` that can never retire pre-existing rules) before non-overwriting exclusive publication
-   (`createPrivate`, treating only verified `ENOENT` as absence so a concurrently arriving canonical file or dangling
-   symlink is never overwritten). Only after publication succeeds (rejecting any unrelated pre-existing rule at the same
+   and `moves: []` that can never retire pre-existing rules) before strict hard-link-only exclusive publication
+   (`createPrivate(..., { strictHardLink: true })`, writing the complete payload to a private temporary file and
+   linking atomically into place, treating only verified `ENOENT` as absence so a concurrently arriving canonical file
+   or dangling symlink is never overwritten and an unexpected link failure cannot leave partial bytes at the final
+   candidate pathname). Only after publication succeeds (rejecting any unrelated pre-existing rule at the same
    prefix identity) does it strictly execute the planned moves after verifying each planned file's presence and
    generation for the conversation's own uncarried `made.from` lineage into `<store>/<session>/superseded/` without
    deleting files, never touching unrelated branches, borrowed rules of other conversations, or pre-existing rules in
@@ -520,18 +522,21 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    writes into `superseded/` across cache evictions via shared path redirection (`sigRedirects`, keeping each rule
    handle's `_sigFile` at its canonical active path, installing redirects immediately on each forward `.sigs` move,
    updating routing immediately when each `.sigs` file returns to active during per-victim rollback, live restoration,
-   or incremental replay — and reconciling any late-created `reservedSigDstName` journal back to active for
-   signature-free victims so restored active rules never lose provenance — while freezing the exact generation in
-   `brokenSigJournals` and keeping its redirect intact if signature restoration fails, never recreating a colliding
-   superseded journal when the exact active journal is already on disk, synchronizing `_sigs` and
-   `_journalBroken`/`brokenSigJournals` across cached handles sharing the same generation on late `addSig` without
-   bypassing a frozen journal boundary, and clearing only the exact restored victim generation's digest-verified derived
-   `sigFileFor` / sig move on live restore or same-process rollback replay so earlier committed redirects survive — even
-   across regenerated rules sharing the same canonical JSON basename — and outstanding restored handles write back to
-   active `.sigs`), and keeping `superseded/*.sigs` readable by `summaryThinkingKeys` (failing closed / marking frozen
-   whenever a session directory has unresolved pending recovery, an incomplete I/O read, or any active/retired
-   generation in that directory with a frozen signature journal in this process) and superseded rules (including moved
-   `.resume`/`.resume2`/`.media-omit` sidecars) resolvable by `ruleById` for borrowers. Calibration persistence
+   or incremental replay — and validating & reconciling any late-created `reservedSigDstName` regular journal back to
+   active for signature-free victims so restored active rules never lose provenance — while centralizing
+   generation-wide freezing via `freezeSigGeneration` in `brokenSigJournals` and keeping redirects intact whenever
+   signature restoration fails in per-victim rollback, full activation restoration, or replay so conflicting active
+   occupants are never modified, synchronizing `_sigs` and `_journalBroken`/`brokenSigJournals` across cached handles
+   sharing the same generation on late `addSig` without bypassing a frozen journal boundary, and clearing only the
+   exact restored victim generation's digest-verified derived `sigFileFor` / sig move on live restore or same-process
+   rollback replay so earlier committed redirects survive — even across regenerated rules sharing the same canonical
+   JSON basename — and outstanding restored handles write back to active `.sigs`), and keeping `superseded/*.sigs`
+   readable by `summaryThinkingKeys` (failing closed / marking frozen whenever root enumeration fails, a session
+   directory has unresolved pending recovery, an incomplete I/O read, or any active/retired generation in that
+   directory with a frozen signature journal in this process) and superseded rules (including moved
+   `.resume`/`.resume2`/`.media-omit` sidecars) resolvable via `ruleByIdDetailed` / `findSupersededByIdDetailed` for
+   borrowers (propagating `incomplete: true` on superseded/root I/O errors so borrowers never bypass the stack-drop
+   guard when an authoritative retired reference is temporarily unreadable). Calibration persistence
    (`calibration.json`, guarded against overwriting corrupt files, coercing or overwriting repaired per-session invalid
    entries even before first session initialization or during transient refresh read errors while retaining dirty
    updates for retry, overwriting authoritative calibration with provisional defaults when a transient read error
@@ -542,8 +547,10 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    self-reconciliation and corrupt-rule quarantine on cache misses or transient read errors while tracking
    `txIncomplete` across JSON and matching-sidecar reads so an incomplete transactional read can never publish, retire,
    cache, or activate a partial rule set and invalidates all affected transaction keys including legacy Gemini keys on
-   failure; ordinary rule loading likewise never quarantines files on OS I/O errors and tracks `incompleteReads` so
-   matching, compaction, `onUsage` applied-rule transitions, ordinary publication, and `summaryThinkingKeys` all fail
+   failure; ordinary rule loading likewise never quarantines files on OS I/O errors, reuses its directory listing
+   without unguarded re-reads, and tracks `incompleteReads` across directory listing, rule JSON, and matching sidecar
+   OS I/O errors — while keeping genuinely malformed sidecars ignorable/self-healing — so matching, compaction,
+   `onUsage` applied-rule transitions and `held` caching, ordinary publication, and `summaryThinkingKeys` all fail
    closed without caching a partial list until I/O recovers), strict retirement enforces complete planned-move
    accounting so a missing or transiently unreadable planned victim can never be silently skipped, and post-publish
    activation verifies directly against disk (independent of warm cache, treating only genuine `ENOENT` as
@@ -554,8 +561,9 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    matching metadata (`ruleId`, `prefixLen`, `keepHead`, `prefixHash`, `prefixCanon`, `geminiCanon`, `made.from`,
    `lineage()` normalized `compactedAt`/`made.at`, `prefixDigests`, `headControls`, `media`, normalized attachment
    count, and `.resume`/`.resume2`/`.media-omit` sidecars) matches the post-match cache with no conflicting same-ID
-   alternative `.json` file; every pre-commit failure exit (thrown publication, null publication, unrelated-rule
-   rejection, or failed retirement/matching/verification/calibration) converges through a single verified cleanup path
+   alternative `.json` file; every pre-commit failure exit (thrown publication, null publication — retaining
+   `PENDING_RECOVERY` on unknown/I/O candidate state just like thrown publication — unrelated-rule rejection, or
+   failed retirement/matching/verification/calibration) converges through a single verified cleanup path
    that moves aside only the exact newly created candidate file whose persisted digest still matches the planned
    generation (including on anonymous recovery, never touching pre-existing rules under alternative filenames or
    external replacement bytes), restores previously retired files non-overwritingly via `moveExclusive` (using atomic

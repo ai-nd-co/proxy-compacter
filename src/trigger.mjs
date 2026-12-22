@@ -1596,9 +1596,13 @@ export class RuleStore {
       let txReadError = false;
       // Sort numerically descending by prefixLen so only the newest `keepHydrated` rules retain large attachments in RAM
       // and older rules are dehydrated immediately inside the loop so GC can reclaim them before reading the next file.
+      let dirEntries = [];
+      let dirListed = false;
       let files = [];
       try {
-        files = fs.readdirSync(d).filter((x) => x.endsWith('.json')).sort((a, b) => (prefixLenFromName(b) - prefixLenFromName(a)) || (a < b ? 1 : a > b ? -1 : 0));
+        dirEntries = fs.readdirSync(d);
+        dirListed = true;
+        files = dirEntries.filter((x) => x.endsWith('.json')).sort((a, b) => (prefixLenFromName(b) - prefixLenFromName(a)) || (a < b ? 1 : a > b ? -1 : 0));
       } catch (de) {
         if (de.code !== 'ENOENT') {
           this.log(`ALARM rule store: cannot list ${d} (${de.code || de.message}); treating read as incomplete`);
@@ -1620,15 +1624,27 @@ export class RuleStore {
             this.brokenSigJournals.add(sigFile);
             this.log(`ALARM rule store: signature journal for ${file} has a malformed record; signatures after it are not trusted and the journal is frozen`);
           }
-          // an older rule's resume fingerprint: an unreadable one is ignored (recorded again on the next exact match),
-          // except during an active recovery transaction where unreadable existing metadata marks the read incomplete.
+          // an older rule's resume fingerprint: a genuinely malformed sidecar is ignored (recorded again on the next
+          // exact match), while transient OS/filesystem I/O errors mark the read incomplete so the rule is never cached
+          // without its matching metadata (and during an active recovery transaction any unreadable existing sidecar
+          // marks the transaction incomplete).
           const readSidecar = (p) => {
             try { fs.lstatSync(p); } catch (se) {
               if (se.code === 'ENOENT') return { present: false, data: null };
-              return { present: true, data: null, err: se };
+              return { present: true, data: null, err: se, ioErr: true };
             }
-            try { return { present: true, data: JSON.parse(fs.readFileSync(p, 'utf8')), err: null }; }
-            catch (re) { return { present: true, data: null, err: re }; }
+            try { return { present: true, data: JSON.parse(fs.readFileSync(p, 'utf8')), err: null, ioErr: false }; }
+            catch (re) { return { present: true, data: null, err: re, ioErr: typeof re?.code === 'string' }; }
+          };
+          const noteSidecarError = (sc) => {
+            if (sc.ioErr) {
+              txReadError = true;
+              this.incompleteReads.add(session);
+            }
+            if (this.activePendingTx.has(session)) {
+              txReadError = true;
+              this.txIncomplete.add(session);
+            }
           };
           let resume, resume2;
           if (r.prefixCanon !== RESUME_CANON && r.prefixCanon !== RESUME2_CANON) {
@@ -1636,7 +1652,7 @@ export class RuleStore {
             if (sc.present) {
               if (!sc.err && validFingerprint(sc.data)) resume = { hash: sc.data.hash, media: sc.data.media };
               else {
-                if (this.activePendingTx.has(session)) { txReadError = true; this.txIncomplete.add(session); }
+                noteSidecarError(sc);
                 this.log(`ALARM rule store: unreadable resume fingerprint for ${file}; ignored`);
               }
             }
@@ -1647,7 +1663,7 @@ export class RuleStore {
               if (!sc.err && sc.data?.v === 2 && validFingerprint(sc.data)) {
                 resume2 = { v: 2, hash: sc.data.hash, media: sc.data.media, ...(validDigests(sc.data.digests, r.prefixLen) ? { digests: sc.data.digests } : {}) };
               } else {
-                if (this.activePendingTx.has(session)) { txReadError = true; this.txIncomplete.add(session); }
+                noteSidecarError(sc);
                 this.log(`ALARM rule store: unreadable resume fingerprint for ${file}; ignored, recorded again on the next match`);
               }
             }
@@ -1659,7 +1675,7 @@ export class RuleStore {
             if (sc.present) {
               if (!sc.err && validMediaOmit(sc.data, r.prefixLen, r.keepHead, ruleId(r))) { mediaOmit = sc.data; mediaOmitFromSidecar = true; }
               else {
-                if (this.activePendingTx.has(session)) { txReadError = true; this.txIncomplete.add(session); }
+                noteSidecarError(sc);
                 this.log(`ALARM rule store: unreadable media-omit fingerprint for ${file}; ignored, recorded again on the next intact match`);
               }
             }
@@ -1703,9 +1719,10 @@ export class RuleStore {
         }
       }
       // Stores written before the SUBSTITUTED marker existed: any rule or quarantined rule is evidence.
-      if (fs.existsSync(d) && !fs.existsSync(path.join(d, 'SUBSTITUTED'))
-        && fs.readdirSync(d).some((x) => /\.json($|\.corrupt-)/.test(x))) {
-        fs.writeFileSync(path.join(d, 'SUBSTITUTED'), '', { mode: 0o600 });
+      // Reuse the already-listed directory entries and skip on incomplete reads so a failing directory never rethrows.
+      if (!txReadError && dirListed && !dirEntries.includes('SUBSTITUTED')
+        && dirEntries.some((x) => /\.json($|\.corrupt-)/.test(x))) {
+        try { fs.writeFileSync(path.join(d, 'SUBSTITUTED'), '', { mode: 0o600 }); } catch {}
       }
       if (txReadError) return list;
       this.incompleteReads.delete(session);
@@ -2188,7 +2205,7 @@ export class RuleStore {
       const normSess = norm(session);
       const normCandFile = norm(raw.candidateFile);
       const normCandSup = norm(raw.candidateSupFile);
-      const seenSrc = new Set(), seenDst = new Set(), jsonStems = new Map();
+      const seenSrc = new Set(), seenDst = new Set(), jsonStems = new Map(), reservedSigs = new Set();
       for (const m of raw.moves) {
         if (!m || typeof m !== 'object' || !raw.allowedKeys.includes(m.key) || !validKind(m.kind)) return false;
         if (!safeName(m.srcName) || !safeName(m.dstName) || !isHex64(m.sha256)) return false;
@@ -2203,6 +2220,11 @@ export class RuleStore {
           if (m.reservedSigDstName !== undefined) {
             if (!safeName(m.reservedSigDstName) || typeof m.origSigName !== 'string'
               || m.reservedSigDstName !== `${m.dstName}${m.origSigName.slice(m.srcName.length)}`) return false;
+            if (norm(m.key) === normSess && norm(m.reservedSigDstName) === normCandSup) return false;
+            const rdk = `${norm(m.key)}:${norm(m.reservedSigDstName)}`;
+            if (seenDst.has(rdk)) return false;
+            seenDst.add(rdk);
+            reservedSigs.add(`${norm(m.key)}:${norm(m.origSigName)}`);
           }
           jsonStems.set(`${m.key}:${m.srcName}`, m.dstName);
         } else if (m.kind === 'sig') {
@@ -2218,6 +2240,7 @@ export class RuleStore {
         } else if (m.kind === 'sig') {
           const sm = /^(.+\.json)(\.[^/\\]+\.sigs)$/.exec(m.srcName);
           if (!sm) return false;
+          if (reservedSigs.has(`${norm(m.key)}:${norm(m.srcName)}`)) return false;
           const dstStem = jsonStems.get(`${m.key}:${sm[1]}`);
           if (!dstStem || m.dstName !== `${dstStem}${sm[2]}`) return false;
         }
@@ -2477,15 +2500,18 @@ export class RuleStore {
       if (sSt.exists) {
         if (!srcMatches) {
           this.log(`ALARM rule store: ${session}: PENDING_RECOVERY active file digest mismatch at ${src}`);
+          if (m.kind === 'sig') this.freezeSigGeneration(src);
           ok = false;
         } else if (dSt.exists) {
           if (sSt.dev === dSt.dev && sSt.ino === dSt.ino) {
             try { fs.unlinkSync(dst); moveRestored = true; } catch (e) {
               this.log(`ALARM rule store: ${session}: PENDING_RECOVERY duplicate link cleanup failed ${dst} (${e.code || e.message})`);
+              if (m.kind === 'sig') this.freezeSigGeneration(src);
               ok = false;
             }
           } else {
             this.log(`ALARM rule store: ${session}: PENDING_RECOVERY unexpected destination file at ${dst} with different inode than active source`);
+            if (m.kind === 'sig') this.freezeSigGeneration(src);
             ok = false;
           }
         } else {
@@ -2494,16 +2520,18 @@ export class RuleStore {
       } else if (dstMatches) {
         try { this.moveExclusive(dst, kd, m.srcName); moveRestored = true; } catch (e) {
           this.log(`ALARM rule store: ${session}: PENDING_RECOVERY restore failed ${dst} -> ${src} (${e.code || e.message})`);
+          if (m.kind === 'sig') this.freezeSigGeneration(src);
           ok = false;
         }
       } else {
         this.log(`ALARM rule store: ${session}: PENDING_RECOVERY victim missing or generation mismatch at ${dst}`);
+        if (m.kind === 'sig') this.freezeSigGeneration(src);
         ok = false;
       }
       // Update signature routing immediately when a signature file (or a sig-less victim's JSON) returns to active,
       // even if a later file fails, so a late addSig cannot recreate a colliding file in superseded/. For a sig-less
-      // victim whose first late signature arrived at `reservedSigDstName` in `superseded/`, restore that journal back
-      // to `derivedSigPath` before clearing its redirect so the active rule never loses its thinking provenance.
+      // victim whose first late signature arrived at `reservedSigDstName` in `superseded/`, validate its records and
+      // restore that journal back to `derivedSigPath` before clearing its redirect (freezing on any failure).
       if (moveRestored) {
         if (m.kind === 'sig') {
           this.sigRedirects.delete(src);
@@ -2515,21 +2543,29 @@ export class RuleStore {
             const actSt = fileState(derivedSigPath);
             if (lateSt.error || actSt.error) {
               this.log(`ALARM rule store: ${session}: PENDING_RECOVERY late-sig check failed for ${m.reservedSigDstName} (${lateSt.error || actSt.error})`);
+              this.freezeSigGeneration(derivedSigPath);
               lateSigOk = false; ok = false;
             } else if (lateSt.exists) {
-              if (actSt.exists) {
+              if (parseJournalText(lateSt.buf.toString('utf8')).broken) {
+                this.log(`ALARM rule store: ${session}: PENDING_RECOVERY late-sig journal ${m.reservedSigDstName} is malformed; freezing and holding fail-closed`);
+                this.freezeSigGeneration(derivedSigPath);
+                lateSigOk = false; ok = false;
+              } else if (actSt.exists) {
                 if (actSt.dev === lateSt.dev && actSt.ino === lateSt.ino) {
                   try { fs.unlinkSync(lateSupSig); } catch (e) {
                     this.log(`ALARM rule store: ${session}: PENDING_RECOVERY late-sig duplicate link cleanup failed ${lateSupSig} (${e.code || e.message})`);
+                    this.freezeSigGeneration(derivedSigPath);
                     lateSigOk = false; ok = false;
                   }
                 } else {
                   this.log(`ALARM rule store: ${session}: PENDING_RECOVERY unexpected late-sig file at ${lateSupSig} with different inode than active journal`);
+                  this.freezeSigGeneration(derivedSigPath);
                   lateSigOk = false; ok = false;
                 }
               } else {
                 try { this.moveExclusive(lateSupSig, kd, path.basename(derivedSigPath)); } catch (e) {
                   this.log(`ALARM rule store: ${session}: PENDING_RECOVERY late-sig restore failed ${lateSupSig} -> ${derivedSigPath} (${e.code || e.message})`);
+                  this.freezeSigGeneration(derivedSigPath);
                   lateSigOk = false; ok = false;
                 }
               }
@@ -2619,8 +2655,9 @@ export class RuleStore {
     fs.writeFileSync(path.join(d, 'SUBSTITUTED'), '', { mode: 0o600 });
     const payload = typeof serialized === 'string' ? serialized : serializeRuleForDisk(rule);
     if (allowActivePending) {
-      // Non-overwriting exclusive install during recovery so a concurrently arriving canonical file or symlink is never overwritten.
-      if (!createPrivate(file, payload)) return loadExisting();
+      // Strict hard-link-only exclusive install during recovery so a concurrently arriving canonical file/symlink is
+      // never overwritten AND an unexpected link failure cannot leave partial bytes at the final candidate pathname.
+      if (!createPrivate(file, payload, { strictHardLink: true })) return loadExisting();
     } else {
       writeFileAtomic(file, payload);
     }
@@ -2644,9 +2681,17 @@ export class RuleStore {
     const isAnon = isGeminiSess ? isAnonymousGeminiSession(session) : session.startsWith('default-');
     // Gemini rules are strictly scoped to their own protocol + project + conversation session (never borrowed across
     // sessions or protocols). Anthropic keeps cross-session lookup but never scans Gemini rule directories.
-    const others = isGeminiSess ? [] : (fs.existsSync(this.dir)
-      ? fs.readdirSync(this.dir, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name !== session && !/^gemini-/i.test(e.name)).map((e) => e.name).sort()
-      : []);
+    let others = [];
+    if (!isGeminiSess) {
+      try {
+        others = fs.readdirSync(this.dir, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name !== session && !/^gemini-/i.test(e.name)).map((e) => e.name).sort();
+      } catch (re) {
+        if (re.code !== 'ENOENT') {
+          this.log(`ALARM rule store: cannot list store root ${this.dir} during match (${re.code || re.message}); failing closed`);
+          return { hit: null, ambiguous: true };
+        }
+      }
+    }
     const legacy = isGeminiSess ? legacyGeminiMessages(messages) : null;
     const legacyKey = legacyGeminiKey(messages, session) ?? session;
     this.rules(session);
@@ -2929,6 +2974,22 @@ export class RuleStore {
   // After any failed or partial write the journal is frozen for this rule: a later signature may have been
   // produced with the unrecorded block in its history, so nothing after the failure may be trusted — in this
   // process or after a restart (readJournal stops at the first malformed record).
+  // Freeze an exact signature journal generation across `brokenSigJournals`, the supplied handle (if any), and all
+  // cached handles sharing `baseSig`. Used consistently by `addSig`, per-victim rollback, full restoration, and replay.
+  freezeSigGeneration(baseSig, rule = null) {
+    if (typeof baseSig !== 'string' || !baseSig) return;
+    this.brokenSigJournals.add(baseSig);
+    if (rule) rule._journalBroken = true;
+    const sess = path.basename(path.dirname(baseSig));
+    const cachedList = sess ? this.cache.get(sess) : null;
+    if (Array.isArray(cachedList)) {
+      for (const r of cachedList) {
+        if ((r._sigFile || (r._file && !r._dehydrated ? sigFileFor(r._file, r) : null)) === baseSig) {
+          r._journalBroken = true;
+        }
+      }
+    }
+  }
   addSig(rule, key) {
     const baseSig = rule._sigFile || sigFileFor(rule._file, rule);
     const sess = typeof rule._file === 'string' ? path.basename(path.dirname(rule._file)) : null;
@@ -2937,31 +2998,16 @@ export class RuleStore {
       ? cachedList.filter((r) => r !== rule && (r._sigFile || (r._file && !r._dehydrated ? sigFileFor(r._file, r) : null)) === baseSig)
       : [];
     const frozen = Boolean(rule._journalBroken || this.brokenSigJournals.has(baseSig) || peers.some((p) => p._journalBroken));
-    if (frozen) {
-      this.brokenSigJournals.add(baseSig);
-      rule._journalBroken = true;
-      for (const p of peers) p._journalBroken = true;
-    }
+    if (frozen) this.freezeSigGeneration(baseSig, rule);
     if (rule._sigs.has(key)) {
       if (!frozen) for (const p of peers) p._sigs.add(key);
       return true;
     }
     if (frozen) return false;
-    let targetSig = this.sigRedirects.get(baseSig) || baseSig;
-    if (targetSig !== baseSig) {
-      // Never recreate a colliding superseded journal via a stale redirect if the exact active journal is already on disk.
-      let activePresent = false;
-      try { activePresent = fs.lstatSync(baseSig).isFile(); } catch {}
-      if (activePresent) {
-        this.sigRedirects.delete(baseSig);
-        targetSig = baseSig;
-      }
-    }
+    const targetSig = this.sigRedirects.get(baseSig) || baseSig;
     try { appendPrivate(targetSig, `${key}\n`); }
     catch (e) {
-      this.brokenSigJournals.add(baseSig);
-      rule._journalBroken = true;
-      for (const p of peers) p._journalBroken = true;
+      this.freezeSigGeneration(baseSig, rule);
       this.log(`ALARM rule store: signature journal write failed (${e.message}); journal frozen, later blocks will not be trusted`);
       return false;
     }
@@ -3077,7 +3123,7 @@ export class RuleStore {
           if (src.endsWith('.sigs')) {
             failedSigs.add(src);
             this.sigRedirects.set(src, dst);
-            this.brokenSigJournals.add(src);
+            this.freezeSigGeneration(src);
           }
           this.log(`ALARM rule store: non-overwriting rollback restore failed ${dst} -> ${src} (${e.code || e.message})`);
         }
@@ -3182,13 +3228,11 @@ export class RuleStore {
           if (failedSigs.size > 0) {
             // Keep failed signature redirects pointing to `superseded/` and freeze the exact generation across ALL
             // outstanding and reloaded handles so a late response can never recreate a colliding active journal.
-            this.brokenSigJournals.add(origSigFile);
-            r._journalBroken = true;
+            this.freezeSigGeneration(origSigFile, r);
           } else {
             this.sigRedirects.delete(origSigFile);
             if (sigEntries.length && rbFailed > 0) {
-              this.brokenSigJournals.add(origSigFile);
-              r._journalBroken = true;
+              this.freezeSigGeneration(origSigFile, r);
             }
           }
           this.log(`ALARM rule store: failed to supersede ${r._file} (${e.code || e.message}); ${rbFailed ? 'partial rollback — invalidating cache' : 'rolled back and kept active'}`);
@@ -3226,24 +3270,35 @@ export class RuleStore {
           this.sigRedirects.delete(origSigFile);
           return true;
         }
-        let lateExists = false;
-        try { lateExists = fs.lstatSync(nextSigFile).isFile(); }
+        let lateSt;
+        try { lateSt = fs.lstatSync(nextSigFile); }
         catch (le) {
-          if (le.code !== 'ENOENT') {
-            this.log(`ALARM rule store: failed to stat late reserved sig ${nextSigFile} (${le.code || le.message})`);
-            return false;
+          if (le.code === 'ENOENT') {
+            this.sigRedirects.delete(origSigFile);
+            return true;
           }
+          this.log(`ALARM rule store: failed to stat late reserved sig ${nextSigFile} (${le.code || le.message})`);
+          this.freezeSigGeneration(origSigFile, rule);
+          return false;
         }
-        if (lateExists) {
-          try {
-            this.moveExclusive(nextSigFile, path.dirname(origSigFile), path.basename(origSigFile));
-            const { sigs, broken } = readJournal(origSigFile);
-            for (const s of sigs) rule._sigs.add(s);
-            if (broken) { rule._journalBroken = true; this.brokenSigJournals.add(origSigFile); }
-          } catch (me) {
-            this.log(`ALARM rule store: non-overwriting late sig restore failed ${nextSigFile} -> ${origSigFile} (${me.code || me.message})`);
+        if (!lateSt.isFile()) {
+          this.log(`ALARM rule store: late reserved sig ${nextSigFile} is not a regular file; freezing and holding fail-closed`);
+          this.freezeSigGeneration(origSigFile, rule);
+          return false;
+        }
+        try {
+          const parsedLate = parseJournalText(fs.readFileSync(nextSigFile, 'utf8'));
+          if (parsedLate.broken) {
+            this.log(`ALARM rule store: late reserved sig ${nextSigFile} is malformed; freezing and holding fail-closed`);
+            this.freezeSigGeneration(origSigFile, rule);
             return false;
           }
+          this.moveExclusive(nextSigFile, path.dirname(origSigFile), path.basename(origSigFile));
+          for (const s of parsedLate.sigs) rule._sigs.add(s);
+        } catch (me) {
+          this.log(`ALARM rule store: non-overwriting late sig restore failed ${nextSigFile} -> ${origSigFile} (${me.code || me.message})`);
+          this.freezeSigGeneration(origSigFile, rule);
+          return false;
         }
         this.sigRedirects.delete(origSigFile);
         return true;
@@ -3258,6 +3313,7 @@ export class RuleStore {
           else if (!hadMovedSig && src === rule._file) { if (!restoreLateReservedSig()) ok = false; }
         } catch (e) {
           ok = false;
+          if (src === origSigFile || src.endsWith('.sigs')) this.freezeSigGeneration(src, rule);
           this.log(`ALARM rule store: non-overwriting restore failed ${dst} -> ${src} (${e.code || e.message})`);
         }
       }
@@ -3281,46 +3337,73 @@ export class RuleStore {
   }
   // Read-only lookup of a superseded rule by id (never added to active cache or matching), including its moved
   // `.resume` / `.resume2` / `.media-omit` sidecars so a borrower whose parent retired a legacy rule keeps full digest
-  // evidence for both its stack-drop guard and eventual hard-cap recovery.
-  findSupersededById(session, id) {
+  // evidence for both its stack-drop guard and eventual hard-cap recovery. Distinguishes genuine absence from I/O
+  // errors (`incomplete: true`) so borrowers never bypass the stack-drop guard during transient read failures.
+  findSupersededByIdDetailed(session, id) {
     const supDir = path.join(this.dir, session, 'superseded');
+    let supEntries;
     try {
-      if (!fs.lstatSync(supDir).isDirectory()) return null;
-      for (const f of fs.readdirSync(supDir)) {
-        if (!f.endsWith('.json')) continue;
-        const file = path.join(supDir, f);
-        try {
-          if (!fs.lstatSync(file).isFile()) continue;
-          const r = JSON.parse(fs.readFileSync(file, 'utf8'));
-          if (!validRule(r)) continue;
-          if (ruleId(r) === id) {
-            let resume, resume2, mediaOmit = r.mediaOmit;
-            if (r.prefixCanon !== RESUME_CANON && r.prefixCanon !== RESUME2_CANON && fs.existsSync(resumeFileFor(file))) {
-              try { const rf = JSON.parse(fs.readFileSync(resumeFileFor(file), 'utf8')); if (validFingerprint(rf)) resume = { hash: rf.hash, media: rf.media }; } catch {}
-            }
-            if (r.prefixCanon !== RESUME2_CANON && fs.existsSync(resume2FileFor(file))) {
-              try {
-                const rf = JSON.parse(fs.readFileSync(resume2FileFor(file), 'utf8'));
-                if (rf.v === 2 && validFingerprint(rf)) resume2 = { v: 2, hash: rf.hash, media: rf.media, ...(validDigests(rf.digests, r.prefixLen) ? { digests: rf.digests } : {}) };
-              } catch {}
-            }
-            if (r.geminiCanon === 2 && !mediaOmit && fs.existsSync(mediaOmitFileFor(file))) {
-              try {
-                const mf = JSON.parse(fs.readFileSync(mediaOmitFileFor(file), 'utf8'));
-                if (validMediaOmit(mf, r.prefixLen, r.keepHead, ruleId(r))) mediaOmit = mf;
-              } catch {}
-            }
-            delete r.resume; delete r.resume2;
-            if (r.prefixDigests !== undefined && !validDigests(r.prefixDigests, r.prefixLen)) delete r.prefixDigests;
-            const rule = { ...r, ...(resume ? { resume } : {}), ...(resume2 ? { resume2 } : {}), ...(mediaOmit ? { mediaOmit } : {}), _file: file, _sigs: new Set(), _journalBroken: false };
-            setHidden(rule, '_dehydrated', false);
-            setHidden(rule, '_superseded', true);
-            return rule;
-          }
-        } catch {}
+      if (!fs.lstatSync(supDir).isDirectory()) return { rule: null, incomplete: true };
+      supEntries = fs.readdirSync(supDir);
+    } catch (de) {
+      if (de.code === 'ENOENT') return { rule: null, incomplete: false };
+      this.log(`ALARM rule store: cannot read superseded directory ${supDir} (${de.code || de.message})`);
+      return { rule: null, incomplete: true };
+    }
+    let incomplete = false;
+    const readSupSidecar = (p) => {
+      try { if (!fs.lstatSync(p).isFile()) return { present: true, data: null, ioErr: false }; }
+      catch (se) {
+        if (se.code === 'ENOENT') return { present: false, data: null, ioErr: false };
+        return { present: true, data: null, ioErr: true };
       }
-    } catch {}
-    return null;
+      try { return { present: true, data: JSON.parse(fs.readFileSync(p, 'utf8')), ioErr: false }; }
+      catch (re) { return { present: true, data: null, ioErr: typeof re?.code === 'string' }; }
+    };
+    for (const f of supEntries) {
+      if (!f.endsWith('.json')) continue;
+      const file = path.join(supDir, f);
+      try {
+        if (!fs.lstatSync(file).isFile()) continue;
+        const r = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (!validRule(r)) continue;
+        if (ruleId(r) === id) {
+          let resume, resume2, mediaOmit = r.mediaOmit;
+          if (r.prefixCanon !== RESUME_CANON && r.prefixCanon !== RESUME2_CANON) {
+            const sc = readSupSidecar(resumeFileFor(file));
+            if (sc.ioErr) return { rule: null, incomplete: true };
+            if (sc.data && validFingerprint(sc.data)) resume = { hash: sc.data.hash, media: sc.data.media };
+          }
+          if (r.prefixCanon !== RESUME2_CANON) {
+            const sc = readSupSidecar(resume2FileFor(file));
+            if (sc.ioErr) return { rule: null, incomplete: true };
+            if (sc.data && sc.data.v === 2 && validFingerprint(sc.data)) {
+              resume2 = { v: 2, hash: sc.data.hash, media: sc.data.media, ...(validDigests(sc.data.digests, r.prefixLen) ? { digests: sc.data.digests } : {}) };
+            }
+          }
+          if (r.geminiCanon === 2 && !mediaOmit) {
+            const sc = readSupSidecar(mediaOmitFileFor(file));
+            if (sc.ioErr) return { rule: null, incomplete: true };
+            if (sc.data && validMediaOmit(sc.data, r.prefixLen, r.keepHead, ruleId(r))) mediaOmit = sc.data;
+          }
+          delete r.resume; delete r.resume2;
+          if (r.prefixDigests !== undefined && !validDigests(r.prefixDigests, r.prefixLen)) delete r.prefixDigests;
+          const rule = { ...r, ...(resume ? { resume } : {}), ...(resume2 ? { resume2 } : {}), ...(mediaOmit ? { mediaOmit } : {}), _file: file, _sigs: new Set(), _journalBroken: false };
+          setHidden(rule, '_dehydrated', false);
+          setHidden(rule, '_superseded', true);
+          return { rule, incomplete: false };
+        }
+      } catch (fe) {
+        if (typeof fe?.code === 'string' && fe.code !== 'ENOENT') {
+          this.log(`ALARM rule store: unreadable superseded rule ${file} (${fe.code})`);
+          incomplete = true;
+        }
+      }
+    }
+    return { rule: null, incomplete };
+  }
+  findSupersededById(session, id) {
+    return this.findSupersededByIdDetailed(session, id).rule;
   }
   // Every thinking block the proxy saw signed under a summary, across all conversations of this Claude session (keys
   // without the env suffix). After Claude Code's own compaction the conversation gets a new first message and no
@@ -3330,8 +3413,18 @@ export class RuleStore {
   // can strip what is known and let the API drop the rest (an incomplete record is what the net is for).
   summaryThinkingKeys(session, { partial = false } = {}) {
     const sid = session.replace(/-[0-9a-f]{10}$/, '');
-    const dirs = fs.existsSync(this.dir) ? fs.readdirSync(this.dir).filter((x) => x === session || (sid !== 'default' && x.startsWith(`${sid}-`))) : [];
     const keys = new Set();
+    let dirs = [];
+    try {
+      dirs = fs.readdirSync(this.dir).filter((x) => x === session || (sid !== 'default' && x.startsWith(`${sid}-`)));
+    } catch (re) {
+      if (re.code !== 'ENOENT') {
+        this.log(`ALARM rule store: cannot list store root ${this.dir} for thinking provenance (${re.code || re.message})`);
+        if (!partial) return null;
+        keys.frozen = true;
+        return keys;
+      }
+    }
     for (const d of dirs) {
       const activeRules = this.rules(d);
       // If pending recovery for this directory is unresolved or any active/retired generation in this directory had a
@@ -3790,23 +3883,37 @@ export class Trigger {
   // non-Gemini only) any other non-Gemini key (a Claude fork borrows another conversation's rule). Hydrates by default
   // so callers always receive full attachments. With `includeSuperseded`, falls back to read-only `superseded/` rules
   // for reference bookkeeping (never active matching).
-  ruleById(session, id, { hydrate = true, includeSuperseded = false } = {}) {
+  ruleByIdDetailed(session, id, { hydrate = true, includeSuperseded = false } = {}) {
     const isGeminiSess = typeof session === 'string' && /^gemini-/i.test(session);
     const sid = session.replace(/-[0-9a-f]{10}$/, '');
-    const others = fs.existsSync(this.store.dir)
-      ? fs.readdirSync(this.store.dir, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name !== session).map((e) => e.name)
-      : [];
+    let others = [];
+    let incomplete = false;
+    try {
+      others = fs.readdirSync(this.store.dir, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name !== session).map((e) => e.name);
+    } catch (re) {
+      if (re.code !== 'ENOENT') incomplete = true;
+    }
     const sameSid = others.filter((x) => x.replace(/-[0-9a-f]{10}$/, '') === sid);
     const cross = isGeminiSess ? [] : others.filter((x) => x.replace(/-[0-9a-f]{10}$/, '') !== sid && !/^gemini-/i.test(x));
     const keys = [session, ...sameSid, ...cross];
-    for (const k of keys) for (const r of this.store.rules(k)) if (ruleId(r) === id) return hydrate ? this.store.hydrate(r, k) : r;
-    if (includeSuperseded) {
-      for (const k of keys) {
-        const sup = this.store.findSupersededById(k, id);
-        if (sup) return sup;
+    for (const k of keys) {
+      const list = this.store.rules(k);
+      if (this.store.incompleteReads.has(k)) incomplete = true;
+      for (const r of list) {
+        if (ruleId(r) === id) return { rule: hydrate ? this.store.hydrate(r, k) : r, incomplete: false };
       }
     }
-    return null;
+    if (includeSuperseded) {
+      for (const k of keys) {
+        const res = this.store.findSupersededByIdDetailed(k, id);
+        if (res.rule) return { rule: res.rule, incomplete: false };
+        if (res.incomplete) incomplete = true;
+      }
+    }
+    return { rule: null, incomplete };
+  }
+  ruleById(session, id, { hydrate = true, includeSuperseded = false } = {}) {
+    return this.ruleByIdDetailed(session, id, { hydrate, includeSuperseded }).rule;
   }
 
   // Observe requests in arrival order. The proxy supplies the body again with its usage, so keep only digests.
@@ -3874,7 +3981,9 @@ export class Trigger {
       resetStreak();
       return 0;
     }
-    const ref = this.ruleById(session, refId, { hydrate: false, includeSuperseded: true });
+    const refRes = this.ruleByIdDetailed(session, refId, { hydrate: false, includeSuperseded: true });
+    if (refRes.incomplete) return s.refMisses;
+    const ref = refRes.rule;
     if (!ref) {
       resetStreak();
       s.refMissFor = null;
@@ -4212,31 +4321,39 @@ export class Trigger {
       if (seq > 0) s.appliedSeq = Math.max(s.appliedSeq || 0, seq);
     }
     if (total > 0 && typeof appliedHash === 'string' && appliedHash !== s.applied && !heldHit && !this.store?.unresolvedPending?.has(session) && !s.calibProvisional) {
-      const old = s.applied ? this.ruleById(session, s.applied, { hydrate: false, includeSuperseded: true }) : null;
-      const now = old ? this.ruleById(session, appliedHash, { hydrate: false, includeSuperseded: true }) : null;
+      if (this.store && !this.store.cache.has(session)) this.store.rules(session);
       const isGeminiSess = typeof session === 'string' && /^gemini-/i.test(session);
       const sid = session.replace(/-[0-9a-f]{10}$/, '');
-      const oldReadIncomplete = Boolean(s.applied && !old && this.store?.incompleteReads?.size
-        && [...this.store.incompleteReads].some((k) => k === session || (sid !== 'default' && k.startsWith(`${sid}-`)) || (!isGeminiSess && !/^gemini-/i.test(k))));
-      // Never treat an unavailable `old` rule (when s.applied is set) as carrying: an older late response or incomplete I/O read must not replace s.applied.
-      const carries = !s.applied || (Boolean(old && now) && carriesStack(now, old, (id) => this.ruleById(session, id, { hydrate: false, includeSuperseded: true })));
-      const late = isLate();
-      if (carries || (!late && !oldReadIncomplete && (!old || n < 0 || !holdsHistoryOfCompat(body.messages, old)))) {
-        s.applied = appliedHash; s.appliedAt = Math.max(requestAt, carries ? (s.appliedAt ?? 0) : 0); s.held = null;
-        if (seq > 0) s.appliedSeq = Math.max(seq, carries ? (s.appliedSeq || 0) : 0);
-        else if (!carries) s.appliedSeq = 0;
-        s.refMisses = 0; s.refMissFor = appliedHash; s.refMissReqSeq = null; s.lastMissSeq = 0; s.lastMissAt = 0; s.refGen++;
-      } else {
-        // only a decision on the history is remembered; a late answer is decided by its order every time
-        if (!late) s.held = { id: appliedHash, from: s.applied, n, at: Date.now() };
-        // a newer request that still holds the stack's history counts as answered under it
-        if (!late) {
-          s.appliedAt = Math.max(s.appliedAt ?? 0, requestAt);
-          if (seq > 0) s.appliedSeq = Math.max(s.appliedSeq || 0, seq);
-        }
-        if (!(this.notedHeld ??= new Set()).has(`${session}:${appliedHash}`)) {
-          this.notedHeld.add(`${session}:${appliedHash}`);
-          this.log(`[compact] ${session}: answered under a rule (hash=${appliedHash.slice(0, 12)}) that does not carry the stack it was forwarded under before ${old ? `(prefixLen=${old.prefixLen} hash=${old.prefixHash.slice(0, 12)}); that stack stays the one to carry; ${historyDiff(body?.messages, old)}` : `(id=${String(s.applied).slice(0, 12)}, rule unavailable); that stack stays the one to carry`}`);
+      const oldRes = s.applied ? this.ruleByIdDetailed(session, s.applied, { hydrate: false, includeSuperseded: true }) : { rule: null, incomplete: false };
+      const nowRes = this.ruleByIdDetailed(session, appliedHash, { hydrate: false, includeSuperseded: true });
+      const old = oldRes.rule;
+      const now = nowRes.rule;
+      const lookupIncomplete = Boolean(
+        oldRes.incomplete || nowRes.incomplete
+        || (this.store?.incompleteReads?.size
+          && [...this.store.incompleteReads].some((k) => k === session || (sid !== 'default' && k.startsWith(`${sid}-`)) || (!isGeminiSess && !/^gemini-/i.test(k)))),
+      );
+      if (!lookupIncomplete) {
+        // Never treat an unavailable `old` rule (when s.applied is set) as carrying: an older late response must not replace s.applied.
+        const carries = !s.applied || (Boolean(old && now) && carriesStack(now, old, (id) => this.ruleById(session, id, { hydrate: false, includeSuperseded: true })));
+        const late = isLate();
+        if (carries || (!late && (!old || n < 0 || !holdsHistoryOfCompat(body.messages, old)))) {
+          s.applied = appliedHash; s.appliedAt = Math.max(requestAt, carries ? (s.appliedAt ?? 0) : 0); s.held = null;
+          if (seq > 0) s.appliedSeq = Math.max(seq, carries ? (s.appliedSeq || 0) : 0);
+          else if (!carries) s.appliedSeq = 0;
+          s.refMisses = 0; s.refMissFor = appliedHash; s.refMissReqSeq = null; s.lastMissSeq = 0; s.lastMissAt = 0; s.refGen++;
+        } else {
+          // only a decision on the history is remembered; a late answer is decided by its order every time
+          if (!late) s.held = { id: appliedHash, from: s.applied, n, at: Date.now() };
+          // a newer request that still holds the stack's history counts as answered under it
+          if (!late) {
+            s.appliedAt = Math.max(s.appliedAt ?? 0, requestAt);
+            if (seq > 0) s.appliedSeq = Math.max(s.appliedSeq || 0, seq);
+          }
+          if (!(this.notedHeld ??= new Set()).has(`${session}:${appliedHash}`)) {
+            this.notedHeld.add(`${session}:${appliedHash}`);
+            this.log(`[compact] ${session}: answered under a rule (hash=${appliedHash.slice(0, 12)}) that does not carry the stack it was forwarded under before ${old ? `(prefixLen=${old.prefixLen} hash=${old.prefixHash.slice(0, 12)}); that stack stays the one to carry; ${historyDiff(body?.messages, old)}` : `(id=${String(s.applied).slice(0, 12)}, rule unavailable); that stack stays the one to carry`}`);
+          }
         }
       }
     }
@@ -4508,7 +4625,13 @@ export class Trigger {
     const isAnon = /^gemini-/i.test(session) ? isAnonymousGeminiSession(session) : session.startsWith('default-');
     const legacyKey = !isAnon ? legacyGeminiKey(M, session) : null;
     const byId = (id) => this.ruleById(session, id, { hydrate: false, includeSuperseded: true });
-    const ref = refId ? byId(refId) : null;
+    const refRes = refId ? this.ruleByIdDetailed(session, refId, { hydrate: false, includeSuperseded: true }) : { rule: null, incomplete: false };
+    if (refRes.incomplete) {
+      this.log(`ALARM [compact] ${session}: not compacting: authoritative applied rule (${String(refId).slice(0, 12)}) could not be verified due to store I/O error`);
+      stNow.nextTryAt = Date.now() + this.retryMs;
+      return null;
+    }
+    const ref = refRes.rule;
     if (ref && !carriesStack(prev, ref, byId) && !session.startsWith('default-') && !/^gemini-/i.test(session)) {
       // a longer rule of another conversation won the match, while one of this conversation's own carries the stack
       let ownAmbig = false;
@@ -4977,7 +5100,13 @@ export class Trigger {
     refuseGrowth();
     const state = this.st(session);
     // the stack to carry may have moved on while the summariser ran (an answer under a newer rule came in): checked again
-    const refNow = state.applied ? this.ruleById(session, state.applied, { hydrate: false, includeSuperseded: true }) : null;
+    const refNowRes = state.applied ? this.ruleByIdDetailed(session, state.applied, { hydrate: false, includeSuperseded: true }) : { rule: null, incomplete: false };
+    if (refNowRes.incomplete) {
+      this.log(`ALARM [compact] ${session}: not publishing: authoritative applied rule (${String(state.applied).slice(0, 12)}) could not be verified due to store I/O error`);
+      state.nextTryAt = Date.now() + this.retryMs;
+      return null;
+    }
+    const refNow = refNowRes.rule;
     if (refNow && ruleId(refNow) !== refId && !carriesStack(prev, refNow, (id) => this.ruleById(session, id, { hydrate: false, includeSuperseded: true })) && holdsHistoryOfCompat(M, refNow)) {
       this.log(`ALARM [compact] ${session}: not publishing: the stack this conversation was forwarded under moved on during the compaction (prefixLen=${refNow.prefixLen} hash=${refNow.prefixHash.slice(0, 12)}) and this rule would drop it`);
       state.nextTryAt = Date.now() + this.retryMs;
@@ -5207,13 +5336,21 @@ export class Trigger {
         throw e;
       }
       if (!published) {
-        let nullCandOk = true;
+        let nullCandOk = !pendingTxWritten || candidateExisted;
         if (pendingTxWritten && !candidateExisted) {
           const cp = path.join(this.store.dir, session, candidateFile);
           try {
-            if (fs.lstatSync(cp).isFile() && this.store.fileSha256(cp) === recoveryManifest?.tx?.candidateSha256) nullCandOk = false;
+            const st = fs.lstatSync(cp);
+            if (!st.isFile()) {
+              // Verified non-regular occupant (e.g. symlink/dir): createPrivate only creates regular files, so not ours.
+              nullCandOk = true;
+            } else {
+              // Verified external file ONLY when digest positively differs from our planned generation.
+              nullCandOk = this.store.fileSha256(cp) !== recoveryManifest?.tx?.candidateSha256;
+            }
           } catch (se) {
-            if (se.code !== 'ENOENT') nullCandOk = true; // non-file/external occupant was not created by us
+            // Only confirmed ENOENT proves absence; any OS I/O error leaves candidate state unknown -> retain WAL!
+            if (se.code === 'ENOENT') nullCandOk = true;
           }
         }
         finalizePendingFailure({ candOk: nullCandOk, invalidateAll: true });
