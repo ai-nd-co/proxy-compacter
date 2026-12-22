@@ -4003,8 +4003,10 @@ test('R18-H1/H2 & R18-M1/M2/M3/M4 & R18-L1: persistent EIO fails closed across m
   fs.mkdirSync(dstM2, { recursive: true });
   const origOpenM2 = fs.openSync;
   const origFstatM2 = fs.fstatSync;
+  const origCloseM2 = fs.closeSync;
   let capturedProbePath = null;
   let probeFd = null;
+  let replaceOnClose = false;
   fs.openSync = (p, ...rest) => {
     const fd = origOpenM2.call(fs, p, ...rest);
     if (String(p).includes('.hl-probe-')) { capturedProbePath = String(p); probeFd = fd; }
@@ -4012,19 +4014,28 @@ test('R18-H1/H2 & R18-M1/M2/M3/M4 & R18-L1: persistent EIO fails closed across m
   };
   fs.fstatSync = (fd, opts) => {
     if (fd === probeFd) {
-      // Simulate replacement entry planted at capturedProbePath and fstat failing!
-      fs.writeFileSync(`${capturedProbePath}.repl`, 'foreign-replacement');
-      fs.renameSync(`${capturedProbePath}.repl`, capturedProbePath);
+      replaceOnClose = true;
       throw Object.assign(new Error('fstat EIO'), { code: 'EIO' });
     }
     return origFstatM2.call(fs, fd, opts);
   };
+  fs.closeSync = (fd) => {
+    origCloseM2.call(fs, fd);
+    // Replace after closing fd (Windows-safe) right before probeHardLink runs its cleanup block!
+    if (replaceOnClose && fd === probeFd) {
+      replaceOnClose = false;
+      fs.writeFileSync(`${capturedProbePath}.repl`, 'foreign-replacement');
+      fs.renameSync(`${capturedProbePath}.repl`, capturedProbePath);
+    }
+  };
   try {
     assert.equal(sM2.probeHardLink(srcM2, dstM2).ok, false, 'R18-M2: fstatSync failure fails probe');
+    assert.equal(replaceOnClose, false, 'R18-M2: replacement installed before cleanup ran');
     assert.equal(fs.readFileSync(capturedProbePath, 'utf8'), 'foreign-replacement', 'R18-M2: replacement entry preserved untouched when ownership identity was not established');
   } finally {
     fs.openSync = origOpenM2;
     fs.fstatSync = origFstatM2;
+    fs.closeSync = origCloseM2;
   }
 
   // R18-M3: Replay validates appended .sigs records from the single already-read buffer (ZERO second read of the .sigs file)!
