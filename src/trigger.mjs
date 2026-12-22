@@ -1183,6 +1183,47 @@ function holdsHistoryOfCompat(messages, ref, n = 3) {
   }
   return false;
 }
+// Positive evidence required to authorize hard-cap stack recovery (stricter than the conservative `holdsHistoryOf`
+// stack-drop guard): `ref` must have stored per-message digests, `messages` must retain the same opener and at least
+// `ref.prefixLen + 1` messages, the last `min(n, span)` prefix digests must sit at exact position (shift 0, proving
+// earlier turns were not truncated), and at least half of `[keepHead, prefixLen)` must still match in place.
+function canRebuildHistoryOf(messages, ref, n = 3) {
+  const check = (msgs) => {
+    const digests = typeof ref?.prefixDigests === 'string' ? ref.prefixDigests : ref?.resume2?.digests;
+    if (!Array.isArray(msgs) || typeof digests !== 'string' || digests.length !== ref.prefixLen * 8) return false;
+    if (msgs.length <= ref.prefixLen || ref.prefixLen <= ref.keepHead) return false;
+    const have = prefixDigestsOf(msgs, ref.prefixLen, ref.keepHead);
+    if (have.slice(0, 8) !== digests.slice(0, 8)) return false;
+    const tailStart = Math.max(ref.keepHead, ref.prefixLen - n);
+    if (have.slice(tailStart * 8, ref.prefixLen * 8) !== digests.slice(tailStart * 8, ref.prefixLen * 8)) return false;
+    const spanLen = ref.prefixLen - ref.keepHead;
+    let same = 0;
+    for (let i = ref.keepHead; i < ref.prefixLen; i++) {
+      if (have.slice(i * 8, i * 8 + 8) === digests.slice(i * 8, i * 8 + 8)) same++;
+    }
+    return same >= Math.max(1, Math.ceil(spanLen * 0.5));
+  };
+  if (check(messages)) return true;
+  if (!ref?.geminiCanon) {
+    const legacy = legacyGeminiMessages(messages);
+    if (legacy && check(legacy)) return true;
+  }
+  return false;
+}
+// Strict `made.from` ancestry check (never timestamp heuristics), bounded and cycle-guarded.
+function isFromAncestor(descendant, ancestor, byId) {
+  if (!descendant || !ancestor) return false;
+  const targetId = ruleId(ancestor.alignedFrom || ancestor);
+  const seen = new Set();
+  let cur = (descendant.alignedFrom || descendant).made?.from;
+  while (typeof cur === 'string' && seen.size < 256 && !seen.has(cur)) {
+    if (cur === targetId) return true;
+    seen.add(cur);
+    const next = byId(cur);
+    cur = next ? (next.alignedFrom || next).made?.from : null;
+  }
+  return false;
+}
 
 function legacyGeminiKey(messages, session) {
   if (typeof session !== 'string' || !/^gemini-/i.test(session) || isAnonymousGeminiSession(session)) return null;
@@ -1694,7 +1735,7 @@ export class RuleStore {
       }
       if (!shorter().length || seen.size >= BACKFILL_TRIES) this.backfilled.add(best.rule);
     }
-    return { hit: best, ambiguous: false };
+    return { hit: best, ambiguous };
   }
   // Tolerant match (live 2026-12-08: after a resume, Claude Code rebuilt one old tool call with the literal text
   // "\u0020" turned into a space; that one message made the conversation's newest rule miss, an older rule of its stack
@@ -1866,12 +1907,77 @@ export class RuleStore {
     catch (e) { throw new Error(`could not write SUBSTITUTED marker for ${session} (${e.message}); not substituting`); }
     (this.marked ??= new Set()).add(session);
   }
+  // Verify that every target directory for retirement is a real directory and that `<dir>/superseded` is a writable
+  // real directory (creating it if absent). Runs before archive/rule writes so a blocked destination aborts cleanly
+  // without leaving an unusable recovery rule behind.
+  preflightSupersede(byKey) {
+    if (!(byKey instanceof Map) || !byKey.size) return { ok: true };
+    for (const [k, ruleIds] of byKey) {
+      if (typeof k !== 'string' || !k || !(ruleIds instanceof Set) || !ruleIds.size) continue;
+      const d = path.join(this.dir, k);
+      const list = this.rules(k);
+      const victims = list.filter((r) => typeof r._file === 'string' && path.dirname(r._file) === d && ruleIds.has(ruleId(r)));
+      if (!victims.length) continue;
+      let dstSt;
+      try {
+        if (!fs.lstatSync(d).isDirectory()) return { ok: false, error: `${d} is not a real directory` };
+      } catch (e) {
+        return { ok: false, error: `cannot stat ${d} (${e.code || e.message})` };
+      }
+      const supDir = path.join(d, 'superseded');
+      try {
+        dstSt = fs.lstatSync(supDir);
+        if (!dstSt.isDirectory()) return { ok: false, error: `${supDir} exists and is not a real directory` };
+      } catch (e) {
+        if (e.code !== 'ENOENT') return { ok: false, error: `cannot stat ${supDir} (${e.code || e.message})` };
+        try {
+          fs.mkdirSync(supDir, { mode: 0o700 });
+          if (!fs.lstatSync(supDir).isDirectory()) return { ok: false, error: `${supDir} is not a real directory` };
+        } catch (me) {
+          return { ok: false, error: `cannot create ${supDir} (${me.code || me.message})` };
+        }
+      }
+      try {
+        fs.accessSync(supDir, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+      } catch (e) {
+        return { ok: false, error: `${supDir} is not writable (${e.code || e.message})` };
+      }
+    }
+    return { ok: true };
+  }
   // Move superseded rule files (and their sidecars / signature journals) out of active matching into `<dir>/superseded/`
-  // without deleting anything. `byKey` maps each owned session key to the Set of ruleIds to retire in that key's own
-  // directory; never touches rules owned by other sessions. Returns the count of retired rules.
+  // without deleting or overwriting anything. `byKey` maps each owned session key to the Set of ruleIds to retire in
+  // that key's own directory; never touches rules owned by other sessions. Redirects in-flight `r._sigFile` references
+  // into `superseded/` so late `addSig` appends stay visible to `summaryThinkingKeys`. Returns `{ retired, failed }`.
   supersedeRules(byKey) {
-    if (!(byKey instanceof Map) || !byKey.size) return 0;
-    let retired = 0;
+    if (!(byKey instanceof Map) || !byKey.size) return { retired: 0, failed: 0 };
+    let retired = 0, failed = 0;
+    const moveExclusive = (src, supDir, name) => {
+      if (!fs.lstatSync(src).isFile()) throw Object.assign(new Error('not a regular file'), { code: 'EINVAL' });
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const dstName = attempt === 0 ? name
+          : (name.endsWith('.sigs')
+            ? `${name.slice(0, -5)}.${Date.now()}-${crypto.randomBytes(4).toString('hex')}.sigs`
+            : `${name}.${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
+        const dst = path.join(supDir, dstName);
+        try {
+          fs.linkSync(src, dst);
+          fs.unlinkSync(src);
+          return dst;
+        } catch (e) {
+          if (e.code === 'EEXIST') continue;
+          if (['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'].includes(e.code)) {
+            let exists = true;
+            try { fs.lstatSync(dst); } catch (se) { if (se.code === 'ENOENT') exists = false; else throw se; }
+            if (exists) continue;
+            fs.renameSync(src, dst);
+            return dst;
+          }
+          throw e;
+        }
+      }
+      throw Object.assign(new Error(`could not pick a unique destination for ${name}`), { code: 'EEXIST' });
+    };
     for (const [k, ruleIds] of byKey) {
       if (typeof k !== 'string' || !k || !(ruleIds instanceof Set) || !ruleIds.size) continue;
       const d = path.join(this.dir, k);
@@ -1879,35 +1985,63 @@ export class RuleStore {
       const victims = list.filter((r) => typeof r._file === 'string' && path.dirname(r._file) === d && ruleIds.has(ruleId(r)));
       if (!victims.length) continue;
       const supDir = path.join(d, 'superseded');
-      try { fs.mkdirSync(supDir, { recursive: true, mode: 0o700 }); } catch (e) {
-        this.log(`ALARM rule store: failed to create ${supDir} (${e.code || e.message}); superseded rules kept in place`);
+      try {
+        if (!fs.lstatSync(d).isDirectory()) throw new Error('session directory is not a real directory');
+        try {
+          if (!fs.lstatSync(supDir).isDirectory()) throw new Error('superseded is not a real directory');
+        } catch (e) {
+          if (e.code !== 'ENOENT') throw e;
+          fs.mkdirSync(supDir, { mode: 0o700 });
+          if (!fs.lstatSync(supDir).isDirectory()) throw new Error('superseded is not a real directory');
+        }
+      } catch (e) {
+        this.log(`ALARM rule store: failed to prepare ${supDir} (${e.code || e.message}); superseded rules kept in place`);
+        failed += victims.length;
         continue;
       }
       const moved = new Set();
-      const moveOne = (name) => {
-        const src = path.join(d, name);
-        let dst = path.join(supDir, name);
-        if (fs.existsSync(dst)) {
-          const stamp = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-          dst = name.endsWith('.sigs') ? path.join(supDir, `${name.slice(0, -5)}.${stamp}.sigs`) : path.join(supDir, `${name}.${stamp}`);
-        }
-        fs.renameSync(src, dst);
-      };
       for (const r of victims) {
         const f = path.basename(r._file);
+        const origSigFile = r._sigFile || sigFileFor(r._file, r);
+        let entries;
+        try { entries = fs.readdirSync(d); } catch (e) {
+          this.log(`ALARM rule store: failed to list ${d} before superseding ${r._file} (${e.code || e.message}); kept active`);
+          failed++;
+          continue;
+        }
+        const sigEntries = entries.filter((x) => x.startsWith(`${f}.`) && x.endsWith('.sigs'));
+        let sigFailed = false;
+        let movedSigDst = null;
+        for (const x of sigEntries) {
+          const src = path.join(d, x);
+          try {
+            const dst = moveExclusive(src, supDir, x);
+            if (src === origSigFile) movedSigDst = dst;
+          } catch (e) {
+            sigFailed = true;
+            r._journalBroken = true;
+            this.log(`ALARM rule store: failed to move signature journal ${src} into superseded (${e.code || e.message}); journal frozen`);
+          }
+        }
+        if (sigFailed) {
+          failed++;
+          continue;
+        }
         try {
-          moveOne(f);
+          moveExclusive(path.join(d, f), supDir, f);
+          // Redirect in-flight addSig(r, ...) calls to the superseded journal path (even if no .sigs existed yet).
+          setHidden(r, '_sigFile', movedSigDst || path.join(supDir, path.basename(origSigFile)));
           moved.add(r);
           retired++;
         } catch (e) {
+          if (movedSigDst) setHidden(r, '_sigFile', movedSigDst);
           this.log(`ALARM rule store: failed to supersede ${r._file} (${e.code || e.message}); kept active`);
+          failed++;
           continue;
         }
-        let entries = [];
-        try { entries = fs.readdirSync(d); } catch {}
         for (const x of entries) {
-          if (x === `${f}.resume` || x === `${f}.resume2` || x === `${f}.media-omit` || (x.startsWith(`${f}.`) && x.endsWith('.sigs'))) {
-            try { moveOne(x); } catch (e) {
+          if (x === `${f}.resume` || x === `${f}.resume2` || x === `${f}.media-omit`) {
+            try { moveExclusive(path.join(d, x), supDir, x); } catch (e) {
               this.log(`ALARM rule store: failed to move sidecar ${path.join(d, x)} into superseded (${e.code || e.message})`);
             }
           }
@@ -1915,7 +2049,31 @@ export class RuleStore {
       }
       if (moved.size) this.cache.set(k, list.filter((r) => !moved.has(r)));
     }
-    return retired;
+    return { retired, failed };
+  }
+  // Read-only lookup of a superseded rule by id (never added to active cache or matching). Used only for reference
+  // bookkeeping so a borrower whose parent retired a shared rule keeps its stack-drop guard intact.
+  findSupersededById(session, id) {
+    const supDir = path.join(this.dir, session, 'superseded');
+    try {
+      if (!fs.lstatSync(supDir).isDirectory()) return null;
+      for (const f of fs.readdirSync(supDir)) {
+        if (!f.endsWith('.json')) continue;
+        const file = path.join(supDir, f);
+        try {
+          if (!fs.lstatSync(file).isFile()) continue;
+          const r = JSON.parse(fs.readFileSync(file, 'utf8'));
+          if (!validRule(r)) continue;
+          if (ruleId(r) === id) {
+            const rule = { ...r, _file: file, _sigs: new Set(), _journalBroken: false };
+            setHidden(rule, '_dehydrated', false);
+            setHidden(rule, '_superseded', true);
+            return rule;
+          }
+        } catch {}
+      }
+    } catch {}
+    return null;
   }
   // Every thinking block the proxy saw signed under a summary, across all conversations of this Claude session (keys
   // without the env suffix). After Claude Code's own compaction the conversation gets a new first message and no
@@ -1933,9 +2091,15 @@ export class RuleStore {
         for (const k of r._sigs) keys.add(k.split(':')[0]);
       }
       const supDir = path.join(this.dir, d, 'superseded');
-      if (fs.existsSync(supDir)) {
+      let supExists = true;
+      try {
+        if (!fs.lstatSync(supDir).isDirectory()) throw new Error('superseded is not a directory');
+      } catch (e) {
+        if (e.code === 'ENOENT') supExists = false;
+        else { if (!partial) return null; keys.frozen = true; supExists = false; }
+      }
+      if (supExists) {
         try {
-          if (!fs.lstatSync(supDir).isDirectory()) throw new Error('superseded is not a directory');
           for (const f of fs.readdirSync(supDir)) {
             if (!f.endsWith('.sigs')) continue;
             const sigPath = path.join(supDir, f);
@@ -2178,7 +2342,7 @@ export class Trigger {
     if (!this.state.has(session)) {
       // a restart keeps the calibration and the stack to carry on (CALIBRATION_FILE)
       const saved = this.calibration().get(session);
-      this.state.set(session, { session, lock: null, lastBody: null, nextTryAt: 0, scale: saved?.scale ?? 1, applied: saved?.applied ?? null, hubName: saved?.hubName ?? null, lastReqSeq: 0, refMisses: 0, refMissFor: saved?.applied ?? null, refMissReqSeq: null, lastMissAt: 0 });
+      this.state.set(session, { session, lock: null, lastBody: null, nextTryAt: 0, scale: saved?.scale ?? 1, applied: saved?.applied ?? null, hubName: saved?.hubName ?? null, lastReqSeq: 0, refMisses: 0, refMissFor: saved?.applied ?? null, refMissReqSeq: null, lastMissSeq: 0, lastMissAt: 0, refGen: 0 });
       if (saved?.usage) this.state.get(session).usageSample = { ...saved.usage };
     }
     return this.state.get(session);
@@ -2238,13 +2402,26 @@ export class Trigger {
     const id = this.st(session).applied;
     return id ? this.ruleById(session, id) : null;
   }
-  // A stored rule by its id: this conversation's own key first, then the keys of its Claude session, then any other
-  // (a fork borrows another conversation's rule). Hydrates by default so callers always receive full attachments.
-  ruleById(session, id, { hydrate = true } = {}) {
+  // A stored rule by its id: this conversation's own key first, then sibling keys of the same session id, then (for
+  // non-Gemini only) any other non-Gemini key (a Claude fork borrows another conversation's rule). Hydrates by default
+  // so callers always receive full attachments. With `includeSuperseded`, falls back to read-only `superseded/` rules
+  // for reference bookkeeping (never active matching).
+  ruleById(session, id, { hydrate = true, includeSuperseded = false } = {}) {
+    const isGeminiSess = typeof session === 'string' && /^gemini-/i.test(session);
     const sid = session.replace(/-[0-9a-f]{10}$/, '');
-    const others = fs.existsSync(this.store.dir) ? fs.readdirSync(this.store.dir, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name !== session).map((e) => e.name) : [];
-    const keys = [session, ...others.filter((x) => x.replace(/-[0-9a-f]{10}$/, '') === sid), ...others.filter((x) => x.replace(/-[0-9a-f]{10}$/, '') !== sid)];
+    const others = fs.existsSync(this.store.dir)
+      ? fs.readdirSync(this.store.dir, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name !== session).map((e) => e.name)
+      : [];
+    const sameSid = others.filter((x) => x.replace(/-[0-9a-f]{10}$/, '') === sid);
+    const cross = isGeminiSess ? [] : others.filter((x) => x.replace(/-[0-9a-f]{10}$/, '') !== sid && !/^gemini-/i.test(x));
+    const keys = [session, ...sameSid, ...cross];
     for (const k of keys) for (const r of this.store.rules(k)) if (ruleId(r) === id) return hydrate ? this.store.hydrate(r, k) : r;
+    if (includeSuperseded) {
+      for (const k of keys) {
+        const sup = this.store.findSupersededById(k, id);
+        if (sup) return sup;
+      }
+    }
     return null;
   }
 
@@ -2278,71 +2455,152 @@ export class Trigger {
     return at;
   }
 
-  // Track consecutive main-thread requests where `s.applied` is not carried while the request still holds its history.
-  // O(1) on the happy path (exact match to `s.applied`); resets to 0 on any carrying match or rewind; never increments
-  // on an ambiguous match (ambiguity always fails closed). Deduplicated per request via `requestSeq`.
+  // Track consecutive unambiguous main-thread requests where `s.applied` is not carried while the request still holds
+  // its history. O(1) on the happy path (exact match to `s.applied`); resets to 0 and bumps `refGen` on any carrying
+  // match, rewind, or ambiguity. Deduplicated per request via immutable `requestSeq`.
   observeMatch(session, messages, matchRes, { requestSeq = null } = {}) {
     const s = this.st(session);
     const refId = s.applied;
     const seq = Number.isInteger(requestSeq) && requestSeq > 0 ? requestSeq : (s.lastReqSeq || 0);
+    const resetStreak = () => {
+      if (s.refMisses > 0) s.refGen++;
+      s.refMisses = 0;
+      s.refMissReqSeq = seq || null;
+    };
     if (!refId || !Array.isArray(messages)) {
-      s.refMisses = 0; s.refMissFor = null; s.refMissReqSeq = seq || null;
+      resetStreak();
+      s.refMissFor = null;
       return 0;
     }
     if (s.refMissFor !== refId) {
-      s.refMisses = 0; s.refMissFor = refId; s.refMissReqSeq = null;
+      s.refGen++;
+      s.refMisses = 0; s.refMissFor = refId; s.refMissReqSeq = null; s.lastMissSeq = 0;
     }
     if (matchRes?.ambiguous) {
+      // Intervening ambiguity breaks the consecutive unambiguous streak and invalidates any in-flight recovery.
+      s.refGen++;
+      s.refMisses = 0;
       if (seq > 0) s.refMissReqSeq = seq;
-      return s.refMisses;
+      return 0;
     }
     const hit = matchRes?.hit?.rule || null;
     if (hit && ruleId(hit) === refId) {
-      s.refMisses = 0; s.refMissReqSeq = seq || null;
+      resetStreak();
       return 0;
     }
-    const ref = this.ruleById(session, refId, { hydrate: false });
+    const ref = this.ruleById(session, refId, { hydrate: false, includeSuperseded: true });
     if (!ref) {
-      s.refMisses = 0; s.refMissFor = null; s.refMissReqSeq = seq || null;
+      resetStreak();
+      s.refMissFor = null;
       return 0;
     }
-    const byId = (id) => this.ruleById(session, id, { hydrate: false });
+    const byId = (id) => this.ruleById(session, id, { hydrate: false, includeSuperseded: true });
     if (hit && carriesStack(hit, ref, byId)) {
-      s.refMisses = 0; s.refMissReqSeq = seq || null;
+      resetStreak();
       return 0;
     }
     if (!session.startsWith('default-') && !/^gemini-/i.test(session)) {
-      const own = matchRule(messages, this.store.rules(session), { align: true, onAmbiguous: (a, b) => this.store.noteAmbiguous(session, a, b) });
+      let ownAmbiguous = false;
+      const own = matchRule(messages, this.store.rules(session), { align: true, onAmbiguous: (a, b) => { ownAmbiguous = true; this.store.noteAmbiguous(session, a, b); } });
+      if (ownAmbiguous) {
+        s.refGen++;
+        s.refMisses = 0;
+        if (seq > 0) s.refMissReqSeq = seq;
+        return 0;
+      }
       if (own && carriesStack(own, ref, byId)) {
-        s.refMisses = 0; s.refMissReqSeq = seq || null;
+        resetStreak();
         return 0;
       }
     }
     if (!holdsHistoryOfCompat(messages, ref)) {
-      s.refMisses = 0; s.refMissReqSeq = seq || null;
+      resetStreak();
       return 0;
     }
     if (seq > 0 && s.refMissReqSeq === seq) return s.refMisses;
     s.refMissReqSeq = seq || null;
     s.refMisses += 1;
+    if (seq > 0) s.lastMissSeq = Math.max(s.lastMissSeq || 0, seq);
     s.lastMissAt = Date.now();
     return s.refMisses;
   }
 
-  // Owned rules in `ref`'s lineage (ancestors or unanswered descendants) that are not carried by `prev` and are not
-  // the newly published recovery rule, grouped by directory key. Strictly restricted to `session` (and legacy Gemini
-  // key for `!geminiCanon`).
+  // Whether `rule` lives directly inside an owned directory of `session` (never a borrowed rule of another session).
+  isOwnedRule(session, rule, legacyKey = null) {
+    if (!rule || typeof rule._file !== 'string') return false;
+    const dir = path.dirname(rule._file);
+    if (dir === path.join(this.store.dir, session)) return true;
+    if (legacyKey && legacyKey !== session && !rule.geminiCanon && dir === path.join(this.store.dir, legacyKey)) return true;
+    return false;
+  }
+
+  // Select the longest exact, non-tolerant `made.from` ancestor of `ref` within `session`'s owned directories that
+  // matches `messages`. Returns hydrated rule or null (rebuild from turn 0). Never selects an unrelated fork or a
+  // `tolerantMatch` rule.
+  selectRecoveryPredecessor(session, messages, ref, { isAnon = false, legacyKey = null } = {}) {
+    const ownedDirs = new Map([[session, false]]);
+    if (legacyKey && legacyKey !== session) ownedDirs.set(legacyKey, true);
+    const ownedById = new Map();
+    const ownedKeyOf = new Map();
+    for (const [k, legacyOnly] of ownedDirs) {
+      for (const r of this.store.rules(k)) {
+        if (legacyOnly && r.geminiCanon) continue;
+        const id = ruleId(r);
+        if (!ownedById.has(id)) { ownedById.set(id, r); ownedKeyOf.set(id, k); }
+      }
+    }
+    const ancestors = [];
+    const seen = new Set();
+    let cur = (ref.alignedFrom || ref).made?.from;
+    while (typeof cur === 'string' && seen.size < 256 && !seen.has(cur)) {
+      seen.add(cur);
+      const anc = ownedById.get(cur) || null;
+      if (!anc) break;
+      ancestors.push({ rule: anc, key: ownedKeyOf.get(cur) });
+      cur = (anc.alignedFrom || anc).made?.from;
+    }
+    ancestors.sort((a, b) => b.rule.prefixLen - a.rule.prefixLen);
+    const isGeminiSess = typeof session === 'string' && /^gemini-/i.test(session);
+    const legacyMsgs = isGeminiSess ? legacyGeminiMessages(messages) : null;
+    for (const { rule: anc, key } of ancestors) {
+      const candMsgs = isGeminiSess && !anc.geminiCanon ? legacyMsgs : messages;
+      if (!candMsgs || candMsgs.length <= anc.prefixLen) continue;
+      let ambig = false;
+      const hit = matchRule(candMsgs, [anc], { exactMedia: isAnon, align: !isAnon, onAmbiguous: () => { ambig = true; } });
+      if (ambig || !hit) continue;
+      const hydrated = this.store.hydrate(hit, key);
+      if (hydrated) return hydrated;
+    }
+    return null;
+  }
+
+  // Owned rules strictly in `ref`'s `made.from` lineage (ref itself, ancestors, or unanswered descendants — never
+  // timestamp heuristics) that are not carried by `prev` and are not the newly published recovery rule, grouped by
+  // directory key. Strictly restricted to `session` (and legacy Gemini key for `!geminiCanon`).
   uncarriedStackByKey(session, ref, prev, publishedId, extraKeys = []) {
     const byKey = new Map();
-    const byId = (id) => this.ruleById(session, id, { hydrate: false });
+    const ownedById = new Map();
+    const addOwned = (k, legacyOnly) => {
+      for (const r of this.store.rules(k)) {
+        if (legacyOnly && r.geminiCanon) continue;
+        const id = ruleId(r);
+        if (!ownedById.has(id)) ownedById.set(id, r);
+      }
+    };
+    addOwned(session, false);
+    for (const k of extraKeys) if (k && k !== session) addOwned(k, true);
+    const refId = ruleId(ref);
+    const prevId = prev ? ruleId(prev) : null;
+    const lookup = (id) => ownedById.get(id) || null;
     const scan = (k, legacyOnly) => {
       const ids = new Set();
       for (const r of this.store.rules(k)) {
         if (legacyOnly && r.geminiCanon) continue;
         const id = ruleId(r);
         if (id === publishedId) continue;
-        if (!(carriesStack(ref, r, byId) || carriesStack(r, ref, byId))) continue;
-        if (prev && carriesStack(prev, r, byId)) continue;
+        const inRefChain = id === refId || isFromAncestor(ref, r, lookup) || isFromAncestor(r, ref, lookup);
+        if (!inRefChain) continue;
+        if (prev && (id === prevId || isFromAncestor(prev, r, lookup))) continue;
         ids.add(id);
       }
       if (ids.size) byKey.set(k, ids);
@@ -2480,7 +2738,7 @@ export class Trigger {
   // `fwdEst`: requestEstimate() of that request as it was forwarded; with it the usage calibrates the hard cap.
   // `appliedHash`: ruleIdOf() the rule that request was forwarded under (null for none; undefined = not known).
   // `start`: false records the usage without starting a compaction (the proxy is stopping).
-  onUsage(session, usage, body = null, fwdEst = 0, appliedHash = undefined, { requestAt = Date.now(), lastCompactionMs = 0, start = true } = {}) {
+  onUsage(session, usage, body = null, fwdEst = 0, appliedHash = undefined, { requestAt = Date.now(), requestSeq = null, lastCompactionMs = 0, start = true } = {}) {
     const total = (usage.input_tokens || 0) + (usage.cache_read_input_tokens || 0) + (usage.cache_creation_input_tokens || 0);
     const s = this.st(session);
     // The proxy hands over the body of the request this usage answers, so the copy kept by onRequest is done with:
@@ -2498,18 +2756,21 @@ export class Trigger {
     // the newest request answered under the stack to carry, so an older request's late answer is told apart
     if (total > 0 && typeof appliedHash === 'string' && appliedHash === s.applied) {
       s.appliedAt = Math.max(s.appliedAt ?? 0, requestAt);
-      if (requestAt >= (s.lastMissAt ?? 0)) s.refMisses = 0;
+      const newerThanMiss = Number.isInteger(requestSeq) && requestSeq > 0
+        ? requestSeq > (s.lastMissSeq || 0)
+        : ((s.lastMissSeq || 0) === 0 && requestAt > (s.lastMissAt || 0));
+      if (newerThanMiss && s.refMisses > 0) { s.refMisses = 0; s.refGen++; }
     }
     const heldHit = !!s.held && typeof appliedHash === 'string' && s.held.id === appliedHash && s.held.from === s.applied && s.held.n === n && Date.now() - s.held.at < HELD_RECHECK_MS;
     if (total > 0 && heldHit && !(requestAt < (s.appliedAt ?? 0))) s.appliedAt = requestAt;
     if (total > 0 && typeof appliedHash === 'string' && appliedHash !== s.applied && !heldHit) {
-      const old = s.applied ? this.ruleById(session, s.applied, { hydrate: false }) : null;
-      const now = old ? this.ruleById(session, appliedHash, { hydrate: false }) : null;
-      const carries = !old || (now && carriesStack(now, old, (id) => this.ruleById(session, id, { hydrate: false })));
+      const old = s.applied ? this.ruleById(session, s.applied, { hydrate: false, includeSuperseded: true }) : null;
+      const now = old ? this.ruleById(session, appliedHash, { hydrate: false, includeSuperseded: true }) : null;
+      const carries = !old || (now && carriesStack(now, old, (id) => this.ruleById(session, id, { hydrate: false, includeSuperseded: true })));
       const late = requestAt < (s.appliedAt ?? 0);
       if (carries || (!late && (n < 0 || !holdsHistoryOfCompat(body.messages, old)))) {
         s.applied = appliedHash; s.appliedAt = Math.max(requestAt, carries ? (s.appliedAt ?? 0) : 0); s.held = null;
-        s.refMisses = 0; s.refMissFor = appliedHash; s.refMissReqSeq = null; s.lastMissAt = 0;
+        s.refMisses = 0; s.refMissFor = appliedHash; s.refMissReqSeq = null; s.lastMissSeq = 0; s.lastMissAt = 0; s.refGen++;
       } else {
         // only a decision on the history is remembered; a late answer is decided by its time every time
         if (!late) s.held = { id: appliedHash, from: s.applied, n, at: Date.now() };
@@ -2569,10 +2830,13 @@ export class Trigger {
   // (a resumed huge session, a lost store, a retained tail that outgrew the cap). Returns the last new rule or null.
   // `deadline` (performance.now() time, optional): a hold already under way for this request (an idle wake) shares its
   // budget, so an expired hold does not start another full wait.
-  async ensureUnder(session, body, estimate = (rule) => this.forwardedEstimate(body.messages, rule) + overheadEstimate(body), deadline = performance.now() + this.blockingMs) {
+  async ensureUnder(session, body, estimate = (rule) => this.forwardedEstimate(body.messages, rule) + overheadEstimate(body), deadline = performance.now() + this.blockingMs, { requestSeq = null } = {}) {
     if (!this.compact) return null;
     const size = () => estimate(this.store.matchAny(body.messages, session)?.rule || null) * this.st(session).scale;
     if (size() <= this.hardCap) return null;
+    // Immutable per-call request sequence so concurrent non-main requests or retries inside this blocking hold never
+    // double-count a single request.
+    const reqSeq = Number.isInteger(requestSeq) && requestSeq > 0 ? requestSeq : ++this._reqSeq;
     const work = this.locked(session, async () => {
       let last = null;
       let prevRaw = Infinity;
@@ -2588,7 +2852,7 @@ export class Trigger {
         }
         prevRaw = raw;
         this.log(`[compact] ${session}: blocking compaction, forwarded estimate over hard cap ${this.hardCap}`);
-        const r = await this.run(session, body, total, true, deadline, { allowStackRecovery: true });
+        const r = await this.run(session, body, total, true, deadline, { allowStackRecovery: true, requestSeq: reqSeq });
         if (!r) break;
         last = r;
       }
@@ -2747,14 +3011,14 @@ export class Trigger {
     return { held, outcome: r.outcome };
   }
 
-  async run(session, body, total, blocking = false, deadline = Infinity, { allowStackRecovery = false } = {}) {
+  async run(session, body, total, blocking = false, deadline = Infinity, { allowStackRecovery = false, requestSeq = null } = {}) {
     // a graft claimed by this compaction is released however it ends (published or not, it stays pending unless marked)
     const claim = { sid: null };
-    try { return await this.runOnce(session, body, total, blocking, deadline, claim, { allowStackRecovery }); }
+    try { return await this.runOnce(session, body, total, blocking, deadline, claim, { allowStackRecovery, requestSeq }); }
     finally { if (claim.sid) this.grafting.delete(claim.sid); }
   }
 
-  async runOnce(session, body, total, blocking, deadline, claim, { allowStackRecovery = false } = {}) {
+  async runOnce(session, body, total, blocking, deadline, claim, { allowStackRecovery = false, requestSeq = null } = {}) {
     const M = body.messages;
     const matchRes = this.store.matchAnyDetailed(M, session);
     if (matchRes.ambiguous) {
@@ -2767,20 +3031,21 @@ export class Trigger {
     // Snapshot hydrated attachments immediately so a subsequent own-rule hydration or concurrent lookup during
     // `await this.compact(...)` cannot dehydrate `prev` or `matched` out from under this compaction.
     const matchedAttachments = Array.isArray(matched?.attachments) ? matched.attachments.slice() : [];
-    // A new rule never drops the stack this conversation was last forwarded under while the request still holds the
-    // history that stack replaced: when that rule no longer matches (a request changed in a way no form tolerates)
-    // or only an older one does, compacting now would start the stack over from the matched point (live 2026-12-07:
-    // 19 blocks replaced by 1). The previous rule is kept and nothing is compacted below the hard cap; only when the
-    // hard-cap blocking path (`ensureUnder`, never background or idle-wake) observes at least `stackRecoveryMisses`
-    // consecutive unambiguous misses while `M` still holds the full uncompacted history does it recover cleanly from
-    // `prev` (or turn 0), retiring the dead lineage only after the new rule is atomically published.
     const stNow = this.st(session);
     const refId = stNow.applied;
-    const ref = refId ? this.ruleById(session, refId, { hydrate: false }) : null;
-    const byId = (id) => this.ruleById(session, id, { hydrate: false });
+    const isAnon = /^gemini-/i.test(session) ? isAnonymousGeminiSession(session) : session.startsWith('default-');
+    const legacyKey = !isAnon ? legacyGeminiKey(M, session) : null;
+    const byId = (id) => this.ruleById(session, id, { hydrate: false, includeSuperseded: true });
+    const ref = refId ? byId(refId) : null;
     if (ref && !carriesStack(prev, ref, byId) && !session.startsWith('default-') && !/^gemini-/i.test(session)) {
       // a longer rule of another conversation won the match, while one of this conversation's own carries the stack
-      const own = matchRule(M, this.store.rules(session), { align: true, onAmbiguous: (a, b) => this.store.noteAmbiguous(session, a, b) });
+      let ownAmbig = false;
+      const own = matchRule(M, this.store.rules(session), { align: true, onAmbiguous: (a, b) => { ownAmbig = true; this.store.noteAmbiguous(session, a, b); } });
+      if (ownAmbig) {
+        this.log(`[compact] ${session}: skipping compaction while own-conversation rule matching is ambiguous`);
+        stNow.nextTryAt = Date.now() + this.retryMs;
+        return null;
+      }
       if (own && carriesStack(own, ref, byId)) {
         const hydratedOwn = this.store.hydrate(own, session);
         if (hydratedOwn) {
@@ -2789,21 +3054,44 @@ export class Trigger {
         }
       }
     }
+    // Standalone callers (direct ensureUnder without observeMatch): reset miss streak on carrying match or rewind.
+    if (ref && (carriesStack(prev, ref, byId) || !holdsHistoryOfCompat(M, ref)) && stNow.refMisses > 0) {
+      stNow.refMisses = 0;
+      stNow.refGen++;
+    }
     let stackRecovery = false;
+    let recoveryGen = 0;
+    const refOwned = !isAnon && this.isOwnedRule(session, ref, legacyKey);
     if (ref && !carriesStack(prev, ref, byId) && holdsHistoryOfCompat(M, ref)) {
       if (allowStackRecovery) {
         if (stNow.refMissFor !== refId) {
-          stNow.refMisses = 0; stNow.refMissFor = refId; stNow.refMissReqSeq = null;
+          stNow.refGen++;
+          stNow.refMisses = 0; stNow.refMissFor = refId; stNow.refMissReqSeq = null; stNow.lastMissSeq = 0;
         }
-        const seq = stNow.lastReqSeq || 0;
+        const seq = Number.isInteger(requestSeq) && requestSeq > 0 ? requestSeq : 0;
         if (seq === 0 || stNow.refMissReqSeq !== seq) {
           stNow.refMisses += 1;
           stNow.refMissReqSeq = seq || null;
+          if (seq > 0) stNow.lastMissSeq = Math.max(stNow.lastMissSeq || 0, seq);
           stNow.lastMissAt = Date.now();
         }
       }
       if (allowStackRecovery && stNow.refMisses >= this.stackRecoveryMisses) {
+        if (!canRebuildHistoryOf(M, ref)) {
+          this.log(`ALARM [compact] ${session}: not compacting: hard-cap stack recovery refused because full uncompacted history of stack (prefixLen=${ref.prefixLen} hash=${ref.prefixHash.slice(0, 12)}) cannot be positively verified; ${historyDiff(M, ref)}`);
+          stNow.nextTryAt = Date.now() + this.retryMs;
+          return null;
+        }
+        // Select recovery predecessor strictly from verified exact `made.from` ancestors (never tolerantMatch or unrelated forks).
+        const recoveryPrev = this.selectRecoveryPredecessor(session, M, ref, { isAnon, legacyKey });
+        if (ref.blocks?.some(isGrafted) && !recoveryPrev?.blocks?.some(isGrafted)) {
+          this.log(`ALARM [compact] ${session}: not compacting: hard-cap stack recovery refused because rebuilding from ${recoveryPrev ? `prefixLen=${recoveryPrev.prefixLen}` : 'turn 0'} would drop grafted history absent from the request`);
+          stNow.nextTryAt = Date.now() + this.retryMs;
+          return null;
+        }
+        prev = recoveryPrev;
         stackRecovery = true;
+        recoveryGen = stNow.refGen;
         this.log(`[compact] ${session}: hard-cap stack recovery after ${stNow.refMisses} consecutive misses: re-compacting from ${prev ? `verified ancestor prefixLen=${prev.prefixLen} hash=${prev.prefixHash.slice(0, 12)}` : 'turn 0'} to replace mismatched stack (prefixLen=${ref.prefixLen} hash=${ref.prefixHash.slice(0, 12)}, ${ref.blocks?.length ?? 0} block(s)); ${historyDiff(M, ref)}`);
       } else {
         this.log(`ALARM [compact] ${session}: not compacting: the stack this conversation was forwarded under (prefixLen=${ref.prefixLen} hash=${ref.prefixHash.slice(0, 12)}, ${ref.blocks?.length ?? 0} block(s)) ${prev ? `is not carried by the rule that matches now (prefixLen=${prev.prefixLen} hash=${prev.prefixHash.slice(0, 12)})` : 'matches no longer, and no rule matches'}, while the request still holds its history; a new rule would drop it; ${historyDiff(M, ref)}`);
@@ -3002,17 +3290,14 @@ export class Trigger {
     if (inheritedSkills?.skills.length) this.log(`[compact] ${session}: ${inheritedSkills.skills.length} skill(s) taken from the session's conversation ${inheritedSkills.from}`);
     const logPin = (m) => this.log(`[compact] ${session}: ${m}`);
     const freshBlockSkills = blockSkills(fresh);
-    const recoverySkills = stackRecovery && Array.isArray(ref?.skills) ? ref.skills : [];
-    const skills = mergeSkills(refreshCarriedSkills(mergeSkills([...graftSkills, ...(inheritedSkills?.skills || []), ...recoverySkills, ...blockSkills(blocks), ...(prev?.skills || []), ...readSkills, ...freshBlockSkills]), skillRoots, logPin));
+    // Owned non-anonymous recovery skills sit FIRST so mergeSkills (last occurrence wins) gives them strictly lowest priority.
+    const recoverySkills = stackRecovery && refOwned && Array.isArray(ref?.skills) ? ref.skills : [];
+    const skills = mergeSkills(refreshCarriedSkills(mergeSkills([...recoverySkills, ...graftSkills, ...(inheritedSkills?.skills || []), ...blockSkills(blocks), ...(prev?.skills || []), ...readSkills, ...freshBlockSkills]), skillRoots, logPin));
     // Pins: dead carried pins dropped, copies of one role file collapsed to one, the role file found by
     // hub name when none is pinned, and each role file replayed with its shared base and read-first files
     // (`pinFiles`); `pinned` keeps only the role files.
     const collapse = this.pin ? { roleDir: this.roleDir, log: logPin, dropped: [] } : null;
-    const carriedPins = [
-      ...(stackRecovery && Array.isArray(ref?.pinned) ? ref.pinned : []),
-      ...(prev?.pinned || []),
-    ];
-    let pinned = pinnedPaths(M.slice(c.base, c.cut), this.pin, this.pin ? dropMissingPins(carriedPins, logPin) : carriedPins, collapse, this.readRoots);
+    let pinned = pinnedPaths(M.slice(c.base, c.cut), this.pin, this.pin ? dropMissingPins(prev?.pinned || [], logPin) : prev?.pinned || [], collapse, this.readRoots);
     // A conversation with no role file pinned takes the role files of this Claude session's other conversation (Claude
     // Code's own trimming changes the first message and drops the role file's Read). A pinned `_shared-base.md` is not a
     // role file: alone it must not stop the lookup (live 2026-12-06, a rule pinned only the shared base
@@ -3030,8 +3315,13 @@ export class Trigger {
     const rawHub = hubNameOf(body);
     const validRawHub = typeof rawHub === 'string' && VALID_HUB_NAME.test(rawHub) ? rawHub : null;
     const trustedHub = validRawHub || this.persistedHubName(session, body, c.keepHead, prev, inhFrom)
-      || (stackRecovery && typeof ref?.hubName === 'string' && VALID_HUB_NAME.test(ref.hubName) ? ref.hubName : null);
+      || (stackRecovery && refOwned && typeof ref?.hubName === 'string' && VALID_HUB_NAME.test(ref.hubName) ? ref.hubName : null);
     if (this.pin && !pinned.some(isRoleFile)) pinned = collapsePins([...pinned, ...roleByHubName(body, { roleDir: this.roleDir, pin: this.pin, log: logPin, readRoots: this.readRoots, openerLeads: this.openerLeads, fallbackHub: trustedHub })], { ...collapse, limit: PIN_PATHS });
+    // Lowest-priority fallback for recovery: only if current span, verified ancestor, inheritance, and hub resolution
+    // yielded no role file at all, fall back to live owned pins from `ref`.
+    if (this.pin && !pinned.some(isRoleFile) && stackRecovery && refOwned && Array.isArray(ref?.pinned)) {
+      pinned = collapsePins(dropMissingPins([...ref.pinned.filter((p) => this.pin.test(p) && insideRoots(p, this.readRoots)), ...pinned], logPin), { ...collapse, limit: PIN_PATHS });
+    }
     const plan = this.pin ? expandPinned(pinned, { pin: this.pin, roots: this.roots, exclude: collapse.dropped, log: logPin, readRoots: this.readRoots }) : { files: pinned, roles: pinned, skills: [] };
     // after the role files: the files the replayed skills say to read first (their own budget). A function of the
     // skills, so a graft deferred below can capture again for the skills that stay (`quiet`: no second set of lines).
@@ -3150,7 +3440,7 @@ export class Trigger {
       // the skills the graft brought go with it (unless the stack has them too), and the replayed files are captured
       // again for the skills that stay: a file of theirs may have been skipped as a copy of, or for room taken by, the
       // graft's
-      const kept = mergeSkills(refreshCarriedSkills(mergeSkills([...(inheritedSkills?.skills || []), ...recoverySkills, ...blockSkills(blocks), ...(prev?.skills || []), ...readSkills, ...freshBlockSkills]), skillRoots, () => {}));
+      const kept = mergeSkills(refreshCarriedSkills(mergeSkills([...recoverySkills, ...(inheritedSkills?.skills || []), ...blockSkills(blocks), ...(prev?.skills || []), ...readSkills, ...freshBlockSkills]), skillRoots, () => {}));
       const keptDirs = new Set(kept.map((k) => skillDir(k.text)));
       if (skills.some((k) => graftSkillDirs.has(skillDir(k.text)) && !keptDirs.has(skillDir(k.text)))) {
         if (kept.length) rule.skills = kept; else delete rule.skills;
@@ -3181,15 +3471,34 @@ export class Trigger {
     refuseGrowth();
     const state = this.st(session);
     // the stack to carry may have moved on while the summariser ran (an answer under a newer rule came in): checked again
-    const refNow = this.st(session).applied ? this.ruleById(session, this.st(session).applied, { hydrate: false }) : null;
-    if (refNow && refNow !== ref && !carriesStack(prev, refNow, (id) => this.ruleById(session, id, { hydrate: false })) && holdsHistoryOfCompat(M, refNow)) {
+    const refNow = state.applied ? this.ruleById(session, state.applied, { hydrate: false, includeSuperseded: true }) : null;
+    if (refNow && refNow !== ref && !carriesStack(prev, refNow, (id) => this.ruleById(session, id, { hydrate: false, includeSuperseded: true })) && holdsHistoryOfCompat(M, refNow)) {
       this.log(`ALARM [compact] ${session}: not publishing: the stack this conversation was forwarded under moved on during the compaction (prefixLen=${refNow.prefixLen} hash=${refNow.prefixHash.slice(0, 12)}) and this rule would drop it`);
       state.nextTryAt = Date.now() + this.retryMs;
       return null;
     }
-    if (stackRecovery && (state.refMissFor !== refId || state.refMisses < this.stackRecoveryMisses)) {
-      this.log(`ALARM [compact] ${session}: not publishing hard-cap stack recovery: the previously mismatched stack matched again during compaction`);
-      return null;
+    let recoveryByKey = null;
+    if (stackRecovery) {
+      if (state.applied !== refId || !refNow || ruleId(refNow) !== refId
+        || state.refGen !== recoveryGen || state.refMissFor !== refId || state.refMisses < this.stackRecoveryMisses) {
+        this.log(`ALARM [compact] ${session}: not publishing hard-cap stack recovery: applied stack state changed or matched again during compaction`);
+        return null;
+      }
+      const prePubMatch = this.store.matchAnyDetailed(M, session);
+      if (prePubMatch.ambiguous || (prePubMatch.hit?.rule && carriesStack(prePubMatch.hit.rule, refNow, byId))) {
+        this.log(`ALARM [compact] ${session}: not publishing hard-cap stack recovery: rule matching became ambiguous or carried the prior stack during compaction`);
+        return null;
+      }
+      if (!isAnon) {
+        const extraKeys = legacyKey ? [legacyKey] : [];
+        recoveryByKey = this.uncarriedStackByKey(session, ref, prev, ruleId(rule), extraKeys);
+        const pre = this.store.preflightSupersede(recoveryByKey);
+        if (!pre.ok) {
+          this.log(`ALARM [compact] ${session}: not publishing hard-cap stack recovery: retirement preflight failed (${pre.error}); disk untouched`);
+          state.nextTryAt = Date.now() + this.retryMs;
+          return null;
+        }
+      }
     }
     if (state.latestPrefix && !matchesPrefixDigests(M, c.cut, state.latestPrefix)) {
       this.log(`[compact] ${session}: prefix superseded during compaction prefixLen=${rule.prefixLen} hash=${rule.prefixHash.slice(0, 12)}`);
@@ -3239,15 +3548,30 @@ export class Trigger {
     }
     if (graft) rule.made.graft = { from: graft.file, parts: graft.parts };
     const published = this.store.publish(session, rule);
-    if (stackRecovery && published) {
+    if (!published) {
+      this.log(`ALARM [compact] ${session}: rule publication returned no usable rule; keeping prior state`);
+      return null;
+    }
+    if (stackRecovery) {
       const pubId = ruleId(published);
-      const isAnon = /^gemini-/i.test(session) ? isAnonymousGeminiSession(session) : session.startsWith('default-');
-      let retired = 0;
-      if (!isAnon) {
-        const legacyKey = legacyGeminiKey(M, session);
-        const extraKeys = legacyKey ? [legacyKey] : [];
-        const byKey = this.uncarriedStackByKey(session, ref, prev, pubId, extraKeys);
-        retired = this.store.supersedeRules(byKey);
+      let retired = 0, failed = 0;
+      if (!isAnon && recoveryByKey?.size) {
+        ({ retired, failed } = this.store.supersedeRules(recoveryByKey));
+      }
+      const postMatch = this.store.matchAnyDetailed(M, session);
+      const usable = failed === 0 && !postMatch.ambiguous && ruleIdOf(postMatch.hit?.rule) === pubId;
+      if (!usable) {
+        this.log(`ALARM [compact] ${session}: hard-cap stack recovery could not activate cleanly (failed=${failed}, ambiguous=${postMatch.ambiguous}, matched=${postMatch.hit?.rule ? ruleId(postMatch.hit.rule).slice(0, 12) : 'none'}); keeping prior applied state`);
+        if (published === rule && !isAnon) {
+          const rb = this.store.supersedeRules(new Map([[session, new Set([pubId])]]));
+          if (rb.failed > 0 || rb.retired === 0) {
+            try { fs.rmSync(published._file, { force: true }); } catch {}
+            const curList = this.store.cache.get(session);
+            if (Array.isArray(curList)) this.store.cache.set(session, curList.filter((r) => r !== published));
+          }
+        }
+        state.nextTryAt = Date.now() + this.retryMs;
+        return null;
       }
       state.applied = pubId;
       state.appliedAt = Date.now();
@@ -3255,7 +3579,9 @@ export class Trigger {
       state.refMisses = 0;
       state.refMissFor = pubId;
       state.refMissReqSeq = null;
+      state.lastMissSeq = 0;
       state.lastMissAt = 0;
+      state.refGen++;
       const u = state.usageSample;
       const usage = this.idleMinTokens > 0 && u && (u.appliedHash === null || typeof u.appliedHash === 'string') ? u : null;
       this.saveCalibration(session, { scale: state.scale, applied: state.applied, usage });

@@ -381,7 +381,8 @@ The old rule is only read. It must pass the store's rule checks and `validateBlo
 sit in a store directory of that session; otherwise it is logged, the session is marked done with an error and never
 tried again. A graft that would make the request grow is left out of that compaction (the rule is published as it
 would have been) and the session stays pending. Sessions grafted or refused are kept in `<store>/graft-done.json`,
-so a restart never grafts twice; a stack that already holds grafted blocks is never grafted again either. The log:
+so a restart never grafts twice; a stack that already holds grafted blocks is never grafted again either, and hard-cap
+stack-drop recovery refuses to rebuild a stack that would drop grafted blocks absent from the incoming request. The log:
 `graft: N session(s) still pending` or `graft: list empty` at start and after each graft, and
 `graft: <session8> grafted N part(s) from <old rule> (<chars> chars, ~<tok> est tokens); stack before fold X chars
 (~T est tokens), after fold Y chars (~T est tokens); open items +K carried`. A merge (`COMPACT_MERGE=1`) that merges
@@ -469,22 +470,30 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    own head is sent, the cut moves with it; logged once as `matched with its head lined up`). Rules store the effort messages of their head (`headControls`); an older rule
    is lined up only where its stored per-message digest names one of the known effort levels. At the same cut a rule
    of the conversation's own key wins, and within a key a rule matched as it is. Thinking signed under a lined-up head is recorded under a tag of that head.
-7. A compaction never drops the stack the conversation was last answered under (`<store>/calibration.json` keeps that
-   rule's id and the estimate's usage calibration per conversation key across restarts; written at once when the rule
-   changes, otherwise at most once a minute). When that rule matches no longer, or only an older rule of the stack does,
-   while the request still holds the messages just before that rule's cut (in their order), nothing is compacted below
-   the hard cap (neither on the background trigger nor on idle-wake) and `ALARM [compact] … not compacting …` is logged.
-   An answer under a rule that does not carry that stack does not replace it while the request still holds its history,
-   nor does a late answer to an older request. When another conversation's longer rule won the match, the compaction
-   starts from this conversation's own rule that carries the stack. The check runs again right before a new rule is
-   published. A conversation rewound to before that cut compacts as usual. Only on the hard-cap blocking path
-   (`ensureUnder`), when the match is unambiguous and at least `STACK_RECOVERY_MISSES` (2) consecutive main-thread
-   requests have missed the applied stack while the request still holds the full uncompacted history, the proxy
-   recovers by re-compacting fresh from the longest verified matching ancestor (or turn 0), recording
-   `made.recoveredFrom`, and—only after the new rule is atomically published—moving the conversation's own uncarried
-   mismatched lineage into `<store>/<session>/superseded/` (never deleting files, never touching borrowed rules of
-   other conversations or shared anonymous directories, and keeping superseded `.sigs` journals readable by
-   `summaryThinkingKeys`) while advancing `calibration.json` to the new rule.
+7. Below the hard cap, a compaction never drops the stack the conversation was last answered under
+   (`<store>/calibration.json` keeps that rule's id and the estimate's usage calibration per conversation key across
+   restarts; written at once when the rule changes, otherwise at most once a minute). When that rule matches no longer,
+   or only an older rule of the stack does, while the request still holds the messages just before that rule's cut (in
+   their order), nothing is compacted on the background trigger or on idle-wake and `ALARM [compact] … not compacting …`
+   is logged. An answer under a rule that does not carry that stack does not replace it while the request still holds
+   its history, nor does a late answer to an older request. When another conversation's longer rule won the match, the
+   compaction starts from this conversation's own rule that carries the stack. The check runs again right before a new
+   rule is published. A conversation rewound to before that cut compacts as usual. Only on the hard-cap blocking path
+   (`ensureUnder`), when the match is unambiguous and at least `STACK_RECOVERY_MISSES` (2) consecutive unambiguous
+   main-thread requests (tracked by immutable request sequence; reset on any match, rewind, or ambiguity) have missed
+   the applied stack while stored per-message digests positively verify the full uncompacted history (same opener,
+   tail at shift 0, majority in place) and no grafted blocks would be dropped, the proxy recovers by re-compacting fresh
+   from the longest exact non-tolerant `made.from` ancestor (or turn 0), recording `made.recoveredFrom` and carrying
+   owned non-anonymous recovery skills/pins/hub identity strictly at lowest priority. Before writing archives or
+   publishing, it re-checks that no intervening heal/ambiguity/stack move occurred (`refGen`) and preflights
+   `<store>/<session>/superseded/`. Only after atomic publication succeeds does it move the conversation's own
+   uncarried `made.from` lineage into `<store>/<session>/superseded/` (never deleting files, never touching unrelated
+   branches, borrowed rules of other conversations, or shared anonymous directories; redirecting in-flight `.sigs`
+   writes into `superseded/` and keeping `superseded/*.sigs` readable by `summaryThinkingKeys` and superseded rules
+   resolvable by `ruleById` for borrowers), verify that the published rule wins an unambiguous lookup (rolling back the
+   new rule if retirement fails or ambiguity remains), and advance `calibration.json`. Note on rollback: older binaries
+   (`711a7c0`, `5af6763`) read recovered active rules cleanly and ignore `superseded/`, so they do not scan
+   `superseded/*.sigs` on Claude (existing `SUBSTITUTED` thinking-stripping safety nets remain active).
 
 ## Safety
 
