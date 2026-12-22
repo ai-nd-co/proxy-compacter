@@ -28,6 +28,20 @@ export const MEDIA_MARKERS = new Set([
 // silently between parallel tool responses in the same message.
 export const AGY_TURN_MEDIA_OMITTED = '[Attached images and documents from this turn were omitted to fit the context budget; request fewer media files in parallel if needed.]';
 const AGY_ATTACHMENT_OMITTED_RE = /^(?:  - )?\[Attachment omitted due to token budget: [^\n\]]+\]$/;
+// AGY's usual form (measured 2026-12-22): it removes the picture AND writes a descriptor into the text of the same tool
+// result, `<output>\n\n[image "a.jpg" (image/jpeg, 162.9 KB) at file:///tmp/a.jpg; omitted: unavailable]`.
+const AGY_DESCRIPTOR_RE = /^\[[a-z]+ (?:"[^"\n]*" )?\([\w.+-]+\/[\w.+-]+(?:, [^\n)]*)?\)[^\n]*; omitted: [^\n\]]+\]$/;
+const isAgyDescriptor = (t) => t.length <= 8192 && AGY_DESCRIPTOR_RE.test(t);
+// Drop whole trailing descriptor lines, each with the separator AGY put before it; anything else stays byte-exact.
+function stripAgyDescriptors(text) {
+  let t = text;
+  while (t.endsWith(']')) {
+    const nl = t.lastIndexOf('\n');
+    if (!isAgyDescriptor(t.slice(nl + 1))) break;
+    t = nl < 0 ? '' : t.slice(0, nl > 0 && t[nl - 1] === '\n' ? nl - 1 : nl);
+  }
+  return t;
+}
 const SYNTHETIC_TOOL_MEDIA = Symbol.for('proxyCompacter.syntheticToolMedia');
 const PROMOTED_TOOL_ID = Symbol.for('proxyCompacter.promotedToolId');
 const FR_PART_TEXT = Symbol.for('proxyCompacter.frPartText');
@@ -35,7 +49,7 @@ const EXPLICIT_USER_TEXT = Symbol.for('proxyCompacter.explicitUserText');
 const isExplicitUserText = (b) => b?.type === 'text' && b[EXPLICIT_USER_TEXT] === true;
 const isMarker = (b) => b.type === 'text' && MEDIA_MARKERS.has(b.text);
 const isMedia = (b) => b.type === 'image' || b.type === 'document' || isMarker(b);
-const isAgyMediaOmissionText = (t) => t === AGY_TURN_MEDIA_OMITTED || AGY_ATTACHMENT_OMITTED_RE.test(t);
+const isAgyMediaOmissionText = (t) => t === AGY_TURN_MEDIA_OMITTED || AGY_ATTACHMENT_OMITTED_RE.test(t) || isAgyDescriptor(t);
 const isAgyMediaOmission = (b) => {
   if (b?.type !== 'text' || typeof b.text !== 'string') return false;
   if (isAgyMediaOmissionText(b.text)) return true;
@@ -184,8 +198,8 @@ const resume2Line = (m, i, keepHead) => (i < keepHead ? canon(m) : resume2Canon(
 export const resume2PrefixHash = (messages, len, keepHead) => sha(messages.slice(0, len).map((m, i) => resume2Line(m, i, keepHead)).join('\n'));
 
 // Gemini/AGY rolling media-eviction tolerance (`rule.mediaOmit`): unlike Claude Code (which replaces evicted media
-// in place with a fixed text marker, preserving block count and slot positions), AGY drops inlineData parts outright
-// from old functionResponse/user turns (or substitutes an AGY budget-omission note), which removes both the promoted
+// in place with a fixed text marker, preserving block count and slot positions), AGY drops inlineData parts
+// from old functionResponse/user turns and writes an omission descriptor or note as text, which removes both the promoted
 // top-level image/document block and gemini.mjs's synthetic `[tool media: <mime>]` tag inside tool_result.content.
 // `mediaOmitCanon` is applied ONLY to message indices that actually held media in `rule.mediaOmit.media` (every other
 // prefix message uses strict `geminiStrictCanon`, and the retained head uses `canon()`), so literal non-media text and
@@ -214,9 +228,9 @@ const stripToolResultMediaOmit = (b, msgIdx, toolSlotSet) => {
   const tid = typeof rest.tool_use_id === 'string' ? rest.tool_use_id : null;
   const slotKey = tid ? `${msgIdx}@${tid}` : null;
   // Only normalize tool_result blocks whose tool_use_id actually had stored media in this rule; unrelated tool results
-  // keep their content 100% verbatim. Within an affected tool_result, `fr.response.output` is NEVER stripped — only
-  // synthetic `[tool media: ...]` tags, media blocks, and AGY `fr.parts` omission notes (tagged with `FR_PART_TEXT`)
-  // are stripped symmetrically at both save and match time so repeated evictions in one slot stay hash-invariant.
+  // keep their content 100% verbatim. Within an affected tool_result, `fr.response.output` loses only AGY's trailing
+  // omission descriptors; synthetic `[tool media: ...]` tags, media blocks, and AGY `fr.parts` omission notes (tagged
+  // with `FR_PART_TEXT`) go too, symmetrically at save and match time, so repeated evictions stay hash-invariant.
   if (!slotKey || !toolSlotSet.has(slotKey)) return stripCC(b, false);
   const items = typeof rest.content === 'string'
     ? (rest.content.length ? [{ type: 'text', text: rest.content }] : [])
@@ -225,7 +239,11 @@ const stripToolResultMediaOmit = (b, msgIdx, toolSlotSet) => {
     rest.content = items
       .filter((x) => x && typeof x === 'object' && x.type !== 'image' && x.type !== 'document' && !isSyntheticToolMedia(x)
         && !(x[FR_PART_TEXT] === true && isAgyMediaOmission(x)))
-      .map((x) => stripCC(x, false));
+      .flatMap((x) => {
+        if (x.type !== 'text' || typeof x.text !== 'string' || x[FR_PART_TEXT] === true) return [stripCC(x, false)];
+        const text = stripAgyDescriptors(x.text);
+        return text === '' && x.text !== '' ? [] : [stripCC({ ...x, text }, false)];
+      });
   }
   return rest;
 };

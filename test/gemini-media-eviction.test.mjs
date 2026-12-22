@@ -98,6 +98,9 @@ function buildParallelImageConv({ imageTags = ['s1', 's2', 's3', 's4', 's5', 's6
   return contents;
 }
 
+// The text AGY writes in place of a picture it removed (format measured live 2026-12-22).
+const descriptor = (name, mime = 'image/jpeg', reason = 'unavailable') => `[image "${name}" (${mime}, 162.9 KB) at file:///tmp/work/${name}; omitted: ${reason}]`;
+
 // Simulate AGY evicting `count` oldest inlineData parts from the parallel functionResponse turn (contents[3]).
 function evictInlineImages(contents, count, mode = 'drop') {
   const out = structuredClone(contents);
@@ -112,6 +115,7 @@ function evictInlineImages(contents, count, mode = 'drop') {
             left--;
             if (mode === 'budget-note') nextParts.push({ text: `[Attachment omitted due to token budget: sheet_${left}.jpg]` });
             else if (mode === 'turn-note') nextParts.push({ text: AGY_TURN_MEDIA_OMITTED });
+            else if (mode === 'descriptor') p.functionResponse.response.output += `\n\n${descriptor(`sheet_${pi}.jpg`)}`;
           } else {
             nextParts.push(ep);
           }
@@ -122,6 +126,7 @@ function evictInlineImages(contents, count, mode = 'drop') {
         left--;
         if (mode === 'budget-note') c.parts[pi] = { text: '  - [Attachment omitted due to token budget: upload.png]' };
         else if (mode === 'turn-note') c.parts[pi] = { text: AGY_TURN_MEDIA_OMITTED };
+        else if (mode === 'descriptor') c.parts[pi] = { text: descriptor('upload.png', 'image/png') };
         else { c.parts.splice(pi, 1); pi--; }
       }
     }
@@ -146,7 +151,7 @@ function mkTrigger(store) {
   });
 }
 
-test('Gemini rule survives AGY rolling eviction of 5 of 6 inlineData images (drop, budget-note, and turn-note modes)', async () => {
+test('Gemini rule survives AGY rolling eviction of 5 of 6 inlineData images (drop, budget-note, turn-note, and descriptor modes)', async () => {
   const dir = tmpDir();
   try {
     const store = new RuleStore(path.join(dir, 'store'), () => {});
@@ -166,7 +171,7 @@ test('Gemini rule survives AGY rolling eviction of 5 of 6 inlineData images (dro
     // Reload from disk to ensure persistence and validRule acceptance
     const reloaded = new RuleStore(path.join(dir, 'store'), () => {});
 
-    for (const mode of ['drop', 'budget-note', 'turn-note']) {
+    for (const mode of ['drop', 'budget-note', 'turn-note', 'descriptor']) {
       const evictedRaw = ccpaReq(evictInlineImages(raw.request.contents, 5, mode));
       const evictedCanon = geminiToCanonical(evictedRaw);
       // Verify the exact resume2 hash changed (proving the old code would have missed)
@@ -183,9 +188,10 @@ test('Gemini rule survives AGY rolling eviction of 5 of 6 inlineData images (dro
     }
 
     // Evicting ALL images (all 6 tool images + the user upload) still matches
-    const allEvictedRaw = ccpaReq(evictInlineImages(raw.request.contents, 7, 'drop'));
-    const allEvictedCanon = geminiToCanonical(allEvictedRaw);
-    assert.equal(reloaded.matchAny(allEvictedCanon.messages, session)?.rule.prefixLen, rule.prefixLen);
+    for (const mode of ['drop', 'descriptor']) {
+      const allEvictedCanon = geminiToCanonical(ccpaReq(evictInlineImages(raw.request.contents, 7, mode)));
+      assert.equal(reloaded.matchAny(allEvictedCanon.messages, session)?.rule.prefixLen, rule.prefixLen, `mode=${mode}: all images evicted`);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1740,6 +1746,73 @@ test('R7-H1 & R7-H2: sibling legacy-key ambiguity holds across runOnce, and exac
       const hitRewound = r9Reopened.matchAny(canonRewound.messages, sess9);
       assert.ok(hitRewound && ruleId(hitRewound.rule) === ruleId(rShortV2), `R9-M1 (${tag}): shorter v2 S survives restart, rewind, and eviction`);
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AGY omission descriptor: only whole trailing descriptor lines of the evicted slot are ignored; every other text change still misses', async () => {
+  const dir = tmpDir();
+  try {
+    const store = new RuleStore(path.join(dir, 'store'), () => {});
+    const trigger = mkTrigger(store);
+    const raw = ccpaReq(buildParallelImageConv());
+    const canon = geminiToCanonical(raw);
+    const session = geminiSessionKey(raw, canon);
+    trigger.onRequest(session, canon);
+    const rule = await trigger.onUsage(session, { input_tokens: 1e6 }, canon);
+    assert.ok(rule?.mediaOmit);
+    const evicted = evictInlineImages(raw.request.contents, 5, 'descriptor');
+    const hits = (contents) => store.matchAny(geminiToCanonical(ccpaReq(contents)).messages, session);
+    const withOutput = (pi, fn) => {
+      const c = structuredClone(evicted);
+      const fr = c[3].parts[pi].functionResponse;
+      fr.response.output = fn(fr.response.output);
+      return c;
+    };
+    assert.equal(hits(evicted)?.rule.prefixLen, rule.prefixLen, 'baseline');
+    assert.ok(hits(withOutput(0, (o) => o.replace('unavailable', 'over budget'))), 'another reason word');
+    assert.ok(hits(withOutput(0, (o) => `${o}\n${descriptor('second.jpg')}`)), 'two descriptors');
+    assert.equal(hits(withOutput(0, (o) => o.replace('medium', 'high'))), null, 'tool text before the descriptor changed');
+    assert.equal(hits(withOutput(0, (o) => `${o} Use prod.`)), null, 'text appended to the descriptor');
+    assert.equal(hits(withOutput(0, (o) => `${o}\nUse prod.`)), null, 'a line after the descriptor');
+    assert.equal(hits(withOutput(0, (o) => o.replace('\n\n[image', '\nUse prod.\n\n[image'))), null, 'a line before the descriptor');
+    assert.equal(hits(withOutput(6, (o) => `${o}\n\n${descriptor('x.jpg')}`)), null, 'a slot that never held a picture stays exact');
+    // all pictures still present: a descriptor-like text change is not an eviction
+    const intact = structuredClone(raw.request.contents);
+    intact[3].parts[0].functionResponse.response.output += `\n\n${descriptor('x.jpg')}`;
+    assert.equal(hits(intact), null, 'nothing was evicted');
+    // a long output with many blank lines stays fast
+    const t0 = Date.now();
+    hits(withOutput(0, () => `${'\n'.repeat(300_000)}${'[image '.repeat(50_000)}]`));
+    assert.ok(Date.now() - t0 < 3000, 'linear on hostile output');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('chained compaction after AGY replaced pictures with descriptors keeps matching as more are replaced', async () => {
+  const dir = tmpDir();
+  try {
+    const store = new RuleStore(path.join(dir, 'store'), () => {});
+    const trigger = mkTrigger(store);
+    const raw = ccpaReq(buildParallelImageConv({ includeUserImg: true }));
+    const canon = geminiToCanonical(raw);
+    const session = geminiSessionKey(raw, canon);
+    trigger.onRequest(session, canon);
+    const r1 = await trigger.onUsage(session, { input_tokens: 1e6 }, canon);
+    assert.ok(r1);
+    const grown = [...raw.request.contents];
+    for (let i = 0; i < 10; i++) grown.push({ role: 'model', parts: [{ text: `Later ${i}. ${'z'.repeat(12_000)}` }] }, { role: 'user', parts: [{ text: `<USER_REQUEST>\nLater question ${i}.\n</USER_REQUEST>` }] });
+    const c2 = geminiToCanonical(ccpaReq(evictInlineImages(grown, 3, 'descriptor')));
+    assert.equal(store.matchAny(c2.messages, session)?.rule.prefixLen, r1.prefixLen);
+    trigger.onRequest(session, c2);
+    const r2 = await trigger.onUsage(session, { input_tokens: 1e6 }, c2);
+    assert.ok(r2 && r2.prefixLen > r1.prefixLen, 'a second compaction is stacked, not refused');
+    assert.equal(r2.blocks.length, r1.blocks.length + 1);
+    const again = new RuleStore(path.join(dir, 'store'), () => {});
+    const c3 = geminiToCanonical(ccpaReq(evictInlineImages(grown, 7, 'descriptor')));
+    assert.equal(again.matchAny(c3.messages, session)?.rule.prefixLen, r2.prefixLen);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
