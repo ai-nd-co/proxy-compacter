@@ -706,6 +706,7 @@ test('H1/H2/H3/H4: real Claude ambiguity blocks recovery; tolerantMatch skipped;
   assert.ok(ra2);
   assert.equal(ra2.skills, undefined, 'anonymous recovery must not import ref.skills');
   assert.equal(ra2.pinned, undefined, 'anonymous recovery must not import ref.pinned');
+  assert.equal(ra2.hubName, undefined, 'anonymous recovery must not import ref.hubName');
   // M4: Recovery metadata has strictly lowest priority (stale ref.pinned never overrides current roleByHubName).
   const dirM4 = fs.realpathSync.native(tmp());
   const rDirM4 = path.join(dirM4, 'prompts', 'tracks');
@@ -847,6 +848,12 @@ test('R2-H1/H3/H4/H5/H6 & R2-M2/M5/M6: failed activation restores A; queued miss
   assert.ok(fs.existsSync(forkBFile), 'unrelated fork B untouched');
   assert.equal(h1.t.st(gA.key).applied, ruleIdOf(rA), 'applied state stays on A');
   assert.ok(h1.store.rules(gA.key).some((r) => ruleIdOf(r) === ruleIdOf(rA)), 'A restored in active cache');
+  assert.ok(!fs.existsSync(path.join(dir1, 'store', gA.key, 'PENDING_RECOVERY')), 'PENDING_RECOVERY cleared after clean rollback');
+  const calib1 = JSON.parse(fs.readFileSync(path.join(dir1, 'store', CALIBRATION_FILE), 'utf8'));
+  assert.equal(calib1[gA.key]?.applied, ruleIdOf(rA), 'persisted calibration.json still names A');
+  const h1Reload = makeHarness(dir1, { hardCap: 25000 });
+  assert.equal(h1Reload.t.st(gA.key).applied, ruleIdOf(rA), 'fresh reload keeps applied=A');
+  assert.ok(h1Reload.store.rules(gA.key).some((r) => ruleIdOf(r) === ruleIdOf(rA)), 'fresh reload keeps A active');
 
   // R2-H3: Queued miss A -> intervening heal B -> single renewed miss C -> stale queued A rejected by observeGen!
   const dir3 = tmp();
@@ -934,19 +941,26 @@ test('R2-H1/H3/H4/H5/H6 & R2-M2/M5/M6: failed activation restores A; queued miss
   assert.equal(mAfter.ambiguous, false);
   assert.equal(ruleIdOf(mAfter.hit?.rule), ruleIdOf(rTailRec));
 
-  // R2-H5: Merged grafted history (`hasGraftedHistory: true` even with NO `grafted="1"` block attrs) refuses recovery!
+  // R2-H5: Merged grafted history (`hasGraftedHistory: true` persisted on disk & reloaded with NO `grafted="1"` block attrs) refuses recovery!
   const dir5 = tmp();
   const h5 = makeHarness(dir5, { hardCap: 9000 });
   const c5 = claudeConv(20);
   const k5 = sessionKey(c5);
   const r5 = await h5.t.run(k5, c5, 5e5, true);
-  r5.hasGraftedHistory = true;
   h5.t.onUsage(k5, { input_tokens: 4000 }, c5, 4000, ruleIdOf(r5));
-  const c5Mut = claudeConv(35, { editAt: r5.keepHead + 3, editText: 'merged graft edit' });
-  assert.equal(await h5.t.ensureUnder(k5, c5Mut), null);
-  h5.logs.length = 0;
-  assert.equal(await h5.t.ensureUnder(k5, c5Mut), null);
-  assert.ok(h5.logs.some((l) => l.includes('would drop grafted history')), 'merged grafted stack without grafted="1" attr still refused');
+  const r5Disk = JSON.parse(fs.readFileSync(r5._file, 'utf8'));
+  r5Disk.hasGraftedHistory = true;
+  if (Array.isArray(r5Disk.blocks)) for (const b of r5Disk.blocks) if (b?.attrs) delete b.attrs.grafted;
+  fs.writeFileSync(r5._file, JSON.stringify(r5Disk));
+  const h5Reload = makeHarness(dir5, { hardCap: 9000 });
+  const r5Loaded = h5Reload.store.rules(k5)[0];
+  assert.equal(r5Loaded.hasGraftedHistory, true);
+  assert.equal(h5Reload.t.st(k5).applied, ruleIdOf(r5Loaded));
+  const c5Mut = claudeConv(35, { editAt: r5Loaded.keepHead + 3, editText: 'merged graft edit' });
+  assert.equal(await h5Reload.t.ensureUnder(k5, c5Mut), null);
+  h5Reload.logs.length = 0;
+  assert.equal(await h5Reload.t.ensureUnder(k5, c5Mut), null);
+  assert.ok(h5Reload.logs.some((l) => l.includes('would drop grafted history')), 'persisted & reloaded merged grafted stack without grafted="1" attr still refused');
 
   // R2-H6: Existing unrelated rule at same prefix identity returned by publish (`published !== rule`) does NOT retire ref!
   const dir6 = tmp();
@@ -986,7 +1000,7 @@ test('R2-H1/H3/H4/H5/H6 & R2-M2/M5/M6: failed activation restores A; queued miss
   const rM2Rec = await hM2.t.ensureUnder(kM2, shiftedEdit);
   assert.ok(rM2Rec && rM2Rec.made.recoveredFrom === ruleIdOf(rM2), hM2.logs.join('\n'));
 
-  // R2-M6: Interrupted recovery (both new rule with made.recoveredFrom and old ref active on disk) auto-reconciles on reload!
+  // R2-M6 -> R3-H1 & R3-H2: Explicit PENDING_RECOVERY WAL (committed finish vs uncommitted rollback vs regenerated A)!
   const dirM6 = tmp();
   const hM6 = makeHarness(dirM6, { hardCap: 25000 });
   const gM6a = geminiBody(geminiRaw(34));
@@ -1000,14 +1014,239 @@ test('R2-H1/H3/H4/H5/H6 & R2-M2/M5/M6: failed activation restores A; queued miss
   assert.equal(await hM6.t.ensureUnder(gM6a.key, gM6b.body), null);
   const rM6b = await hM6.t.ensureUnder(gM6a.key, gM6b.body);
   assert.ok(rM6b);
-  // Simulate crash right after publish(rM6b) before supersedeRules(rM6a) by copying rM6a back into active dir!
+  assert.ok(!fs.existsSync(path.join(dirM6, 'store', gM6a.key, 'PENDING_RECOVERY')), 'PENDING_RECOVERY cleared after commit');
+  // R3-H1: Rewind and regenerate A after completed recovery -> restart MUST NOT retire regenerated A!
   const supM6a = path.join(dirM6, 'store', gM6a.key, 'superseded', path.basename(rM6a._file));
-  fs.renameSync(supM6a, rM6a._file);
-  const reloadLogs = [];
-  const reloaded = new RuleStore(path.join(dirM6, 'store'), (m) => reloadLogs.push(m));
-  const postM6 = reloaded.matchAnyDetailed(gM6b.body.messages, gM6a.key);
-  assert.equal(postM6.ambiguous, false, 'reconciled interrupted recovery leaves zero ambiguity');
-  assert.equal(ruleIdOf(postM6.hit?.rule), ruleIdOf(rM6b));
-  assert.ok(reloadLogs.some((l) => l.includes('finished interrupted hard-cap recovery retirement')));
-  assert.ok(!fs.existsSync(rM6a._file) && fs.existsSync(supM6a), 'interrupted old rule moved to superseded/ on load');
+  fs.copyFileSync(supM6a, rM6a._file);
+  const reloadRegen = new RuleStore(path.join(dirM6, 'store'), () => {});
+  assert.ok(fs.existsSync(rM6a._file), 'R3-H1: regenerated A stays active when no PENDING_RECOVERY exists');
+  assert.equal(reloadRegen.rules(gM6a.key).length, 2);
+  // R3-H2 (Case A — committed crash): PENDING_RECOVERY present AND calibration already names rM6b -> reload finishes retirement!
+  hM6.store.writePendingRecovery(gM6a.key, {
+    v: 1, candidateId: ruleIdOf(rM6b), candidateFile: path.basename(rM6b._file), candidateExisted: false, refId: ruleIdOf(rM6a),
+    victims: { [gM6a.key]: [{ id: ruleIdOf(rM6a), file: path.basename(rM6a._file) }] },
+  });
+  const committedLogs = [];
+  const reloadCommitted = new RuleStore(path.join(dirM6, 'store'), (m) => committedLogs.push(m));
+  const postCommitted = reloadCommitted.matchAnyDetailed(gM6b.body.messages, gM6a.key);
+  assert.equal(postCommitted.ambiguous, false);
+  assert.equal(ruleIdOf(postCommitted.hit?.rule), ruleIdOf(rM6b));
+  assert.ok(committedLogs.some((l) => l.includes('completed committed PENDING_RECOVERY')));
+  assert.ok(!fs.existsSync(rM6a._file) && !fs.existsSync(path.join(dirM6, 'store', gM6a.key, 'PENDING_RECOVERY')));
+  // R3-H2 (Case B — uncommitted crash with pre-recovery calibration naming rM6a AND collision-renamed victim in superseded/): reload rolls back C and restores A to exact original filename!
+  const calibM6Path = path.join(dirM6, 'store', CALIBRATION_FILE);
+  const calibM6 = JSON.parse(fs.readFileSync(calibM6Path, 'utf8'));
+  calibM6[gM6a.key].applied = ruleIdOf(rM6a);
+  fs.writeFileSync(calibM6Path, JSON.stringify(calibM6));
+  const supDirM6 = path.join(dirM6, 'store', gM6a.key, 'superseded');
+  const supA = path.join(supDirM6, path.basename(rM6a._file));
+  if (fs.existsSync(supA)) {
+    fs.renameSync(supA, path.join(supDirM6, `${path.basename(rM6a._file, '.json')}.9999-deadbeef.json`));
+  }
+  reloadCommitted.writePendingRecovery(gM6a.key, {
+    v: 1, candidateId: ruleIdOf(rM6b), candidateFile: path.basename(rM6b._file), candidateExisted: false, refId: ruleIdOf(rM6a),
+    victims: { [gM6a.key]: [{ id: ruleIdOf(rM6a), file: path.basename(rM6a._file) }] },
+  });
+  const rbLogs = [];
+  const reloadRb = new RuleStore(path.join(dirM6, 'store'), (m) => rbLogs.push(m));
+  const rbRules = reloadRb.rules(gM6a.key);
+  assert.ok(rbLogs.some((l) => l.includes('rolled back uncommitted PENDING_RECOVERY')));
+  assert.ok(fs.existsSync(rM6a._file), 'uncommitted crash restores collision-renamed A to exact original active filename');
+  assert.ok(!fs.existsSync(rM6b._file), 'uncommitted candidate C moved to superseded/');
+  assert.equal(rbRules.length, 1);
+  assert.equal(ruleIdOf(rbRules[0]), ruleIdOf(rM6a));
+  assert.ok(!fs.existsSync(path.join(dirM6, 'store', gM6a.key, 'PENDING_RECOVERY')));
+  // R3-H2 (Case C — uncommitted crash while A is STILL active and an older copy already sits in superseded/): never duplicates A!
+  fs.copyFileSync(rM6a._file, path.join(supDirM6, path.basename(rM6a._file)));
+  reloadRb.writePendingRecovery(gM6a.key, {
+    v: 1, candidateId: ruleIdOf(rM6b), candidateFile: path.basename(rM6b._file), candidateExisted: false, refId: ruleIdOf(rM6a),
+    victims: { [gM6a.key]: [{ id: ruleIdOf(rM6a), file: path.basename(rM6a._file) }] },
+  });
+  const reloadNoDup = new RuleStore(path.join(dirM6, 'store'), () => {});
+  assert.equal(reloadNoDup.rules(gM6a.key).length, 1, 'uncommitted crash does not duplicate still-active A from superseded/');
+});
+
+test('R3-H3/H4 & R3-M1/M2/M3/M4 & R2-M5: tail edit recovers; thrown matchAnyDetailed restores; legacy .resume2 borrower recovers; same-ms diff-rule late seq ignored; subagent not blocked by main graft; failed-activation cooldown; direct Gemini legacy ancestor', async () => {
+  // R3-H3: Claude final-prefix user edit (prefixLen - 1) stays protected below hardCap and recovers cleanly at hardCap!
+  const dirH3 = tmp();
+  const hH3 = makeHarness(dirH3, { hardCap: 9000 });
+  const cH3 = claudeConv(25);
+  const kH3 = sessionKey(cH3);
+  const rH3 = await hH3.t.run(kH3, cH3, 5e5, true);
+  hH3.t.onUsage(kH3, { input_tokens: 4000 }, cH3, 4000, ruleIdOf(rH3));
+  const lastIdx = rH3.prefixLen - 1;
+  const cTailEdit = claudeConv(38, { editAt: lastIdx, editText: 'edited final prefix turn' });
+  assert.equal(await hH3.t.run(kH3, cTailEdit, 5e5, false), null, 'final-prefix edit protected below hardCap');
+  assert.equal(await hH3.t.ensureUnder(kH3, cTailEdit), null);
+  const rH3Rec = await hH3.t.ensureUnder(kH3, cTailEdit);
+  assert.ok(rH3Rec && rH3Rec.made.recoveredFrom === ruleIdOf(rH3), hH3.logs.join('\n'));
+  // Negative control (R3-M5): wholesale replacement of last 12 prefix messages does NOT match continuity!
+  const cWholesale = claudeConv(38);
+  for (let i = Math.max(rH3.keepHead, rH3.prefixLen - 12); i < rH3.prefixLen; i++) {
+    cWholesale.messages[i] = msg(cWholesale.messages[i].role, [{ type: 'text', text: `replaced wholesale ${i}` }]);
+  }
+  const hH3b = makeHarness(tmp(), { hardCap: 9000 });
+  const rH3b = await hH3b.t.run(kH3, cH3, 5e5, true);
+  hH3b.t.onUsage(kH3, { input_tokens: 4000 }, cH3, 4000, ruleIdOf(rH3b));
+  // Wholesale suffix replacement is treated as a rewind (not protected-and-wedged), so ordinary compaction proceeds without recoveredFrom.
+  const rWhole = await hH3b.t.run(kH3, cWholesale, 5e5, false);
+  assert.ok(rWhole && !rWhole.made.recoveredFrom, 'wholesale tail replacement not falsely treated as in-place continuity');
+
+  // R3-H4: Thrown matchAnyDetailed after retirement still restores all retired rules cleanly!
+  const dirH4 = tmp();
+  const hH4 = makeHarness(dirH4, { hardCap: 9000 });
+  const cH4 = claudeConv(20);
+  const kH4 = sessionKey(cH4);
+  const rH4 = await hH4.t.run(kH4, cH4, 5e5, true);
+  hH4.t.onUsage(kH4, { input_tokens: 4000 }, cH4, 4000, ruleIdOf(rH4));
+  const cH4Mut = claudeConv(35, { editAt: rH4.keepHead + 3, editText: 'throw test edit' });
+  assert.equal(await hH4.t.ensureUnder(kH4, cH4Mut), null);
+  const origDetailed = hH4.store.matchAnyDetailed.bind(hH4.store);
+  const origSupersede = hH4.store.supersedeRules.bind(hH4.store);
+  let supersededOnce = false;
+  hH4.store.supersedeRules = (...args) => {
+    const out = origSupersede(...args);
+    supersededOnce = true;
+    return out;
+  };
+  hH4.store.matchAnyDetailed = (msgs, sess) => {
+    if (supersededOnce) {
+      supersededOnce = false;
+      throw new Error('simulated postMatch failure');
+    }
+    return origDetailed(msgs, sess);
+  };
+  hH4.logs.length = 0;
+  assert.equal(await hH4.t.ensureUnder(kH4, cH4Mut), null);
+  hH4.store.matchAnyDetailed = origDetailed;
+  hH4.store.supersedeRules = origSupersede;
+  assert.ok(hH4.logs.some((l) => l.includes('simulated postMatch failure') && l.includes('restoring prior active stack')));
+  assert.ok(fs.existsSync(rH4._file), 'R3-H4: retired rule restored after postMatch threw');
+  assert.equal(hH4.t.st(kH4).applied, ruleIdOf(rH4));
+  assert.ok(!fs.existsSync(path.join(dirH4, 'store', kH4, 'PENDING_RECOVERY')));
+
+  // R3-M4: Failed-activation cooldown skips repeating expensive summariser while active rule set is unchanged!
+  let compactCalls = 0;
+  const origComp = hH4.t.compact;
+  hH4.t.compact = async (a) => { compactCalls++; return origComp(a); };
+  hH4.t.retryMs = 60_000;
+  hH4.logs.length = 0;
+  assert.equal(await hH4.t.ensureUnder(kH4, cH4Mut), null);
+  assert.equal(compactCalls, 0, 'R3-M4: cooldown skipped redundant summariser work for unchanged active rule set');
+  assert.ok(hH4.logs.some((l) => l.includes('skipping repeated hard-cap stack recovery')));
+  hH4.t.compact = origComp;
+
+  // R3-M1: Legacy .resume2 sidecar rule retired by parent -> borrower resolves resume2.digests from superseded/ and recovers!
+  const dirM1 = tmp();
+  const hM1 = makeHarness(dirM1, { hardCap: 9000 });
+  const cM1 = claudeConv(20, { sid: SID });
+  const kM1 = sessionKey(cM1);
+  const rM1 = await hM1.t.run(kM1, cM1, 5e5, true);
+  // Convert rM1 on disk to legacy pre-resume2 shape with digests ONLY in `.resume2` sidecar!
+  const legacyDisk = JSON.parse(fs.readFileSync(rM1._file, 'utf8'));
+  const r2Digests = legacyDisk.prefixDigests;
+  const r2Hash = legacyDisk.prefixHash;
+  const r2Media = legacyDisk.media;
+  delete legacyDisk.prefixCanon;
+  delete legacyDisk.media;
+  delete legacyDisk.prefixDigests;
+  fs.writeFileSync(rM1._file, JSON.stringify(legacyDisk));
+  fs.writeFileSync(`${rM1._file}.resume2`, JSON.stringify({ v: 2, hash: r2Hash, media: r2Media, digests: r2Digests }));
+  hM1.store.cache.delete(kM1);
+  const rM1Loaded = hM1.store.rules(kM1)[0];
+  assert.ok(!rM1Loaded.prefixDigests && rM1Loaded.resume2?.digests === r2Digests);
+  hM1.t.onUsage(kM1, { input_tokens: 4000 }, cM1, 4000, ruleIdOf(rM1Loaded));
+  // Borrower borrows legacy rule rM1Loaded.
+  const bM1Fork = claudeConv(22, { sid: FORK_SID });
+  const fkM1 = sessionKey(bM1Fork);
+  hM1.t.onUsage(fkM1, { input_tokens: 4000 }, bM1Fork, 4000, ruleIdOf(rM1Loaded));
+  // Parent retires rM1Loaded (moving .json AND .resume2 into superseded/).
+  const cM1Mut = claudeConv(35, { sid: SID, editAt: rM1Loaded.keepHead + 3, editText: 'parent mut' });
+  assert.equal(await hM1.t.ensureUnder(kM1, cM1Mut), null);
+  assert.ok(await hM1.t.ensureUnder(kM1, cM1Mut));
+  // Borrower now diverges and recovers using moved `.resume2` digests from parent's `superseded/`!
+  const bM1ForkMut = claudeConv(35, { sid: FORK_SID, editAt: rM1Loaded.keepHead + 3, editText: 'borrower legacy mut' });
+  assert.equal(await hM1.t.ensureUnder(fkM1, bM1ForkMut), null);
+  const rForkLegacyRec = await hM1.t.ensureUnder(fkM1, bM1ForkMut);
+  assert.ok(rForkLegacyRec && rForkLegacyRec.made.recoveredFrom === ruleIdOf(rM1Loaded), hM1.logs.join('\n'));
+
+  // R3-M2: Same-millisecond late different-rule rewind answer with older requestSeq does NOT overwrite newer applied!
+  const dirM2 = tmp();
+  const hM2 = makeHarness(dirM2, { hardCap: 9000 });
+  const cM2a = claudeConv(15);
+  const kM2 = sessionKey(cM2a);
+  const rM2a = await hM2.t.run(kM2, cM2a, 5e5, true);
+  const sameTs = Date.now();
+  hM2.t.onUsage(kM2, { input_tokens: 2000 }, cM2a, 2000, ruleIdOf(rM2a), { requestAt: sameTs, requestSeq: 1 });
+  const cM2b = claudeConv(30);
+  const rM2b = await hM2.t.run(kM2, cM2b, 5e5, true);
+  hM2.t.onUsage(kM2, { input_tokens: 3000 }, cM2b, 3000, ruleIdOf(rM2b), { requestAt: sameTs, requestSeq: 5 });
+  // Late shorter rewind request sent at seq=2 (SAME ms timestamp!) answers after seq=5 -> MUST NOT roll applied back to rM2a!
+  hM2.t.onUsage(kM2, { input_tokens: 1500 }, cM2a, 1500, ruleIdOf(rM2a), { requestAt: sameTs, requestSeq: 2 });
+  assert.equal(hM2.t.st(kM2).applied, ruleIdOf(rM2b), 'R3-M2: older requestSeq different-rule answer in same ms rejected');
+
+  // R3-M3: Unrelated subagent sharing a Claude session ID with a grafted main conversation is NOT blocked by graft-done.json!
+  const dirM3 = tmp();
+  const hM3 = makeHarness(dirM3, { hardCap: 9000 });
+  const subBody = claudeConv(20, { sid: SID, firstText: 'subagent distinct task prompt' });
+  const subKey = sessionKey(subBody);
+  const mainKey = `${SID}-aaaaaaaaaa`;
+  assert.notEqual(subKey, mainKey);
+  fs.mkdirSync(path.join(dirM3, 'store'), { recursive: true });
+  fs.writeFileSync(path.join(dirM3, 'store', 'graft-done.json'), JSON.stringify({
+    [SID]: { status: 'grafted', at: '2026-12-07T00:00:00Z', from: `/tmp/${mainKey}/old.json`, into: path.join(dirM3, 'store', mainKey, '000020-main.json') },
+  }));
+  const rSub = await hM3.t.run(subKey, subBody, 5e5, true);
+  hM3.t.onUsage(subKey, { input_tokens: 4000 }, subBody, 4000, ruleIdOf(rSub));
+  const subMut = claudeConv(35, { sid: SID, firstText: 'subagent distinct task prompt', editAt: rSub.keepHead + 3, editText: 'sub mut' });
+  assert.equal(await hM3.t.ensureUnder(subKey, subMut), null);
+  const rSubRec = await hM3.t.ensureUnder(subKey, subMut);
+  assert.ok(rSubRec && rSubRec.made.recoveredFrom === ruleIdOf(rSub), 'R3-M3: unrelated subagent not blocked by main conversation graft-done.json');
+
+  // R2-M5 / R3-L1: Direct Gemini (non-CCPA, no legacyGeminiMessages) legacy ancestor without geminiCanon selected as recovery predecessor!
+  const dirDirG = tmp();
+  const hDirG = makeHarness(dirDirG, { hardCap: 15000 });
+  const directRaw = (turns, editTurn = null) => {
+    const contents = [
+      { role: 'user', parts: [{ text: 'direct gemini synthetic opener' }] },
+      { role: 'model', parts: [{ text: 'Ready.' }] },
+    ];
+    for (let i = 0; i < turns; i++) {
+      contents.push(
+        { role: 'user', parts: [{ text: editTurn === i ? 'edited direct gemini turn' : `direct user ${i}` }] },
+        { role: 'model', parts: [{ text: `direct answer ${i} ${'d'.repeat(1800)}` }] },
+      );
+    }
+    return {
+      contents,
+      systemInstruction: { parts: [{ text: 'Direct system prompt.' }] },
+      tools: [{ functionDeclarations: [{ name: 'read_file', description: 'r' }] }],
+      sessionId: 'direct-sess-1234',
+    };
+  };
+  const dg1Raw = directRaw(16);
+  const dg1 = geminiToCanonical(dg1Raw);
+  const dgKey = geminiSessionKey(dg1Raw, dg1, 'direct-cred');
+  const dr1 = await hDirG.t.run(dgKey, dg1, 5e5, true);
+  // Strip geminiCanon from dr1 on disk so dr1 is a pre-v2 direct Gemini legacy rule!
+  const dr1Disk = JSON.parse(fs.readFileSync(dr1._file, 'utf8'));
+  delete dr1Disk.geminiCanon;
+  delete dr1Disk.mediaOmit;
+  fs.writeFileSync(dr1._file, JSON.stringify(dr1Disk));
+  hDirG.store.cache.delete(dgKey);
+  const dr1Loaded = hDirG.store.rules(dgKey)[0];
+  assert.equal(dr1Loaded.geminiCanon, undefined);
+  hDirG.t.onUsage(dgKey, { input_tokens: 3000 }, dg1, 3000, ruleIdOf(dr1Loaded));
+  // Build dr2 on top of dr1Loaded, then mutate a user turn AFTER dr1Loaded.prefixLen!
+  const dg2 = geminiToCanonical(directRaw(32));
+  const dr2 = await hDirG.t.run(dgKey, dg2, 5e5, true);
+  assert.equal(dr2.made.from, ruleIdOf(dr1Loaded));
+  hDirG.t.onUsage(dgKey, { input_tokens: 5000 }, dg2, 5000, ruleIdOf(dr2));
+  const editDirectTurn = Math.floor((dr1Loaded.prefixLen + 2) / 2);
+  const dgMut = geminiToCanonical(directRaw(48, editDirectTurn));
+  assert.equal(await hDirG.t.ensureUnder(dgKey, dgMut), null);
+  const drRec = await hDirG.t.ensureUnder(dgKey, dgMut);
+  assert.ok(drRec, hDirG.logs.join('\n'));
+  assert.equal(drRec.made.from, ruleIdOf(dr1Loaded), 'R2-M5: direct Gemini legacy ancestor selected as recovery predecessor');
+  assert.equal(drRec.made.recoveredFrom, ruleIdOf(dr2));
 });
