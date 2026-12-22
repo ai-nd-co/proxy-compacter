@@ -2294,17 +2294,22 @@ test('R9-H1/H2 & R9-M1/M2/M3/M4: thrown publish non-ENOENT stat retains WAL & po
   };
   // Simulate transient EIO on lstatSync of the newly written candidate inside the catch handler AND immediate rematch!
   let failStat = true;
+  let catchHandlerStatHits = 0;
+  let rematchPhase = false;
   fs.lstatSync = (p, ...rest) => {
     if (failStat && injectedFile && p === injectedFile) {
+      if (!rematchPhase) catchHandlerStatHits++;
       throw Object.assign(new Error('transient EIO'), { code: 'EIO' });
     }
     return origLstat.call(fs, p, ...rest);
   };
   try {
     await assert.rejects(() => h1.t.ensureUnder(k1, c1Mut), /post-write fault/);
+    assert.ok(catchHandlerStatHits >= 1, 'R10-L1: publish exception handler itself invoked lstatSync on candidate and hit EIO');
     assert.ok(fs.existsSync(path.join(dir1, 'store', k1, 'PENDING_RECOVERY')), 'R9-H1: non-ENOENT stat retained PENDING_RECOVERY');
     assert.equal(h1.store.unresolvedPending.has(k1), true, 'R9-H1: session marked unresolved');
     // Immediate matching while stat fault persists MUST fail closed (ambiguous=true, hit=null)!
+    rematchPhase = true;
     const blockedMatch = h1.store.matchAnyDetailed(c1Mut.messages, k1);
     assert.equal(blockedMatch.ambiguous, true, 'R9-H1: immediate matching fails closed while candidate stat fault persists');
     assert.equal(blockedMatch.hit, null);
@@ -2446,4 +2451,161 @@ test('R9-H1/H2 & R9-M1/M2/M3/M4: thrown publish non-ENOENT stat retains WAL & po
   assert.equal(supRes.failed, 1);
   assert.ok(supRes.rollbackFailed >= 1, 'R9-M4: failed hard-link cleanup propagated rollbackFailed > 0');
   assert.equal(hM4.store.cache.has(kM4), false, 'R9-M4: cache invalidated on hard-link cleanup failure');
+});
+
+test('R10-H1/H2 & R10-M1/M2: transient calibration read EIO preserves R2 on trusted hub save; non-ENOENT pending stat preserves dormant entry; cache miss during publish keeps live WAL; conflicting same-ID alt file rejects activation without touching alt file', async () => {
+  // R10-H1: One-shot EIO on initial calibration.json read during 1st trusted-hook request followed by successful saveCalibration read MUST preserve R2!
+  const dir1 = tmp();
+  const h1 = makeHarness(dir1, { hardCap: 15000 });
+  const trustedHookOpener = '<system-reminder>\nSessionStart:startup hook success: [agent-hub] This session is already on the hub as "hub-r10"\n</system-reminder>\nTask.';
+  const c1a = claudeConv(15, { firstText: trustedHookOpener });
+  const k1 = sessionKey(c1a);
+  const r1a = await h1.t.run(k1, c1a, 5e5, true);
+  h1.t.onUsage(k1, { input_tokens: 2000 }, c1a, 2000, ruleIdOf(r1a));
+  const c1b = claudeConv(32, { firstText: trustedHookOpener });
+  const r1b = await h1.t.run(k1, c1b, 5e5, true);
+  h1.t.onUsage(k1, { input_tokens: 4000 }, c1b, 3000, ruleIdOf(r1b));
+  const calib1Path = path.join(dir1, 'store', CALIBRATION_FILE);
+  assert.equal(JSON.parse(fs.readFileSync(calib1Path, 'utf8'))[k1]?.applied, ruleIdOf(r1b));
+  const h1Boot = makeHarness(dir1, { hardCap: 15000 });
+  const origRead1 = fs.readFileSync;
+  let failCalibOnce = true;
+  fs.readFileSync = (p, ...rest) => {
+    if (failCalibOnce && p === calib1Path) {
+      failCalibOnce = false;
+      throw Object.assign(new Error('one-shot calibration EIO'), { code: 'EIO' });
+    }
+    return origRead1.call(fs, p, ...rest);
+  };
+  const c1MidEdit = claudeConv(38, { firstText: trustedHookOpener, editAt: r1a.prefixLen + 3, editText: 'r10h1 mid edit' });
+  try {
+    h1Boot.t.onRequest(k1, c1MidEdit, false);
+  } finally {
+    fs.readFileSync = origRead1;
+  }
+  assert.equal(h1Boot.t.st(k1).applied, ruleIdOf(r1b), 'R10-H1: live state rehydrated authoritative R2');
+  assert.equal(h1Boot.t.calibration().get(k1)?.applied, ruleIdOf(r1b), 'R10-H1: in-memory map kept R2');
+  const calib1After = JSON.parse(fs.readFileSync(calib1Path, 'utf8'));
+  assert.equal(calib1After[k1]?.applied, ruleIdOf(r1b), 'R10-H1: on-disk calibration preserved R2 (NOT overwritten with null)');
+  assert.equal(calib1After[k1]?.hubName, 'hub-r10', 'R10-H1: trusted hubName merged alongside preserved R2');
+  assert.equal(await h1Boot.t.ensureUnder(k1, c1MidEdit), null, 'R10-H1: 1st-miss stack guard holds against R2');
+  assert.equal(h1Boot.t.st(k1).refMisses, 1);
+  const h1Restart = makeHarness(dir1, { hardCap: 15000 });
+  assert.equal(h1Restart.t.st(k1).applied, ruleIdOf(r1b), 'R10-H1: fresh restart preserves R2');
+
+  // R10-H2: Non-ENOENT metadata failure on dormant 35-day-old pending journal preserves calibration entry so replay keeps committed candidate!
+  const dir2 = tmp();
+  const h2 = makeHarness(dir2, { hardCap: 9000 });
+  const c2 = claudeConv(20);
+  const k2 = sessionKey(c2);
+  const r2a = await h2.t.run(k2, c2, 5e5, true);
+  h2.t.onUsage(k2, { input_tokens: 4000 }, c2, 4000, ruleIdOf(r2a));
+  const c2Mut = claudeConv(35, { editAt: r2a.keepHead + 3, editText: 'r10h2 edit' });
+  await h2.t.ensureUnder(k2, c2Mut);
+  // Leave PENDING_RECOVERY on disk after committed calibration, then age calibration entry 35 days!
+  const origClear2 = h2.store.clearPendingRecovery.bind(h2.store);
+  h2.store.clearPendingRecovery = () => false;
+  const r2b = await h2.t.ensureUnder(k2, c2Mut);
+  h2.store.clearPendingRecovery = origClear2;
+  assert.ok(r2b);
+  const calib2Path = path.join(dir2, 'store', CALIBRATION_FILE);
+  const calib2Obj = JSON.parse(fs.readFileSync(calib2Path, 'utf8'));
+  calib2Obj[k2].at = Date.now() - 35 * 86400e3;
+  fs.writeFileSync(calib2Path, JSON.stringify(calib2Obj));
+  const pending2Path = h2.store.pendingRecoveryFile(k2);
+  assert.ok(fs.existsSync(pending2Path));
+  // Fresh Trigger handles unrelated session B while lstatSync on k2's PENDING_RECOVERY throws EACCES!
+  const h2Boot = makeHarness(dir2, { hardCap: 9000 });
+  const origLstat2 = fs.lstatSync;
+  fs.lstatSync = (p, ...rest) => {
+    if (p === pending2Path) throw Object.assign(new Error('transient EACCES'), { code: 'EACCES' });
+    return origLstat2.call(fs, p, ...rest);
+  };
+  try {
+    h2Boot.t.saveCalibration(`${SID}-9999999999`, { scale: 1, applied: sha('other-b') });
+  } finally {
+    fs.lstatSync = origLstat2;
+  }
+  const calib2After = JSON.parse(fs.readFileSync(calib2Path, 'utf8'));
+  assert.equal(calib2After[k2]?.applied, ruleIdOf(r2b), 'R10-H2: dormant committed pending entry NOT pruned on EACCES');
+  // Once fault clears, replay recognizes committed candidate r2b and keeps it active!
+  assert.equal(h2Boot.store.reconcilePendingRecovery(k2), true);
+  assert.equal(h2Boot.store.rules(k2).some((r) => ruleIdOf(r) === ruleIdOf(r2b)), true, 'R10-H2: committed candidate retained after replay');
+
+  // R10-M1: Cache miss between PENDING_RECOVERY write and publish MUST NOT trigger self-reconciliation; WAL stays present through failed rollback & reload!
+  const dirM1 = tmp();
+  const hM1 = makeHarness(dirM1, { hardCap: 9000 });
+  const a1 = { tools: [{}], messages: claudeConv(20).messages };
+  const aKey = sessionKey(a1);
+  const ra1 = await hM1.t.run(aKey, a1, 5e5, true);
+  hM1.t.onUsage(aKey, { input_tokens: 4000 }, a1, 4000, ruleIdOf(ra1));
+  const a2 = { tools: [{}], messages: claudeConv(35, { editAt: ra1.keepHead + 3, editText: 'r10m1 cache miss' }).messages };
+  assert.equal(await hM1.t.ensureUnder(aKey, a2), null);
+  const origWritePendingM1 = hM1.store.writePendingRecovery.bind(hM1.store);
+  const origPubM1 = hM1.store.publish.bind(hM1.store);
+  const origSupM1 = hM1.store.supersedeRules.bind(hM1.store);
+  let walExistedAfterPublish = false;
+  hM1.store.writePendingRecovery = (s, tx) => {
+    origWritePendingM1(s, tx);
+    // Evict cache immediately after writing PENDING_RECOVERY, right before publish!
+    hM1.store.cache.delete(aKey);
+  };
+  hM1.store.publish = (s, rule, opts) => {
+    const out = origPubM1(s, rule, opts);
+    walExistedAfterPublish = fs.existsSync(hM1.store.pendingRecoveryFile(aKey));
+    return out;
+  };
+  // Force calibration write failure AND candidate retirement failure so WAL must remain durable across restart!
+  const origWriteCalibM1 = hM1.t.writeCalibration.bind(hM1.t);
+  hM1.t.writeCalibration = () => { hM1.t.calibFailed = true; };
+  hM1.store.supersedeRules = () => ({ retired: 0, failed: 1, rollbackFailed: 0, movedRecords: [] });
+  assert.equal(await hM1.t.ensureUnder(aKey, a2), null);
+  hM1.store.writePendingRecovery = origWritePendingM1;
+  hM1.store.publish = origPubM1;
+  hM1.store.supersedeRules = origSupM1;
+  hM1.t.writeCalibration = origWriteCalibM1;
+  assert.equal(walExistedAfterPublish, true, 'R10-M1: PENDING_RECOVERY stayed present immediately after publish despite cache miss');
+  assert.ok(fs.existsSync(hM1.store.pendingRecoveryFile(aKey)), 'R10-M1: PENDING_RECOVERY preserved on failed rollback');
+  // Fresh process reloads and reconciles cleanly, rolling back uncommitted candidate and keeping ra1!
+  const sM1Reload = new RuleStore(path.join(dirM1, 'store'), () => {});
+  assert.equal(sM1Reload.reconcilePendingRecovery(aKey), true);
+  assert.equal(sM1Reload.rules(aKey).length, 1);
+  assert.equal(ruleIdOf(sM1Reload.rules(aKey)[0]), ruleIdOf(ra1));
+
+  // R10-M2: Conflicting differently named same-ID rule in anon dir with SUCCEEDING calibration MUST NOT activate or commit!
+  const dirM2 = tmp();
+  const hM2 = makeHarness(dirM2, { hardCap: 9000 });
+  const ra2 = await hM2.t.run(aKey, a1, 5e5, true);
+  hM2.t.onUsage(aKey, { input_tokens: 4000 }, a1, 4000, ruleIdOf(ra2));
+  const dirProbe2 = tmp();
+  const hProbe2 = makeHarness(dirProbe2, { hardCap: 9000 });
+  const rp2a = await hProbe2.t.run(aKey, a1, 5e5, true);
+  hProbe2.t.onUsage(aKey, { input_tokens: 4000 }, a1, 4000, ruleIdOf(rp2a));
+  await hProbe2.t.ensureUnder(aKey, a2);
+  const rp2b = await hProbe2.t.ensureUnder(aKey, a2);
+  const altPath2 = path.join(dirM2, 'store', aKey, '000999-imported-alt.json');
+  const altObj2 = JSON.parse(fs.readFileSync(rp2b._file, 'utf8'));
+  altObj2.summary = `${altObj2.header || ''}CONFLICTING-IMPORTED-GENERATION`;
+  assert.equal(await hM2.t.ensureUnder(aKey, a2), null);
+  const origEnsureM2 = hM2.store.ensureRealDir.bind(hM2.store);
+  hM2.store.ensureRealDir = (...args) => {
+    const out = origEnsureM2(...args);
+    if (!fs.existsSync(altPath2)) {
+      fs.writeFileSync(altPath2, JSON.stringify(altObj2));
+      hM2.store.cache.delete(aKey);
+    }
+    return out;
+  };
+  // Calibration is healthy — activation itself MUST reject because altPath2 conflicts on ruleId!
+  const resM2 = await hM2.t.ensureUnder(aKey, a2);
+  hM2.store.ensureRealDir = origEnsureM2;
+  assert.equal(resM2, null, 'R10-M2: conflicting same-ID alternative generation rejected activation');
+  assert.ok(fs.existsSync(altPath2), 'R10-M2: pre-existing alternative file preserved untouched');
+  assert.ok(!fs.existsSync(path.join(dirM2, 'store', aKey, path.basename(rp2b._file))), 'R10-M2: newly created canonical candidate rolled back to superseded/');
+  const calibM2After = JSON.parse(fs.readFileSync(path.join(dirM2, 'store', CALIBRATION_FILE), 'utf8'));
+  assert.equal(calibM2After[aKey]?.applied, ruleIdOf(ra2), 'R10-M2: calibration kept prior applied rule');
+  const sM2Reload = new RuleStore(path.join(dirM2, 'store'), () => {});
+  const mM2Reload = sM2Reload.matchAnyDetailed(a2.messages, aKey);
+  assert.equal(mM2Reload.hit?.rule?._file, altPath2, 'R10-M2: fresh process match is deterministic on surviving altPath2');
+  assert.equal(mM2Reload.hit?.rule?.summary, altObj2.summary);
 });

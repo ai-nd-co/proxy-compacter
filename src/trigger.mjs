@@ -1568,10 +1568,10 @@ export class RuleStore {
       return null;
     }
   }
-  rules(session) {
-    if (!this.cache.has(session) || this.unresolvedPending.has(session)) {
+  rules(session, { reconcile = true } = {}) {
+    if (!this.cache.has(session) || (reconcile && this.unresolvedPending.has(session))) {
       const d = path.join(this.dir, session);
-      if (!this.reconcilePendingRecovery(session)) return [];
+      if (reconcile && !this.reconcilePendingRecovery(session)) return [];
       const list = [];
       // Sort numerically descending by prefixLen so only the newest `keepHydrated` rules retain large attachments in RAM
       // and older rules are dehydrated immediately inside the loop so GC can reclaim them before reading the next file.
@@ -2139,7 +2139,9 @@ export class RuleStore {
     const d = path.join(this.dir, session);
     fs.mkdirSync(d, { recursive: true, mode: 0o700 });
     const file = path.join(d, `${String(rule.prefixLen).padStart(6, '0')}-${ruleId(rule).slice(0, 16)}.json`);
-    const current = allowActivePending && this.cache.has(session) ? this.cache.get(session) : this.rules(session);
+    const current = allowActivePending
+      ? (this.cache.has(session) ? this.cache.get(session) : this.rules(session, { reconcile: false }))
+      : this.rules(session);
     if (this.unresolvedPending.has(session)) {
       this.log(`ALARM rule store: ${session}: refusing publication while PENDING_RECOVERY is unresolved`);
       return null;
@@ -2536,7 +2538,7 @@ export class RuleStore {
   // without deleting or overwriting anything. Preserves `.json` and `.sigs` extensions on collision renames. Rolls back
   // any partial file moves for a victim on error, redirects in-flight `r._sigFile` references into `superseded/`, and
   // returns `{ retired, failed, movedRecords }` so callers can restore the full prior active set if activation fails.
-  supersedeRules(byKey, plannedByKeySrc = null, { strictPlan = false, plannedMoves = null, exactFiles = null } = {}) {
+  supersedeRules(byKey, plannedByKeySrc = null, { strictPlan = false, plannedMoves = null, exactFiles = null, allowActivePending = false } = {}) {
     if (!(byKey instanceof Map) || !byKey.size) return { retired: 0, failed: 0, rollbackFailed: 0, movedRecords: [] };
     let retired = 0, failed = 0, rollbackFailed = 0;
     const movedRecords = [];
@@ -2581,7 +2583,7 @@ export class RuleStore {
     for (const [k, ruleIds] of byKey) {
       if (typeof k !== 'string' || !k || !(ruleIds instanceof Set) || !ruleIds.size) continue;
       const d = path.join(this.dir, k);
-      const list = this.rules(k);
+      const list = this.rules(k, { reconcile: !allowActivePending });
       const victims = list.filter((r) => typeof r._file === 'string' && path.dirname(r._file) === d && ruleIds.has(ruleId(r))
         && (!(exactFiles instanceof Set) || exactFiles.has(r._file)));
       if (!victims.length) continue;
@@ -3127,19 +3129,35 @@ export class Trigger {
   // the applied rule or trusted hub identity changed, otherwise at most once a minute (flush() writes what is still pending at a stop).
   saveCalibration(session, { scale, applied, usage = null, hubName = undefined }, at = Date.now()) {
     if (this.store?.unresolvedPending?.has(session)) return;
+    // Capture provisional status BEFORE reloading/refreshing calibration so a transient read recovery during this call
+    // cannot overwrite authoritative applied/scale/usage on disk with provisional caller defaults.
+    const liveSt = this.state.get(session);
+    const wasProvisional = Boolean(liveSt?.calibProvisional);
     const m = this.calibration();
     if (this.calibLoadFailed) { this.calibFailed = true; return; }
     const refreshed = this.refreshPreservedCalibration();
     // Never overwrite or discard an unresolved malformed calibration entry with provisional defaults before repair.
     if (this.preservedRawCalib?.has(session)) { this.calibFailed = true; return; }
     const old = m.get(session);
+    if (wasProvisional && liveSt?.calibProvisional) {
+      liveSt.calibProvisional = false;
+      if (old) {
+        if (liveSt.applied === null && old.applied) { liveSt.applied = old.applied; liveSt.refMissFor = old.applied; liveSt.refGen++; }
+        if (liveSt.scale === 1 && old.scale) liveSt.scale = old.scale;
+        if (!liveSt.hubName && old.hubName) liveSt.hubName = old.hubName;
+        if (!liveSt.usageSample && old.usage) liveSt.usageSample = { ...old.usage };
+      }
+    }
+    const effScale = wasProvisional && old ? old.scale : scale;
+    const effApplied = wasProvisional && old ? old.applied : applied;
+    const effUsage = wasProvisional && old ? (old.usage || usage) : usage;
     const keepHub = hubName !== undefined ? (typeof hubName === 'string' && VALID_HUB_NAME.test(hubName) ? hubName : null) : (old?.hubName ?? null);
-    m.set(session, { scale, applied, at, ...(usage ? { usage: { ...usage } } : {}), ...(keepHub ? { hubName: keepHub } : {}) });
+    m.set(session, { scale: effScale, applied: effApplied, at, ...(effUsage ? { usage: { ...effUsage } } : {}), ...(keepHub ? { hubName: keepHub } : {}) });
     this.calibDirty = true;
     // Hold whole-file replacement while preserved malformed entries could not be refreshed from disk; retain dirty updates for retry.
     if (!refreshed) { this.calibFailed = true; return; }
     // a failed write is tried again on the next answer
-    const urgent = (old?.applied ?? null) !== applied || (old?.hubName ?? null) !== keepHub || this.calibFailed;
+    const urgent = (old?.applied ?? null) !== effApplied || (old?.hubName ?? null) !== keepHub || this.calibFailed;
     if (!urgent && at - (this.calibWrittenAt ?? 0) < CALIBRATION_WRITE_MS) return;
     this.writeCalibration(at);
   }
@@ -3151,8 +3169,15 @@ export class Trigger {
     if (!this.store?.dir) return;
     for (const [k, v] of m) {
       if (at - v.at > CALIBRATION_KEEP_MS) {
-        // Never prune a dormant session that still has a PENDING_RECOVERY journal on disk or unresolved state.
-        if (this.store.unresolvedPending?.has(k) || fs.existsSync(this.store.pendingRecoveryFile(k))) continue;
+        // Never prune a dormant session unless PENDING_RECOVERY is positively proven absent via ENOENT.
+        if (this.store.unresolvedPending?.has(k)) continue;
+        let pendingAbsent = false;
+        try { fs.lstatSync(this.store.pendingRecoveryFile(k)); }
+        catch (pe) {
+          if (pe.code === 'ENOENT') pendingAbsent = true;
+          else this.log(`ALARM calibration: cannot stat pending recovery journal for dormant session ${k} (${pe.code || pe.message}); preserving calibration entry`);
+        }
+        if (!pendingAbsent) continue;
         m.delete(k);
       }
     }
@@ -4565,9 +4590,11 @@ export class Trigger {
       let activationErr = null;
       try {
         if (!isAnon && recoveryByKey?.size) {
-          ({ retired, failed, rollbackFailed, movedRecords } = this.store.supersedeRules(recoveryByKey, recoveryManifest?.plannedByKeySrc || null, { strictPlan: pendingTxWritten, plannedMoves: recoveryManifest?.tx?.moves || null }));
+          ({ retired, failed, rollbackFailed, movedRecords } = this.store.supersedeRules(recoveryByKey, recoveryManifest?.plannedByKeySrc || null, { strictPlan: pendingTxWritten, plannedMoves: recoveryManifest?.tx?.moves || null, allowActivePending: pendingTxWritten }));
         }
-        postMatch = this.store.matchAnyDetailed(M, session);
+        if (failed === 0 && rollbackFailed === 0) {
+          postMatch = this.store.matchAnyDetailed(M, session);
+        }
       } catch (e) {
         activationErr = e;
       }
@@ -4582,7 +4609,7 @@ export class Trigger {
           const rb = this.store.supersedeRules(
             new Map([[session, new Set([pubId])]]),
             candPlan,
-            { exactFiles: new Set([published._file]) },
+            { exactFiles: new Set([published._file]), allowActivePending: pendingTxWritten },
           );
           candRbFailed = rb.failed + rb.rollbackFailed + (rb.retired === 0 ? 1 : 0);
           if (candRbFailed > 0) this.store.cache.delete(session);
@@ -4602,9 +4629,17 @@ export class Trigger {
         state.nextTryAt = Date.now() + this.retryMs;
         return null;
       };
-      const usable = !activationErr && failed === 0 && rollbackFailed === 0 && !postMatch?.ambiguous && ruleIdOf(postMatch?.hit?.rule) === pubId;
+      const matchedBase = postMatch?.hit?.rule?.alignedFrom || postMatch?.hit?.rule || null;
+      const altSameId = !activationErr && this.store.rules(session, { reconcile: !pendingTxWritten })
+        .some((r) => r._file !== published._file && ruleId(r) === pubId);
+      const usable = !activationErr && failed === 0 && rollbackFailed === 0 && !postMatch?.ambiguous
+        && !altSameId
+        && postMatch?.hit?.session === session
+        && matchedBase?._file === published._file
+        && matchedBase?.summary === published.summary
+        && ruleIdOf(postMatch?.hit?.rule) === pubId;
       if (!usable) {
-        return rollbackActivation(activationErr ? `error=${activationErr.message}` : `failed=${failed}, rollbackFailed=${rollbackFailed}, ambiguous=${postMatch?.ambiguous}, matched=${postMatch?.hit?.rule ? ruleId(postMatch.hit.rule).slice(0, 12) : 'none'}`);
+        return rollbackActivation(activationErr ? `error=${activationErr.message}` : `failed=${failed}, rollbackFailed=${rollbackFailed}, ambiguous=${postMatch?.ambiguous}, altSameId=${altSameId}, matchedFile=${matchedBase?._file ? path.basename(matchedBase._file) : 'none'}`);
       }
       // Persist calibration BEFORE advancing live state so an uncommitted recovery can never acquire dependent successors.
       const prevCalib = this.calibration().has(session) ? { ...this.calibration().get(session) } : null;
