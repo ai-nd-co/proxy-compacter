@@ -2517,8 +2517,12 @@ test('R10-H1/H2 & R10-M1/M2: transient calibration read EIO preserves R2 on trus
   // Fresh Trigger handles unrelated session B while lstatSync on k2's PENDING_RECOVERY throws EACCES!
   const h2Boot = makeHarness(dir2, { hardCap: 9000 });
   const origLstat2 = fs.lstatSync;
+  let dormantStatErrHits = 0;
   fs.lstatSync = (p, ...rest) => {
-    if (p === pending2Path) throw Object.assign(new Error('transient EACCES'), { code: 'EACCES' });
+    if (p === pending2Path) {
+      dormantStatErrHits++;
+      throw Object.assign(new Error('transient EACCES'), { code: 'EACCES' });
+    }
     return origLstat2.call(fs, p, ...rest);
   };
   try {
@@ -2526,6 +2530,8 @@ test('R10-H1/H2 & R10-M1/M2: transient calibration read EIO preserves R2 on trus
   } finally {
     fs.lstatSync = origLstat2;
   }
+  assert.ok(dormantStatErrHits >= 1, 'R11-L1: dormant pruning actually invoked lstatSync and hit EACCES');
+  assert.ok(h2Boot.logs.some((l) => l.includes('cannot stat pending recovery journal for dormant session')), 'R11-L1: logged preservation alarm on metadata error');
   const calib2After = JSON.parse(fs.readFileSync(calib2Path, 'utf8'));
   assert.equal(calib2After[k2]?.applied, ruleIdOf(r2b), 'R10-H2: dormant committed pending entry NOT pruned on EACCES');
   // Once fault clears, replay recognizes committed candidate r2b and keeps it active!
@@ -2608,4 +2614,159 @@ test('R10-H1/H2 & R10-M1/M2: transient calibration read EIO preserves R2 on trus
   const mM2Reload = sM2Reload.matchAnyDetailed(a2.messages, aKey);
   assert.equal(mM2Reload.hit?.rule?._file, altPath2, 'R10-M2: fresh process match is deterministic on surviving altPath2');
   assert.equal(mM2Reload.hit?.rule?.summary, altObj2.summary);
+});
+
+test('R11-H1/H2 & R11-M1: warm-cache alt same-ID file & replaced cached canonical bytes rejected on disk; strict retirement catches missing or EIO-unreadable planned victim without quarantining .sigs; post-publish cache eviction does not self-reconcile live WAL', async () => {
+  // R11-H1 (part 1): Alternative same-ID file planted on disk WITHOUT invalidating cache is STILL caught by disk-verified activation!
+  const dir1 = tmp();
+  const h1 = makeHarness(dir1, { hardCap: 9000 });
+  const a1 = { tools: [{}], messages: claudeConv(20).messages };
+  const aKey = sessionKey(a1);
+  const ra1 = await h1.t.run(aKey, a1, 5e5, true);
+  h1.t.onUsage(aKey, { input_tokens: 4000 }, a1, 4000, ruleIdOf(ra1));
+  const a2 = { tools: [{}], messages: claudeConv(35, { editAt: ra1.keepHead + 3, editText: 'r11h1 warm cache' }).messages };
+  const dirProbe = tmp();
+  const hProbe = makeHarness(dirProbe, { hardCap: 9000 });
+  const rp1 = await hProbe.t.run(aKey, a1, 5e5, true);
+  hProbe.t.onUsage(aKey, { input_tokens: 4000 }, a1, 4000, ruleIdOf(rp1));
+  await hProbe.t.ensureUnder(aKey, a2);
+  const rp2 = await hProbe.t.ensureUnder(aKey, a2);
+  const altPath1 = path.join(dir1, 'store', aKey, '000999-warm-cache-alt.json');
+  const altObj1 = JSON.parse(fs.readFileSync(rp2._file, 'utf8'));
+  altObj1.summary = `${altObj1.header || ''}WARM-CACHE-CONFLICT`;
+  assert.equal(await h1.t.ensureUnder(aKey, a2), null);
+  // Plant altPath1 right BEFORE publish while LEAVING h1.store.cache WARM!
+  const origEnsure1 = h1.store.ensureRealDir.bind(h1.store);
+  h1.store.ensureRealDir = (...args) => {
+    const out = origEnsure1(...args);
+    if (!fs.existsSync(altPath1)) fs.writeFileSync(altPath1, JSON.stringify(altObj1));
+    return out;
+  };
+  const res1 = await h1.t.ensureUnder(aKey, a2);
+  h1.store.ensureRealDir = origEnsure1;
+  assert.equal(res1, null, 'R11-H1: warm-cache activation rejected conflicting alt file on disk');
+  assert.ok(fs.existsSync(altPath1), 'R11-H1: pre-existing alt file untouched');
+  assert.ok(!fs.existsSync(path.join(dir1, 'store', aKey, path.basename(rp2._file))), 'R11-H1: newly created canonical candidate rolled back');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir1, 'store', CALIBRATION_FILE), 'utf8'))[aKey]?.applied, ruleIdOf(ra1));
+
+  // R11-H1 (part 2): Reused already-cached canonical file whose persisted bytes on disk changed is rejected and cache invalidated!
+  const dir1b = tmp();
+  const h1b = makeHarness(dir1b, { hardCap: 9000 });
+  const rb1 = await h1b.t.run(aKey, a1, 5e5, true);
+  h1b.t.onUsage(aKey, { input_tokens: 4000 }, a1, 4000, ruleIdOf(rb1));
+  // Pre-seed the canonical file with matching recoveredFrom so publish reuses the cached object, then mutate its bytes on disk while cached!
+  const reusedCanon = path.join(dir1b, 'store', aKey, path.basename(rp2._file));
+  const reusedObj = JSON.parse(fs.readFileSync(rp2._file, 'utf8'));
+  reusedObj.made = { ...(reusedObj.made || {}), recoveredFrom: ruleIdOf(rb1) };
+  reusedObj.summary = `${reusedObj.header || ''}CACHED-GEN-V1`;
+  fs.writeFileSync(reusedCanon, JSON.stringify(reusedObj));
+  h1b.store.cache.delete(aKey);
+  h1b.store.rules(aKey); // warm cache with CACHED-GEN-V1!
+  // Now replace the canonical file on disk with different summary bytes (still same ruleId & recoveredFrom) WITHOUT invalidating cache!
+  const replacedObj = { ...reusedObj, summary: `${reusedObj.header || ''}REPLACED-DISK-GEN-V2` };
+  fs.writeFileSync(reusedCanon, JSON.stringify(replacedObj));
+  // Force ensureUnder to run recovery (temporarily match rb1 misses by removing reusedCanon from match? Wait: reusedCanon already matches a2 -> mutate disk during publish instead!).
+  fs.rmSync(reusedCanon);
+  h1b.store.cache.delete(aKey);
+  assert.equal(await h1b.t.ensureUnder(aKey, a2), null);
+  // Seed cache with V1 right before writePendingRecovery, while disk holds V2!
+  const origWritePending1b = h1b.store.writePendingRecovery.bind(h1b.store);
+  h1b.store.writePendingRecovery = (s, tx) => {
+    fs.writeFileSync(reusedCanon, JSON.stringify(reusedObj));
+    h1b.store.cache.delete(aKey);
+    h1b.store.rules(aKey); // warm cache with V1
+    fs.writeFileSync(reusedCanon, JSON.stringify(replacedObj)); // disk now has V2 while cache holds V1!
+    return origWritePending1b(s, tx);
+  };
+  const res1b = await h1b.t.ensureUnder(aKey, a2);
+  h1b.store.writePendingRecovery = origWritePending1b;
+  assert.equal(res1b, null, 'R11-H1: stale cached canonical candidate mismatching persisted disk bytes rejected');
+  assert.ok(!h1b.store.rules(aKey).some((r) => r.summary.includes('CACHED-GEN-V1')), 'R11-H1: stale cached V1 generation evicted');
+  assert.ok(h1b.store.rules(aKey).some((r) => r.summary.includes('REPLACED-DISK-GEN-V2')), 'R11-H1: cache refreshed to persisted V2 generation');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir1b, 'store', CALIBRATION_FILE), 'utf8'))[aKey]?.applied, ruleIdOf(rb1));
+
+  // R11-H2 (part 1 & part 2): Named-session cache eviction + (a) missing planned victim JSON, and (b) one-shot EIO on planned victim JSON!
+  for (const mode of ['missing', 'eio']) {
+    const dir2 = tmp();
+    const h2 = makeHarness(dir2, { hardCap: 9000 });
+    const c2 = claudeConv(20);
+    const k2 = sessionKey(c2);
+    const r2a = await h2.t.run(k2, c2, 5e5, true);
+    h2.store.addSig(r2a, `${'f'.repeat(32)}:${'6'.repeat(16)}`);
+    const origSigPath = r2a._sigFile;
+    assert.ok(fs.existsSync(origSigPath));
+    h2.t.onUsage(k2, { input_tokens: 4000 }, c2, 4000, ruleIdOf(r2a));
+    const c2Mut = claudeConv(35, { editAt: r2a.keepHead + 3, editText: `r11h2 ${mode}` });
+    assert.equal(await h2.t.ensureUnder(k2, c2Mut), null);
+    const origWritePending2 = h2.store.writePendingRecovery.bind(h2.store);
+    const origReadFile2 = fs.readFileSync;
+    let savedVictimBytes = null;
+    let failReadOnce = false;
+    h2.store.writePendingRecovery = (s, tx) => {
+      origWritePending2(s, tx);
+      // Evict cache after journal creation!
+      h2.store.cache.delete(k2);
+      if (mode === 'missing') {
+        savedVictimBytes = fs.readFileSync(r2a._file);
+        fs.rmSync(r2a._file);
+      } else {
+        failReadOnce = true;
+      }
+    };
+    fs.readFileSync = (p, ...rest) => {
+      if (failReadOnce && p === r2a._file) {
+        failReadOnce = false;
+        throw Object.assign(new Error('one-shot victim EIO'), { code: 'EIO' });
+      }
+      return origReadFile2.call(fs, p, ...rest);
+    };
+    let res2;
+    try {
+      res2 = await h2.t.ensureUnder(k2, c2Mut);
+    } finally {
+      fs.readFileSync = origReadFile2;
+      h2.store.writePendingRecovery = origWritePending2;
+    }
+    assert.equal(res2, null, `R11-H2 (${mode}): strict retirement refused activation when planned victim was not retired`);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir2, 'store', CALIBRATION_FILE), 'utf8'))[k2]?.applied, ruleIdOf(r2a), `R11-H2 (${mode}): calibration retained A`);
+    if (mode === 'eio') {
+      assert.ok(fs.existsSync(r2a._file), 'R11-H2 (eio): victim JSON was NOT quarantined on transient read error');
+      assert.ok(fs.existsSync(origSigPath), 'R11-H2 (eio): victim .sigs journal was NOT quarantined on transient read error');
+      const keys = h2.store.summaryThinkingKeys(k2);
+      assert.ok(keys && keys.has('f'.repeat(32)), 'R11-H2 (eio): victim signatures remain recoverable');
+    } else {
+      // Restore missing JSON to prove sigs were never destroyed and store remains clean.
+      fs.writeFileSync(r2a._file, savedVictimBytes);
+      assert.ok(fs.existsSync(origSigPath), 'R11-H2 (missing): victim .sigs journal preserved');
+    }
+  }
+
+  // R11-M1: Cache eviction AFTER publish and BEFORE post-publication matchAnyDetailed MUST NOT self-reconcile live WAL!
+  const dir3 = tmp();
+  const h3 = makeHarness(dir3, { hardCap: 9000 });
+  const r3a = await h3.t.run(aKey, a1, 5e5, true);
+  h3.t.onUsage(aKey, { input_tokens: 4000 }, a1, 4000, ruleIdOf(r3a));
+  const a3 = { tools: [{}], messages: claudeConv(35, { editAt: r3a.keepHead + 3, editText: 'r11m1 post-publish evict' }).messages };
+  assert.equal(await h3.t.ensureUnder(aKey, a3), null);
+  const origMatch3 = h3.store.matchAnyDetailed.bind(h3.store);
+  let evictedBeforePostMatch = false;
+  let walPresentDuringPostMatch = false;
+  h3.store.matchAnyDetailed = (msgs, sess) => {
+    const isPostPublish = !evictedBeforePostMatch && fs.existsSync(h3.store.pendingRecoveryFile(aKey));
+    if (isPostPublish) {
+      h3.store.cache.delete(aKey);
+      evictedBeforePostMatch = true;
+    }
+    const res = origMatch3(msgs, sess);
+    if (isPostPublish) {
+      walPresentDuringPostMatch = fs.existsSync(h3.store.pendingRecoveryFile(aKey));
+    }
+    return res;
+  };
+  const r3b = await h3.t.ensureUnder(aKey, a3);
+  h3.store.matchAnyDetailed = origMatch3;
+  assert.equal(evictedBeforePostMatch, true, 'R11-M1: cache actually evicted immediately before post-publish match');
+  assert.equal(walPresentDuringPostMatch, true, 'R11-M1: post-publish matchAnyDetailed did NOT self-reconcile or clear live PENDING_RECOVERY');
+  assert.ok(r3b, 'R11-M1: recovery completed cleanly after post-publish cache eviction');
+  assert.equal(h3.store.activePendingTx.size, 0, 'R11-M1: activePendingTx cleaned up in finally');
 });

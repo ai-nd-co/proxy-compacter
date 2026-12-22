@@ -515,9 +515,12 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    when a transient read error recovers during a save, or pruning dormant pending sessions unless `PENDING_RECOVERY` is
    positively proven absent via `ENOENT`, and holding provisional applied-rule transitions and compaction until
    whole-file or per-session repair rehydrates authoritative state) runs before committing live `applied` state;
-   live transaction publication and retirement load rules without self-reconciling the active `PENDING_RECOVERY`
-   journal on a cache miss, and post-publish activation verifies that the winning match resolves to the exact newly
-   published canonical file and summary generation with no conflicting same-ID alternative file in the directory; if
+   live transaction publication, retirement, post-publish matching, and rollback run under transaction-scoped ownership
+   (`activePendingTx`, avoiding self-reconciliation and corrupt-rule quarantine on cache misses or transient read errors
+   while the transaction owns `PENDING_RECOVERY`), strict retirement enforces complete planned-move accounting so a
+   missing or transiently unreadable planned victim can never be silently skipped, and post-publish activation verifies
+   directly against disk (independent of warm cache) that the canonical candidate matches its manifest SHA-256 and
+   in-memory generation with no conflicting same-ID alternative `.json` file in the directory; if
    preflight, manifest planning, publication (retaining `PENDING_RECOVERY` and marking the session unresolved after a
    thrown journaled publication unless genuine `ENOENT` proves the newly created candidate is absent), retirement
    (propagating any failed hard-link cleanup as incomplete rollback with cache invalidation), post-publish matching, or
