@@ -1245,8 +1245,8 @@ function hasInPlaceContinuity(messages, ref, n = 3) {
     || (Array.isArray(ref.attachments) && ref.attachments.length > 0)
     || Number(ref._attachmentCount) > 0
   );
-  if (isUnbackfilledGeminiMedia && asstTotal >= 3 && asstSame >= Math.ceil(asstTotal * 0.85)
-    && same >= Math.max(3, Math.floor(spanLen * 0.45))) {
+  if (isUnbackfilledGeminiMedia && asstTotal >= 2 && asstSame >= Math.ceil(asstTotal * 0.85)
+    && same >= Math.max(3, Math.ceil(spanLen * 0.45))) {
     return true;
   }
   return false;
@@ -1512,6 +1512,11 @@ const compareRuleRank = (a, b) => (b.prefixLen - a.prefixLen)
   || ((Date.parse(b.made?.at || '') || 0) - (Date.parse(a.made?.at || '') || 0))
   || (a._file < b._file ? 1 : a._file > b._file ? -1 : 0);
 
+const serializeRuleForDisk = (rule) => {
+  const { _file, _sigFile, _sigs, _journalBroken, _dehydrated, _attachmentCount, resume: _resume, resume2: _resume2, ...persist } = rule;
+  return JSON.stringify(persist);
+};
+
 export class RuleStore {
   constructor(dir, log = console.error, { keepHydrated = KEEP_HYDRATED_RULES, dehydrateBytes = DEHYDRATE_ATTACHMENTS_BYTES } = {}) {
     if (!dir) throw new Error('RuleStore needs a directory (STORE_DIR)');
@@ -1648,12 +1653,16 @@ export class RuleStore {
   // filesystem/calibration error.
   pendingRecoveryFile(session) { return path.join(this.dir, session, 'PENDING_RECOVERY'); }
   isAllowedVictimKey(session, key) {
-    if (typeof session !== 'string' || typeof key !== 'string' || !key) return false;
+    if (typeof session !== 'string' || typeof key !== 'string' || !session || !key) return false;
+    if (session.includes('/') || session.includes('\\') || session === '.' || session === '..') return false;
     if (key.includes('/') || key.includes('\\') || key === '.' || key === '..') return false;
+    const isAnon = (s) => (/^gemini-/i.test(s) ? isAnonymousGeminiSession(s) : s.startsWith('default-'));
+    if (isAnon(session) || isAnon(key)) return false;
     if (key === session) return true;
-    const m = /^gemini-(ccpa|direct)-([0-9a-f]{8})-(.+)-[0-9a-f]{10}$/i.exec(session);
+    const re = /^gemini-(ccpa|direct)-([0-9a-f]{8}|noproj|nocred)-(.+)-[0-9a-f]{10}$/i;
+    const m = re.exec(session);
     if (!m) return false;
-    const km = /^gemini-(ccpa|direct)-([0-9a-f]{8})-(.+)-[0-9a-f]{10}$/i.exec(key);
+    const km = re.exec(key);
     return Boolean(km && km[1].toLowerCase() === m[1].toLowerCase() && km[2].toLowerCase() === m[2].toLowerCase() && km[3] === m[3]);
   }
   ensureRealDir(dirPath, createIfMissing = false) {
@@ -1676,10 +1685,12 @@ export class RuleStore {
       return { ok: false, error: `cannot access ${dirPath} (${e.code || e.message})` };
     }
   }
-  fileSha256(filePath) {
+  fileDigest(filePath) {
     if (!fs.lstatSync(filePath).isFile()) throw Object.assign(new Error('not a regular file'), { code: 'EINVAL' });
-    return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+    const buf = fs.readFileSync(filePath);
+    return { size: buf.length, sha256: crypto.createHash('sha256').update(buf).digest('hex') };
   }
+  fileSha256(filePath) { return this.fileDigest(filePath).sha256; }
   moveExclusive(src, dstDir, dstName) {
     if (!fs.lstatSync(src).isFile()) throw Object.assign(new Error('not a regular file'), { code: 'EINVAL' });
     const dst = path.join(dstDir, dstName);
@@ -1706,7 +1717,7 @@ export class RuleStore {
       throw e;
     }
   }
-  planSupersedeManifest(session, byKey, candidateFile, candidateId, candidateExisted, refId, allowedKeys) {
+  planSupersedeManifest(session, byKey, candidateFile, candidateId, candidateSha256, candidateExisted, refId, allowedKeys) {
     const txId = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
     const sessSupDir = path.join(this.dir, session, 'superseded');
     const pathExists = (p) => { try { fs.lstatSync(p); return true; } catch (e) { return e.code !== 'ENOENT'; } };
@@ -1720,7 +1731,10 @@ export class RuleStore {
     const reserved = new Set([`${session}:${candidateSupFile}`]);
     if (byKey instanceof Map) {
       for (const [k, ruleIds] of byKey) {
-        if (!allowedKeys.has(k) || !this.isAllowedVictimKey(session, k) || !(ruleIds instanceof Set) || !ruleIds.size) continue;
+        if (!(ruleIds instanceof Set) || !ruleIds.size) continue;
+        if (!allowedKeys.has(k) || !this.isAllowedVictimKey(session, k)) {
+          throw new Error(`victim key ${k} is not authorized for ${session}`);
+        }
         const d = path.join(this.dir, k);
         const supDir = path.join(d, 'superseded');
         const list = this.rules(k);
@@ -1751,8 +1765,9 @@ export class RuleStore {
           if (!dstJsonName) throw new Error(`could not reserve collision-free superseded stem for ${f}`);
           for (const x of sigEntries) {
             const dstName = `${dstJsonName}${x.slice(f.length)}`;
+            const dg = this.fileDigest(path.join(d, x));
             kMap.set(x, dstName);
-            moves.push({ key: k, kind: 'sig', srcName: x, dstName, sha256: this.fileSha256(path.join(d, x)) });
+            moves.push({ key: k, kind: 'sig', srcName: x, dstName, sha256: dg.sha256, size: dg.size });
           }
           kMap.set(f, dstJsonName);
           moves.push({ key: k, kind: 'json', srcName: f, dstName: dstJsonName, sha256: this.fileSha256(path.join(d, f)) });
@@ -1771,6 +1786,7 @@ export class RuleStore {
       allowedKeys: [...allowedKeys].filter((k) => this.isAllowedVictimKey(session, k)),
       refId,
       candidateId,
+      candidateSha256,
       candidateFile,
       candidateExisted: Boolean(candidateExisted),
       candidateSupFile,
@@ -1816,21 +1832,51 @@ export class RuleStore {
     const safeName = (x) => typeof x === 'string' && x.length > 0 && !x.includes('/') && !x.includes('\\') && x !== '.' && x !== '..';
     const isHex64 = (x) => typeof x === 'string' && /^[0-9a-f]{64}$/.test(x);
     const validKind = (k) => k === 'json' || k === 'sidecar' || k === 'sig';
-    const validSchema = raw && raw.v === 2 && typeof raw.txId === 'string' && raw.txId.length > 0
-      && raw.session === session && isHex64(raw.candidateId) && isHex64(raw.refId)
-      && safeName(raw.candidateFile) && raw.candidateFile.endsWith('.json')
-      && safeName(raw.candidateSupFile) && raw.candidateSupFile.endsWith('.json')
-      && typeof raw.candidateExisted === 'boolean'
-      && Array.isArray(raw.allowedKeys) && raw.allowedKeys.every((k) => this.isAllowedVictimKey(session, k))
-      && Array.isArray(raw.moves)
-      && raw.moves.every((m) => m && typeof m === 'object' && raw.allowedKeys.includes(m.key)
-        && validKind(m.kind) && safeName(m.srcName) && safeName(m.dstName) && isHex64(m.sha256));
-    if (!validSchema) {
+    const validateManifest = () => {
+      if (!raw || raw.v !== 2 || typeof raw.txId !== 'string' || !raw.txId.length) return false;
+      if (raw.session !== session || !this.isAllowedVictimKey(session, session)) return false;
+      if (!isHex64(raw.candidateId) || !isHex64(raw.candidateSha256) || !isHex64(raw.refId)) return false;
+      if (!safeName(raw.candidateFile) || !new RegExp(`^\\d{6}-${raw.candidateId.slice(0, 16)}\\.json$`).test(raw.candidateFile)) return false;
+      if (!safeName(raw.candidateSupFile) || !raw.candidateSupFile.endsWith('.json')) return false;
+      if (typeof raw.candidateExisted !== 'boolean') return false;
+      if (!Array.isArray(raw.allowedKeys) || !raw.allowedKeys.includes(session)
+        || !raw.allowedKeys.every((k) => this.isAllowedVictimKey(session, k))) return false;
+      if (!Array.isArray(raw.moves)) return false;
+      const seenSrc = new Set(), seenDst = new Set(), jsonStems = new Map();
+      for (const m of raw.moves) {
+        if (!m || typeof m !== 'object' || !raw.allowedKeys.includes(m.key) || !validKind(m.kind)) return false;
+        if (!safeName(m.srcName) || !safeName(m.dstName) || !isHex64(m.sha256)) return false;
+        const sk = `${m.key}:${m.srcName}`, dk = `${m.key}:${m.dstName}`;
+        if (seenSrc.has(sk) || seenDst.has(dk)) return false;
+        seenSrc.add(sk); seenDst.add(dk);
+        if (m.kind === 'json') {
+          if (!m.srcName.endsWith('.json') || !m.dstName.endsWith('.json')) return false;
+          jsonStems.set(sk, m.dstName);
+        } else if (m.kind === 'sig') {
+          if (!Number.isInteger(m.size) || m.size < 0) return false;
+        }
+      }
+      for (const m of raw.moves) {
+        if (m.kind === 'sidecar') {
+          const sm = /^(.+\.json)(\.(?:resume|resume2|media-omit))$/.exec(m.srcName);
+          if (!sm) return false;
+          const dstStem = jsonStems.get(`${m.key}:${sm[1]}`);
+          if (!dstStem || m.dstName !== `${dstStem}${sm[2]}`) return false;
+        } else if (m.kind === 'sig') {
+          const sm = /^(.+\.json)(\.[^/\\]+\.sigs)$/.exec(m.srcName);
+          if (!sm) return false;
+          const dstStem = jsonStems.get(`${m.key}:${sm[1]}`);
+          if (!dstStem || m.dstName !== `${dstStem}${sm[2]}`) return false;
+        }
+      }
+      return true;
+    };
+    if (!validateManifest()) {
       this.log(`ALARM rule store: ${session}: malformed PENDING_RECOVERY; holding fail-closed`);
       this.unresolvedPending.add(session);
       return false;
     }
-    // Distinguish missing calibration (uncommitted) from unreadable/corrupt calibration (fail-closed!).
+    // Distinguish missing calibration (uncommitted) from unreadable/corrupt calibration or invalid session entry (fail-closed!).
     let committed = false;
     const calibPath = path.join(this.dir, CALIBRATION_FILE);
     try {
@@ -1842,7 +1888,12 @@ export class RuleStore {
       }
       const calib = JSON.parse(fs.readFileSync(calibPath, 'utf8'));
       if (!calib || typeof calib !== 'object' || Array.isArray(calib)) throw new Error('invalid calibration object');
-      committed = calib[session]?.applied === raw.candidateId;
+      if (Object.prototype.hasOwnProperty.call(calib, session)) {
+        const entry = calib[session];
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error('invalid calibration session entry');
+        if (entry.applied !== undefined && entry.applied !== null && !isHex64(entry.applied)) throw new Error('invalid calibration applied field');
+        committed = entry.applied === raw.candidateId;
+      }
     } catch (e) {
       if (e.code !== 'ENOENT') {
         this.log(`ALARM rule store: ${session}: unreadable calibration during PENDING_RECOVERY (${e.code || e.message}); holding fail-closed`);
@@ -1873,15 +1924,50 @@ export class RuleStore {
       try {
         const st = fs.lstatSync(p);
         if (!st.isFile()) return { error: 'not a regular file' };
-        const sha = crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
-        return { exists: true, sha256: sha, dev: st.dev, ino: st.ino };
+        const buf = fs.readFileSync(p);
+        const sha = crypto.createHash('sha256').update(buf).digest('hex');
+        return { exists: true, buf, size: buf.length, sha256: sha, dev: st.dev, ino: st.ino };
       } catch (e) {
         if (e.code === 'ENOENT') return { exists: false };
         return { error: e.code || e.message };
       }
     };
+    const sigMatchesMove = (st, filePath, m) => {
+      if (!st.exists || st.size < m.size) return false;
+      const prefixSha = crypto.createHash('sha256').update(st.buf.subarray(0, m.size)).digest('hex');
+      if (prefixSha !== m.sha256) return false;
+      if (st.size > m.size) {
+        const { broken } = readJournal(filePath);
+        if (broken) return false;
+      }
+      return true;
+    };
+    const fileMatchesMove = (st, filePath, m) => (m.kind === 'sig' ? sigMatchesMove(st, filePath, m) : (st.exists && st.sha256 === m.sha256));
+    const verifyCandidateFile = (candPath) => {
+      const cSt = fileState(candPath);
+      if (cSt.error || !cSt.exists) return { ok: false, exists: Boolean(cSt.exists), error: cSt.error || 'missing' };
+      if (cSt.sha256 !== raw.candidateSha256) return { ok: false, exists: true, error: 'digest mismatch' };
+      try {
+        const parsed = JSON.parse(cSt.buf.toString('utf8'));
+        if (!validRule(parsed) || ruleId(parsed) !== raw.candidateId || parsed.made?.recoveredFrom !== raw.refId) {
+          return { ok: false, exists: true, error: 'schema or identity mismatch' };
+        }
+        return { ok: true, exists: true, st: cSt };
+      } catch (e) {
+        return { ok: false, exists: true, error: e.message };
+      }
+    };
     let ok = true;
+    const sessDir = path.join(this.dir, session);
+    const sessSupDir = path.join(sessDir, 'superseded');
     if (committed) {
+      // Verify the committed candidate itself exists, parses, and matches the planned generation before retiring victims!
+      const candCheck = verifyCandidateFile(path.join(sessDir, raw.candidateFile));
+      if (!candCheck.ok) {
+        this.log(`ALARM rule store: ${session}: PENDING_RECOVERY committed candidate verification failed (${candCheck.error}); holding fail-closed`);
+        this.unresolvedPending.add(session);
+        return false;
+      }
       for (const m of raw.moves) {
         const kd = path.join(this.dir, m.key);
         const supDir = path.join(kd, 'superseded');
@@ -1893,18 +1979,19 @@ export class RuleStore {
           this.log(`ALARM rule store: ${session}: PENDING_RECOVERY stat/read failed for ${m.srcName} (${sSt.error || dSt.error})`);
           ok = false; continue;
         }
-        const dstMatches = dSt.exists && (m.kind === 'sig' || dSt.sha256 === m.sha256);
+        const srcMatches = fileMatchesMove(sSt, src, m);
+        const dstMatches = fileMatchesMove(dSt, dst, m);
         if (sSt.exists) {
-          if (m.kind !== 'sig' && sSt.sha256 !== m.sha256) {
+          if (!srcMatches) {
             // A different generation sits at active path; only OK if our planned victim already reached dst.
             if (!dstMatches) {
               this.log(`ALARM rule store: ${session}: PENDING_RECOVERY committed mismatch at ${src}`);
               ok = false;
             }
           } else if (dstMatches) {
-            // Crash between linkSync(src, dst) and unlinkSync(src): safe to remove duplicate src link.
+            // Crash between linkSync(src, dst) and unlinkSync(src): safe to remove duplicate src link only if content/inode verified.
             if (m.kind === 'sig' && (sSt.dev !== dSt.dev || sSt.ino !== dSt.ino) && sSt.sha256 !== dSt.sha256) {
-              this.log(`ALARM rule store: ${session}: PENDING_RECOVERY sig collision between ${src} and ${dst}`);
+              this.log(`ALARM rule store: ${session}: PENDING_RECOVERY sig divergence between ${src} and ${dst}`);
               ok = false;
             } else {
               try { fs.unlinkSync(src); } catch (e) {
@@ -1922,7 +2009,7 @@ export class RuleStore {
             ok = false;
           }
         } else if (!dstMatches) {
-          this.log(`ALARM rule store: ${session}: PENDING_RECOVERY committed victim missing from ${dst}`);
+          this.log(`ALARM rule store: ${session}: PENDING_RECOVERY committed victim missing or mismatched at ${dst}`);
           ok = false;
         }
       }
@@ -1940,42 +2027,33 @@ export class RuleStore {
       return true;
     }
     // Uncommitted crash: move newly published uncommitted candidate aside and restore every planned victim file-by-file.
-    const sessDir = path.join(this.dir, session);
-    const sessSupDir = path.join(sessDir, 'superseded');
     if (!raw.candidateExisted) {
       const candSrc = path.join(sessDir, raw.candidateFile);
-      const cSt = fileState(candSrc);
-      if (cSt.error) {
-        this.log(`ALARM rule store: ${session}: PENDING_RECOVERY unreadable candidate ${candSrc} (${cSt.error})`);
+      const candCheck = verifyCandidateFile(candSrc);
+      if (candCheck.exists && !candCheck.ok) {
+        this.log(`ALARM rule store: ${session}: PENDING_RECOVERY unexpected candidate on disk at ${candSrc} (${candCheck.error}); holding fail-closed`);
         ok = false;
-      } else if (cSt.exists) {
-        let parsed = null;
-        try { parsed = JSON.parse(fs.readFileSync(candSrc, 'utf8')); } catch (e) {
-          this.log(`ALARM rule store: ${session}: PENDING_RECOVERY corrupt candidate ${candSrc} (${e.message})`);
-          ok = false;
-        }
-        if (parsed && validRule(parsed) && ruleId(parsed) === raw.candidateId && parsed.made?.recoveredFrom === raw.refId) {
-          let entries = [];
-          try { entries = fs.readdirSync(sessDir); } catch (e) { ok = false; }
-          const candSidecars = entries.filter((x) => x === `${raw.candidateFile}.resume` || x === `${raw.candidateFile}.resume2` || x === `${raw.candidateFile}.media-omit` || (x.startsWith(`${raw.candidateFile}.`) && x.endsWith('.sigs')));
-          const moveCandFile = (srcName, dstName) => {
-            const s = path.join(sessDir, srcName);
-            const t = path.join(sessSupDir, dstName);
-            const ss = fileState(s), ts = fileState(t);
-            if (ss.error || ts.error) { ok = false; return; }
-            if (!ss.exists) return;
-            if (ts.exists && ss.sha256 === ts.sha256) {
-              try { fs.unlinkSync(s); } catch { ok = false; }
-              return;
-            }
-            try { this.moveExclusive(s, sessSupDir, dstName); } catch (e) {
-              this.log(`ALARM rule store: ${session}: PENDING_RECOVERY candidate move failed ${s} -> ${t} (${e.code || e.message})`);
-              ok = false;
-            }
-          };
-          moveCandFile(raw.candidateFile, raw.candidateSupFile);
-          for (const x of candSidecars) moveCandFile(x, `${raw.candidateSupFile}${x.slice(raw.candidateFile.length)}`);
-        }
+      } else if (candCheck.ok) {
+        let entries = [];
+        try { entries = fs.readdirSync(sessDir); } catch { ok = false; }
+        const candSidecars = entries.filter((x) => x === `${raw.candidateFile}.resume` || x === `${raw.candidateFile}.resume2` || x === `${raw.candidateFile}.media-omit` || (x.startsWith(`${raw.candidateFile}.`) && x.endsWith('.sigs')));
+        const moveCandFile = (srcName, dstName) => {
+          const s = path.join(sessDir, srcName);
+          const t = path.join(sessSupDir, dstName);
+          const ss = fileState(s), ts = fileState(t);
+          if (ss.error || ts.error) { ok = false; return; }
+          if (!ss.exists) return;
+          if (ts.exists && ss.sha256 === ts.sha256) {
+            try { fs.unlinkSync(s); } catch { ok = false; }
+            return;
+          }
+          try { this.moveExclusive(s, sessSupDir, dstName); } catch (e) {
+            this.log(`ALARM rule store: ${session}: PENDING_RECOVERY candidate move failed ${s} -> ${t} (${e.code || e.message})`);
+            ok = false;
+          }
+        };
+        moveCandFile(raw.candidateFile, raw.candidateSupFile);
+        for (const x of candSidecars) moveCandFile(x, `${raw.candidateSupFile}${x.slice(raw.candidateFile.length)}`);
       }
     }
     for (const m of raw.moves) {
@@ -1989,8 +2067,10 @@ export class RuleStore {
         this.log(`ALARM rule store: ${session}: PENDING_RECOVERY stat/read failed for ${m.srcName} (${sSt.error || dSt.error})`);
         ok = false; continue;
       }
+      const srcMatches = fileMatchesMove(sSt, src, m);
+      const dstMatches = fileMatchesMove(dSt, dst, m);
       if (sSt.exists) {
-        if (m.kind !== 'sig' && sSt.sha256 !== m.sha256) {
+        if (!srcMatches) {
           this.log(`ALARM rule store: ${session}: PENDING_RECOVERY active file digest mismatch at ${src}`);
           ok = false;
         } else if (dSt.exists && sSt.dev === dSt.dev && sSt.ino === dSt.ino) {
@@ -1999,7 +2079,7 @@ export class RuleStore {
             ok = false;
           }
         }
-      } else if (dSt.exists && (m.kind === 'sig' || dSt.sha256 === m.sha256)) {
+      } else if (dstMatches) {
         try { this.moveExclusive(dst, kd, m.srcName); } catch (e) {
           this.log(`ALARM rule store: ${session}: PENDING_RECOVERY restore failed ${dst} -> ${src} (${e.code || e.message})`);
           ok = false;
@@ -2024,30 +2104,37 @@ export class RuleStore {
   }
   // Publish a new rule. Rules are identified by prefix length AND hash; a published rule is immutable, so an
   // existing rule with the same identity wins.
-  publish(session, rule) {
-    if (this.unresolvedPending.has(session)) {
+  publish(session, rule, { allowActivePending = false } = {}) {
+    if ((!allowActivePending && !this.reconcilePendingRecovery(session)) || this.unresolvedPending.has(session)) {
       this.log(`ALARM rule store: ${session}: refusing publication while PENDING_RECOVERY is unresolved`);
       return null;
     }
     const d = path.join(this.dir, session);
     fs.mkdirSync(d, { recursive: true, mode: 0o700 });
     const file = path.join(d, `${String(rule.prefixLen).padStart(6, '0')}-${ruleId(rule).slice(0, 16)}.json`);
-    const existing = this.rules(session).find((r) => r._file === file);
+    const current = allowActivePending && this.cache.has(session) ? this.cache.get(session) : this.rules(session);
+    if (this.unresolvedPending.has(session)) {
+      this.log(`ALARM rule store: ${session}: refusing publication while PENDING_RECOVERY is unresolved`);
+      return null;
+    }
+    const existing = current.find((r) => r._file === file);
     if (existing) return this.hydrate(existing, session);
     if (fs.existsSync(file)) {
+      if (allowActivePending) return null;
       this.cache.delete(session);
-      const loaded = this.rules(session).find((r) => r._file === file) || null;
+      const reloaded = this.rules(session);
+      if (this.unresolvedPending.has(session)) return null;
+      const loaded = reloaded.find((r) => r._file === file) || null;
       return loaded ? this.hydrate(loaded, session) : null;
     }
-    const { _file, _sigFile, _sigs, _journalBroken, _dehydrated, _attachmentCount, resume: _resume, resume2: _resume2, ...persist } = rule;
     // Durable marker: this conversation has been substituted at least once (see everSubstituted).
     fs.writeFileSync(path.join(d, 'SUBSTITUTED'), '', { mode: 0o600 });
-    writeFileAtomic(file, JSON.stringify(persist));
+    writeFileAtomic(file, serializeRuleForDisk(rule));
     rule._file = file; rule._sigs = new Set(); rule._journalBroken = false;
     setHidden(rule, '_sigFile', sigFileFor(file, rule));
     setHidden(rule, '_dehydrated', false);
     delete rule._attachmentCount;
-    this.cache.set(session, [...this.rules(session), rule]);
+    this.cache.set(session, [...current, rule]);
     this.dehydrateSession(session, rule);
     return rule;
   }
@@ -2409,9 +2496,9 @@ export class RuleStore {
   // without deleting or overwriting anything. Preserves `.json` and `.sigs` extensions on collision renames. Rolls back
   // any partial file moves for a victim on error, redirects in-flight `r._sigFile` references into `superseded/`, and
   // returns `{ retired, failed, movedRecords }` so callers can restore the full prior active set if activation fails.
-  supersedeRules(byKey, plannedByKeySrc = null) {
-    if (!(byKey instanceof Map) || !byKey.size) return { retired: 0, failed: 0, movedRecords: [] };
-    let retired = 0, failed = 0;
+  supersedeRules(byKey, plannedByKeySrc = null, { strictPlan = false } = {}) {
+    if (!(byKey instanceof Map) || !byKey.size) return { retired: 0, failed: 0, rollbackFailed: 0, movedRecords: [] };
+    let retired = 0, failed = 0, rollbackFailed = 0;
     const movedRecords = [];
     const pickDstName = (name, attempt) => {
       if (attempt === 0) return name;
@@ -2482,9 +2569,10 @@ export class RuleStore {
         const fileMoves = [];
         let movedSigDst = null;
         try {
-          const fallbackStem = kPlan?.has(f) ? null : pickUniqueStem(supDir, f, sidecars, sigEntries);
+          const fallbackStem = strictPlan || kPlan?.has(f) ? null : pickUniqueStem(supDir, f, sidecars, sigEntries);
           const dstFor = (x) => {
             if (kPlan?.has(x)) return kPlan.get(x);
+            if (strictPlan) throw new Error(`unplanned file ${x} missing from PENDING_RECOVERY manifest`);
             const base = kPlan?.get(f) || fallbackStem;
             return x === f ? base : `${base}${x.slice(f.length)}`;
           };
@@ -2508,7 +2596,7 @@ export class RuleStore {
           retired++;
         } catch (e) {
           const rbFailed = rollbackMoves(fileMoves);
-          if (rbFailed > 0) cacheDirty = true;
+          if (rbFailed > 0) { cacheDirty = true; rollbackFailed += rbFailed; }
           setHidden(r, '_sigFile', origSigFile);
           if (sigEntries.length) r._journalBroken = true;
           this.log(`ALARM rule store: failed to supersede ${r._file} (${e.code || e.message}); ${rbFailed ? 'partial rollback — invalidating cache' : 'rolled back and kept active'}`);
@@ -2518,7 +2606,7 @@ export class RuleStore {
       if (cacheDirty) this.cache.delete(k);
       else if (moved.size) this.cache.set(k, list.filter((r) => !moved.has(r)));
     }
-    return { retired, failed, movedRecords };
+    return { retired, failed, rollbackFailed, movedRecords };
   }
   // Restore rules retired by `supersedeRules` back to their exact original paths and active cache (used when recovery
   // activation fails after partial or complete retirement). Invalidates cache on any restore failure so memory never
@@ -2867,9 +2955,9 @@ export class Trigger {
   // --- calibration and applied rule across restarts (CALIBRATION_FILE) ---
   calibrationFile() { return path.join(this.store.dir, CALIBRATION_FILE); }
   calibration() {
-    if (this.calib) return this.calib;
-    this.calib = new Map();
-    if (!this.store?.dir) return this.calib;
+    if (this.calib && !this.calibLoadFailed) return this.calib;
+    const loaded = new Map();
+    if (!this.store?.dir) { this.calib = loaded; this.calibLoadFailed = false; return this.calib; }
     const file = this.calibrationFile();
     try {
       const o = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -2882,17 +2970,29 @@ export class Trigger {
         const u = v.usage, rule = u?.appliedHash;
         const usage = u && typeof u === 'object' && Number.isFinite(u.total) && u.total > 0 && Number.isFinite(u.at) && u.at > 0
           && (rule === null || (typeof rule === 'string' && /^[0-9a-f]{64}$/.test(rule))) ? { at: u.at, total: u.total, appliedHash: rule } : null;
-        this.calib.set(k, { scale, applied, at: Number.isFinite(v.at) ? v.at : 0, ...(usage ? { usage } : {}), ...(hubName ? { hubName } : {}) });
+        loaded.set(k, { scale, applied, at: Number.isFinite(v.at) ? v.at : 0, ...(usage ? { usage } : {}), ...(hubName ? { hubName } : {}) });
       }
+      this.calib = loaded;
+      this.calibLoadFailed = false;
     } catch (e) {
-      if (e.code !== 'ENOENT') this.log(`ALARM calibration: ${file} unreadable (${e.message}); estimates start unscaled and no applied rule is known`);
+      if (e.code === 'ENOENT') {
+        this.calib = loaded;
+        this.calibLoadFailed = false;
+      } else {
+        if (!this.calibLoadFailed) this.log(`ALARM calibration: ${file} unreadable (${e.message}); estimates start unscaled and writes are held until repaired`);
+        this.calibLoadFailed = true;
+        this.calib = this.calib || loaded;
+      }
     }
     return this.calib;
   }
   // Records a conversation's calibration, applied rule and (`usage`, optional) last real context; written at once when
   // the applied rule or trusted hub identity changed, otherwise at most once a minute (flush() writes what is still pending at a stop).
   saveCalibration(session, { scale, applied, usage = null, hubName = undefined }, at = Date.now()) {
-    const m = this.calibration(), old = m.get(session);
+    if (this.store?.unresolvedPending?.has(session)) return;
+    const m = this.calibration();
+    if (this.calibLoadFailed) { this.calibFailed = true; return; }
+    const old = m.get(session);
     const keepHub = hubName !== undefined ? (typeof hubName === 'string' && VALID_HUB_NAME.test(hubName) ? hubName : null) : (old?.hubName ?? null);
     m.set(session, { scale, applied, at, ...(usage ? { usage: { ...usage } } : {}), ...(keepHub ? { hubName: keepHub } : {}) });
     this.calibDirty = true;
@@ -2903,6 +3003,7 @@ export class Trigger {
   }
   writeCalibration(at = Date.now()) {
     const m = this.calibration();
+    if (this.calibLoadFailed) { this.calibFailed = true; return; }
     this.calibWrittenAt = at;
     if (!this.store?.dir) return;
     for (const [k, v] of m) if (at - v.at > CALIBRATION_KEEP_MS) m.delete(k);
@@ -2944,6 +3045,8 @@ export class Trigger {
   // Observe requests in arrival order. The proxy supplies the body again with its usage, so keep only digests.
   onRequest(session, body, rememberBody = true) {
     const at = Date.now();
+    // Reconcile any pending recovery BEFORE Trigger initialization can inspect or persist calibration.
+    if (this.store && !this.store.cache.has(session)) this.store.reconcilePendingRecovery(session);
     const s = this.st(session);
     s.lastReqSeq = ++this._reqSeq;
     if (rememberBody) s.lastBody = body;
@@ -4147,6 +4250,7 @@ export class Trigger {
     }
     if (graft) rule.made.graft = { from: graft.file, parts: graft.parts };
     const candidateId = ruleId(rule);
+    const candidateSha256 = crypto.createHash('sha256').update(serializeRuleForDisk(rule)).digest('hex');
     const candidateFile = `${String(rule.prefixLen).padStart(6, '0')}-${candidateId.slice(0, 16)}.json`;
     let pendingTxWritten = false;
     let recoveryManifest = null;
@@ -4159,7 +4263,7 @@ export class Trigger {
       const allowedKeys = new Set([session, ...(legacyKey && legacyKey !== session ? [legacyKey] : [])]);
       const candidateExisted = fs.existsSync(path.join(this.store.dir, session, candidateFile));
       try {
-        recoveryManifest = this.store.planSupersedeManifest(session, recoveryByKey, candidateFile, candidateId, candidateExisted, refId, allowedKeys);
+        recoveryManifest = this.store.planSupersedeManifest(session, recoveryByKey, candidateFile, candidateId, candidateSha256, candidateExisted, refId, allowedKeys);
         this.store.writePendingRecovery(session, recoveryManifest.tx);
         pendingTxWritten = true;
       } catch (e) {
@@ -4170,7 +4274,7 @@ export class Trigger {
     }
     let published;
     try {
-      published = this.store.publish(session, rule);
+      published = this.store.publish(session, rule, { allowActivePending: pendingTxWritten });
     } catch (e) {
       if (pendingTxWritten && !this.store.clearPendingRecovery(session)) this.store.unresolvedPending.add(session);
       throw e;
@@ -4190,12 +4294,12 @@ export class Trigger {
         state.nextTryAt = Date.now() + this.retryMs;
         return null;
       }
-      let retired = 0, failed = 0, movedRecords = [];
+      let retired = 0, failed = 0, rollbackFailed = 0, movedRecords = [];
       let postMatch = null;
       let activationErr = null;
       try {
         if (!isAnon && recoveryByKey?.size) {
-          ({ retired, failed, movedRecords } = this.store.supersedeRules(recoveryByKey, recoveryManifest?.plannedByKeySrc || null));
+          ({ retired, failed, rollbackFailed, movedRecords } = this.store.supersedeRules(recoveryByKey, recoveryManifest?.plannedByKeySrc || null, { strictPlan: pendingTxWritten }));
         }
         postMatch = this.store.matchAnyDetailed(M, session);
       } catch (e) {
@@ -4209,37 +4313,49 @@ export class Trigger {
             ? new Map([[session, new Map([[candidateFile, recoveryManifest.tx.candidateSupFile]])]])
             : null;
           const rb = this.store.supersedeRules(new Map([[session, new Set([pubId])]]), candPlan);
-          candRbFailed = rb.failed + (rb.retired === 0 ? 1 : 0);
+          candRbFailed = rb.failed + rb.rollbackFailed + (rb.retired === 0 ? 1 : 0);
           if (candRbFailed > 0) this.store.cache.delete(session);
         }
         if (movedRecords.length) {
           ({ failed: restFailed } = this.store.restoreSuperseded(movedRecords));
         }
         if (pendingTxWritten) {
-          if (candRbFailed === 0 && restFailed === 0) {
-            if (!this.store.clearPendingRecovery(session)) this.store.unresolvedPending.add(session);
+          if (rollbackFailed === 0 && candRbFailed === 0 && restFailed === 0) {
+            if (!this.store.clearPendingRecovery(session)) {
+              this.store.unresolvedPending.add(session);
+              this.store.cache.delete(session);
+            }
           } else {
             this.store.unresolvedPending.add(session);
+            this.store.cache.delete(session);
+            if (legacyKey && legacyKey !== session) this.store.cache.delete(legacyKey);
           }
         }
         state.failedRecovery = { refId, ruleSetSig: this.recoveryRuleSetSig(session, legacyKey), at: Date.now() };
         state.nextTryAt = Date.now() + this.retryMs;
         return null;
       };
-      const usable = !activationErr && failed === 0 && !postMatch?.ambiguous && ruleIdOf(postMatch?.hit?.rule) === pubId;
+      const usable = !activationErr && failed === 0 && rollbackFailed === 0 && !postMatch?.ambiguous && ruleIdOf(postMatch?.hit?.rule) === pubId;
       if (!usable) {
-        return rollbackActivation(activationErr ? `error=${activationErr.message}` : `failed=${failed}, ambiguous=${postMatch?.ambiguous}, matched=${postMatch?.hit?.rule ? ruleId(postMatch.hit.rule).slice(0, 12) : 'none'}`);
+        return rollbackActivation(activationErr ? `error=${activationErr.message}` : `failed=${failed}, rollbackFailed=${rollbackFailed}, ambiguous=${postMatch?.ambiguous}, matched=${postMatch?.hit?.rule ? ruleId(postMatch.hit.rule).slice(0, 12) : 'none'}`);
       }
       // Persist calibration BEFORE advancing live state so an uncommitted recovery can never acquire dependent successors.
       const prevCalib = this.calibration().has(session) ? { ...this.calibration().get(session) } : null;
+      const prevCalibDirty = Boolean(this.calibDirty);
       const u = state.usageSample;
       const usage = this.idleMinTokens > 0 && u && (u.appliedHash === null || typeof u.appliedHash === 'string') ? u : null;
-      this.saveCalibration(session, { scale: state.scale, applied: pubId, usage });
-      if (this.calibFailed) {
+      let calibErr = null;
+      try {
+        this.saveCalibration(session, { scale: state.scale, applied: pubId, usage });
+      } catch (ce) {
+        calibErr = ce;
+        this.calibFailed = true;
+      }
+      if (calibErr || this.calibFailed) {
         if (prevCalib) this.calibration().set(session, prevCalib);
         else this.calibration().delete(session);
-        this.calibDirty = false;
-        return rollbackActivation('calibration persistence failed');
+        this.calibDirty = prevCalibDirty;
+        return rollbackActivation(calibErr ? `calibration persistence error: ${calibErr.message}` : 'calibration persistence failed');
       }
       state.applied = pubId;
       state.appliedAt = Date.now();
@@ -4252,7 +4368,12 @@ export class Trigger {
       state.lastMissAt = 0;
       state.failedRecovery = null;
       state.refGen++;
-      if (pendingTxWritten) this.store.clearPendingRecovery(session);
+      if (pendingTxWritten && !this.store.clearPendingRecovery(session)) {
+        // Hold session unresolved until cleanup succeeds so no successor can overwrite calibration before journal removal.
+        this.store.unresolvedPending.add(session);
+        this.store.cache.delete(session);
+        if (legacyKey && legacyKey !== session) this.store.cache.delete(legacyKey);
+      }
       this.log(`[compact] ${session}: hard-cap stack recovery published prefixLen=${published.prefixLen} hash=${published.prefixHash.slice(0, 12)} (recovered from prefixLen=${ref.prefixLen} hash=${ref.prefixHash.slice(0, 12)}; retired ${retired} rule(s))`);
     }
     if (published !== rule) { this.log(`[compact] ${session}: an identical rule already exists; keeping it`); return published; }

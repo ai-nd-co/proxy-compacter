@@ -1028,10 +1028,11 @@ test('R2-H1/H3/H4/H5/H6 & R2-M2/M5/M6: failed activation restores A; queued miss
   const aBase = path.basename(rM6a._file);
   const bBase = path.basename(rM6b._file);
   const aSha = shaFile(rM6a._file);
+  const bSha = shaFile(rM6b._file);
   const committedDst = `${aBase.slice(0, -5)}.tx1.json`;
   hM6.store.writePendingRecovery(gM6a.key, {
     v: 2, txId: 'tx1', session: gM6a.key, allowedKeys: [gM6a.key],
-    refId: ruleIdOf(rM6a), candidateId: ruleIdOf(rM6b), candidateFile: bBase, candidateExisted: false,
+    refId: ruleIdOf(rM6a), candidateId: ruleIdOf(rM6b), candidateSha256: bSha, candidateFile: bBase, candidateExisted: false,
     candidateSupFile: bBase,
     moves: [{ key: gM6a.key, kind: 'json', srcName: aBase, dstName: committedDst, sha256: aSha }],
   });
@@ -1049,7 +1050,7 @@ test('R2-H1/H3/H4/H5/H6 & R2-M2/M5/M6: failed activation restores A; queued miss
   fs.writeFileSync(calibM6Path, JSON.stringify(calibM6));
   reloadCommitted.writePendingRecovery(gM6a.key, {
     v: 2, txId: 'tx2', session: gM6a.key, allowedKeys: [gM6a.key],
-    refId: ruleIdOf(rM6a), candidateId: ruleIdOf(rM6b), candidateFile: bBase, candidateExisted: false,
+    refId: ruleIdOf(rM6a), candidateId: ruleIdOf(rM6b), candidateSha256: bSha, candidateFile: bBase, candidateExisted: false,
     candidateSupFile: `${bBase.slice(0, -5)}.tx2.json`,
     moves: [{ key: gM6a.key, kind: 'json', srcName: aBase, dstName: committedDst, sha256: aSha }],
   });
@@ -1065,7 +1066,7 @@ test('R2-H1/H3/H4/H5/H6 & R2-M2/M5/M6: failed activation restores A; queued miss
   // R3-H2 (Case C — uncommitted crash while A is STILL active and an older copy already sits in superseded/): never duplicates A!
   reloadRb.writePendingRecovery(gM6a.key, {
     v: 2, txId: 'tx3', session: gM6a.key, allowedKeys: [gM6a.key],
-    refId: ruleIdOf(rM6a), candidateId: ruleIdOf(rM6b), candidateFile: bBase, candidateExisted: false,
+    refId: ruleIdOf(rM6a), candidateId: ruleIdOf(rM6b), candidateSha256: bSha, candidateFile: bBase, candidateExisted: false,
     candidateSupFile: `${bBase.slice(0, -5)}.tx3.json`,
     moves: [{ key: gM6a.key, kind: 'json', srcName: aBase, dstName: `${aBase.slice(0, -5)}.tx3.json`, sha256: aSha }],
   });
@@ -1279,31 +1280,36 @@ test('R4-H1/H2/H3/H4/H5 & R4-M1/M2/M3/M4: distinct-generation WAL restore; parti
   const gen2 = JSON.parse(fs.readFileSync(rW._file, 'utf8'));
   gen2.summary = `${gen2.header || ''}NEW-GEN-2-SUMMARY`;
   fs.writeFileSync(rW._file, JSON.stringify(gen2));
-  // Add a `.resume2` sidecar and `.sigs` journal to active GEN-2.
+  // Add a `.resume2` sidecar and `.sigs` journal (matching GEN-2's actual replacement digest) to active GEN-2.
   const sidecarName = `${wBase}.resume2`;
-  const sigName = `${wBase}.0123456789abcdef.sigs`;
+  const gen2Reloaded = new RuleStore(path.join(dirW, 'store'), () => {}).rules(kW)[0];
+  const sigName = path.basename(gen2Reloaded._sigFile);
+  const sigLine1 = `${'c'.repeat(32)}:${'3'.repeat(16)}\n`;
   fs.writeFileSync(path.join(wDir, sidecarName), JSON.stringify({ v: 2, hash: gen2.prefixHash, media: gen2.media || [], digests: gen2.prefixDigests }));
-  fs.writeFileSync(path.join(wDir, sigName), `${'c'.repeat(32)}:${'3'.repeat(16)}\n`);
+  fs.writeFileSync(path.join(wDir, sigName), sigLine1);
   const gen2Dst = `${wBase.slice(0, -5)}.txgen2.json`;
   const sideDst = `${gen2Dst}.resume2`;
-  const sigDst = `${gen2Dst}.0123456789abcdef.sigs`;
+  const sigDst = `${gen2Dst}${sigName.slice(wBase.length)}`;
+  const fakeCandId = sha('fake-cand-id');
   const txManifest = {
     v: 2, txId: 'txgen2', session: kW, allowedKeys: [kW],
-    refId: ruleIdOf(rW), candidateId: sha('fake-cand-id'), candidateFile: '000030-1111111111111111.json',
-    candidateExisted: false, candidateSupFile: '000030-1111111111111111.txgen2.json',
+    refId: ruleIdOf(rW), candidateId: fakeCandId, candidateSha256: sha('fake-cand-bytes'),
+    candidateFile: `000030-${fakeCandId.slice(0, 16)}.json`,
+    candidateExisted: false, candidateSupFile: `000030-${fakeCandId.slice(0, 16)}.txgen2.json`,
     moves: [
-      { key: kW, kind: 'sig', srcName: sigName, dstName: sigDst, sha256: shaBytes(path.join(wDir, sigName)) },
+      { key: kW, kind: 'sig', srcName: sigName, dstName: sigDst, sha256: shaBytes(path.join(wDir, sigName)), size: Buffer.byteLength(sigLine1) },
       { key: kW, kind: 'json', srcName: wBase, dstName: gen2Dst, sha256: shaBytes(path.join(wDir, wBase)) },
       { key: kW, kind: 'sidecar', srcName: sidecarName, dstName: sideDst, sha256: shaBytes(path.join(wDir, sidecarName)) },
     ],
   };
 
-  // Case 1 (R4-H2): Crash after ONLY `.sigs` moved while JSON + sidecar remain active -> uncommitted reload restores `.sigs`!
+  // Case 1 (R4-H2): Crash after ONLY `.sigs` moved while JSON + sidecar remain active -> uncommitted reload restores `.sigs` with intact provenance!
   fs.renameSync(path.join(wDir, sigName), path.join(wSup, sigDst));
   hW.store.writePendingRecovery(kW, txManifest);
   const sRec1 = new RuleStore(path.join(dirW, 'store'), () => {});
   assert.equal(sRec1.rules(kW).length, 1);
-  assert.ok(fs.existsSync(path.join(wDir, sigName)), 'R4-H2: moved .sigs restored when JSON was still active');
+  assert.equal(fs.readFileSync(path.join(wDir, sigName), 'utf8'), sigLine1, 'R4-H2: moved .sigs restored with exact contents');
+  assert.ok(sRec1.summaryThinkingKeys(kW).has('c'.repeat(32)), 'R4-H2: restored .sigs loaded into active rule provenance');
   assert.ok(!fs.existsSync(path.join(wDir, 'PENDING_RECOVERY')));
 
   // Case 2 (R4-H1 + R4-H2 second crash mid-restoration): Move GEN-2 + sidecar + sigs to collision-renamed destinations,
@@ -1471,7 +1477,219 @@ test('R4-H1/H2/H3/H4/H5 & R4-M1/M2/M3/M4: distinct-generation WAL restore; parti
   const sameMs = Date.now();
   hM4s.t.onUsage(kS, { input_tokens: 6000 }, cS, 3000, null, { requestAt: sameMs, requestSeq: 10, start: false });
   assert.equal(hM4s.t.st(kS).scale, 2);
-  // Older requestSeq=3 in the SAME ms with scale=1 MUST NOT overwrite scale=2!
+  // Older requestSeq=3 in the SAME ms with scale=1 MUST NOT overwrite scale=2 or usageSample!
   hM4s.t.onUsage(kS, { input_tokens: 3000 }, cS, 3000, null, { requestAt: sameMs, requestSeq: 3, start: false });
   assert.equal(hM4s.t.st(kS).scale, 2, 'R4-M4: older requestSeq in same ms did not overwrite s.scale');
+  assert.equal(hM4s.t.st(kS).usageSample.total, 6000, 'R5-L1: older requestSeq in same ms retained newer usageSample');
+});
+
+test('R5-H1/H2/H3: failed clearPendingRecovery holds session unresolved; committed/uncommitted candidate digest verified; sig prefix verified with append-only tolerance', async () => {
+  const shaBytes = (p) => createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+
+  // R5-H1: Failed clearPendingRecovery after successful commit marks unresolvedPending, blocks calibration/publication, then heals when unlink succeeds.
+  const dir1 = tmp();
+  const h1 = makeHarness(dir1, { hardCap: 9000 });
+  const c1 = claudeConv(20);
+  const k1 = sessionKey(c1);
+  const r1 = await h1.t.run(k1, c1, 5e5, true);
+  h1.t.onUsage(k1, { input_tokens: 4000 }, c1, 4000, ruleIdOf(r1));
+  const cMut = claudeConv(35, { editAt: r1.keepHead + 3, editText: 'r5-h1 edit' });
+  assert.equal(await h1.t.ensureUnder(k1, cMut), null);
+  const origClear = h1.store.clearPendingRecovery.bind(h1.store);
+  h1.store.clearPendingRecovery = () => false;
+  const r2 = await h1.t.ensureUnder(k1, cMut);
+  assert.ok(r2, 'commit succeeded even though unlink failed');
+  assert.equal(h1.store.unresolvedPending.has(k1), true, 'R5-H1: failed journal removal holds session unresolved');
+  // While unresolved, matching fails closed, publish refuses, and saveCalibration does NOT advance applied!
+  assert.equal(h1.store.matchAnyDetailed(cMut.messages, k1).ambiguous, true, 'R5-H1: unresolved cleanup fails closed');
+  h1.t.saveCalibration(k1, { scale: 1, applied: sha('later-successor-id') });
+  const calibDuring = JSON.parse(fs.readFileSync(path.join(dir1, 'store', CALIBRATION_FILE), 'utf8'));
+  assert.equal(calibDuring[k1].applied, ruleIdOf(r2), 'R5-H1: calibration not overwritten while cleanup unresolved');
+  // Once unlink succeeds, next lookup reconciles cleanly and removes PENDING_RECOVERY!
+  h1.store.clearPendingRecovery = origClear;
+  const mHealed = h1.store.matchAnyDetailed(cMut.messages, k1);
+  assert.equal(mHealed.ambiguous, false);
+  assert.equal(ruleIdOf(mHealed.hit?.rule), ruleIdOf(r2));
+  assert.ok(!fs.existsSync(path.join(dir1, 'store', k1, 'PENDING_RECOVERY')));
+
+  // R5-H2: Committed replay refuses to retire A when candidate B is missing or digest-mismatched; uncommitted replay fails closed on unexpected candidate!
+  const dir2 = tmp();
+  const h2 = makeHarness(dir2, { hardCap: 9000 });
+  const c2 = claudeConv(20);
+  const k2 = sessionKey(c2);
+  const r2a = await h2.t.run(k2, c2, 5e5, true);
+  h2.t.onUsage(k2, { input_tokens: 4000 }, c2, 4000, ruleIdOf(r2a));
+  const c2Mut = claudeConv(35, { editAt: r2a.keepHead + 3, editText: 'r5-h2 edit' });
+  assert.equal(await h2.t.ensureUnder(k2, c2Mut), null);
+  const r2b = await h2.t.ensureUnder(k2, c2Mut);
+  assert.ok(r2b);
+  // Restore A alongside B and plant a committed PENDING_RECOVERY with WRONG candidateSha256!
+  const supDir2 = path.join(dir2, 'store', k2, 'superseded');
+  const aBase2 = path.basename(r2a._file);
+  const bBase2 = path.basename(r2b._file);
+  fs.copyFileSync(path.join(supDir2, aBase2), r2a._file);
+  const badCandTx = {
+    v: 2, txId: 'txh2', session: k2, allowedKeys: [k2],
+    refId: ruleIdOf(r2a), candidateId: ruleIdOf(r2b), candidateSha256: sha('wrong-candidate-digest'),
+    candidateFile: bBase2, candidateExisted: false, candidateSupFile: `${bBase2.slice(0, -5)}.txh2.json`,
+    moves: [{ key: k2, kind: 'json', srcName: aBase2, dstName: `${aBase2.slice(0, -5)}.txh2.json`, sha256: shaBytes(r2a._file) }],
+  };
+  h2.store.writePendingRecovery(k2, badCandTx);
+  const sBadComm = new RuleStore(path.join(dir2, 'store'), () => {});
+  assert.equal(sBadComm.matchAnyDetailed(c2Mut.messages, k2).ambiguous, true, 'R5-H2: committed mismatch holds fail-closed');
+  assert.ok(fs.existsSync(r2a._file), 'R5-H2: A NOT retired when committed candidate digest mismatches');
+  assert.ok(fs.existsSync(path.join(dir2, 'store', k2, 'PENDING_RECOVERY')));
+  // Uncommitted calibration + unexpected candidate digest -> ALSO fails closed!
+  const calib2Path = path.join(dir2, 'store', CALIBRATION_FILE);
+  const calib2 = JSON.parse(fs.readFileSync(calib2Path, 'utf8'));
+  calib2[k2].applied = ruleIdOf(r2a);
+  fs.writeFileSync(calib2Path, JSON.stringify(calib2));
+  const sBadUncomm = new RuleStore(path.join(dir2, 'store'), () => {});
+  assert.equal(sBadUncomm.matchAnyDetailed(c2Mut.messages, k2).ambiguous, true, 'R5-H2: uncommitted unexpected candidate fails closed');
+  assert.ok(fs.existsSync(path.join(dir2, 'store', k2, 'PENDING_RECOVERY')));
+
+  // R5-H3: Signature journal prefix verified: truncated/substituted fails closed; valid append-only growth succeeds!
+  const dir3 = tmp();
+  const h3 = makeHarness(dir3, { hardCap: 9000 });
+  const c3 = claudeConv(20);
+  const k3 = sessionKey(c3);
+  const r3 = await h3.t.run(k3, c3, 5e5, true);
+  h3.t.onUsage(k3, { input_tokens: 4000 }, c3, 4000, ruleIdOf(r3));
+  const d3 = path.join(dir3, 'store', k3);
+  const sup3 = path.join(d3, 'superseded');
+  fs.mkdirSync(sup3, { recursive: true });
+  const sig1 = `${'a'.repeat(32)}:${'1'.repeat(16)}`;
+  const sig2 = `${'b'.repeat(32)}:${'2'.repeat(16)}`;
+  assert.equal(h3.store.addSig(r3, sig1), true);
+  const r3Base = path.basename(r3._file);
+  const sigBase = path.basename(r3._sigFile);
+  // Use REAL planSupersedeManifest!
+  const plan3 = h3.store.planSupersedeManifest(
+    k3, new Map([[k3, new Set([ruleIdOf(r3)])]]),
+    `000030-${sha('c3').slice(0, 16)}.json`, sha('c3'), sha('c3-bytes'), false, ruleIdOf(r3), new Set([k3]),
+  );
+  const sigMove = plan3.tx.moves.find((m) => m.kind === 'sig');
+  assert.ok(sigMove && sigMove.size > 0, 'planSupersedeManifest records sig size + sha256');
+  // Move sig to superseded/ and TRUNCATE it -> replay MUST fail closed!
+  fs.renameSync(path.join(d3, sigMove.srcName), path.join(sup3, sigMove.dstName));
+  const origSigContent = fs.readFileSync(path.join(sup3, sigMove.dstName), 'utf8');
+  fs.writeFileSync(path.join(sup3, sigMove.dstName), origSigContent.slice(0, 10));
+  h3.store.writePendingRecovery(k3, plan3.tx);
+  const sTruncSig = new RuleStore(path.join(dir3, 'store'), () => {});
+  assert.equal(sTruncSig.matchAnyDetailed(c3.messages, k3).ambiguous, true, 'R5-H3: truncated .sigs rejected fail-closed');
+  assert.ok(!fs.existsSync(path.join(d3, sigMove.srcName)));
+  // Substitute with same-length DIFFERENT record -> MUST fail closed!
+  fs.writeFileSync(path.join(sup3, sigMove.dstName), `${'f'.repeat(32)}:${'9'.repeat(16)}\n`);
+  const sSubSig = new RuleStore(path.join(dir3, 'store'), () => {});
+  assert.equal(sSubSig.matchAnyDetailed(c3.messages, k3).ambiguous, true, 'R5-H3: substituted .sigs rejected fail-closed');
+  // Restore exact original prefix + append a valid second signature record (legitimate late addSig!) -> succeeds cleanly!
+  fs.writeFileSync(path.join(sup3, sigMove.dstName), `${origSigContent}${sig2}\n`);
+  const sAppendSig = new RuleStore(path.join(dir3, 'store'), () => {});
+  const loaded3 = sAppendSig.rules(k3);
+  assert.equal(loaded3.length, 1);
+  const keys3 = sAppendSig.summaryThinkingKeys(k3);
+  assert.ok(keys3.has('a'.repeat(32)) && keys3.has('b'.repeat(32)), 'R5-H3: valid append-only .sigs growth restored cleanly');
+  assert.ok(!fs.existsSync(path.join(d3, 'PENDING_RECOVERY')));
+});
+
+test('R5-H4/H5 & R5-M1/M2/M3/M4: proxy startup preserves corrupt calibration; noproj legacy manifest & strictPlan; cold publish fail-closed; calib exception rollback preserves calibDirty; exact 45% dense boundary; schema checks', async () => {
+  // R5-H4 + R5-M1: Corrupt calibration + PENDING_RECOVERY through Trigger.onRequest (with trusted hub name!) never clobbers calibration, AND cold publish refuses!
+  const dir4 = tmp();
+  const h4 = makeHarness(dir4, { hardCap: 9000 });
+  const c4 = claudeConv(20, { firstText: 'You are on the agent hub as "hub-test-agent"\nTask.' });
+  const k4 = sessionKey(c4);
+  const r4 = await h4.t.run(k4, c4, 5e5, true);
+  h4.t.onUsage(k4, { input_tokens: 4000 }, c4, 4000, ruleIdOf(r4));
+  const plan4 = h4.store.planSupersedeManifest(
+    k4, new Map([[k4, new Set([ruleIdOf(r4)])]]),
+    `000030-${sha('c4').slice(0, 16)}.json`, sha('c4'), sha('c4-bytes'), false, ruleIdOf(r4), new Set([k4]),
+  );
+  h4.store.writePendingRecovery(k4, plan4.tx);
+  const calib4Path = path.join(dir4, 'store', CALIBRATION_FILE);
+  const savedCalib4 = fs.readFileSync(calib4Path, 'utf8');
+  fs.writeFileSync(calib4Path, '{broken calibration');
+  // Reopen fresh Trigger + RuleStore (real proxy startup sequence: onRequest BEFORE matchAnyDetailed!)
+  const h4Boot = makeHarness(dir4, { hardCap: 9000 });
+  h4Boot.t.onRequest(k4, c4, false);
+  assert.equal(fs.readFileSync(calib4Path, 'utf8'), '{broken calibration', 'R5-H4: onRequest with trusted hubName did NOT overwrite corrupt calibration.json');
+  assert.equal(h4Boot.store.matchAnyDetailed(c4.messages, k4).ambiguous, true, 'R5-H4: matchAnyDetailed still fails closed');
+  // R5-M1: Cold publish as FIRST operation on a fresh RuleStore with corrupt calibration + PENDING_RECOVERY refuses cleanly!
+  const coldStore = new RuleStore(path.join(dir4, 'store'), () => {});
+  assert.equal(coldStore.publish(k4, { ...r4, prefixLen: r4.prefixLen + 2, prefixHash: sha('cold-pub') }), null, 'R5-M1: cold publish refused on unresolved PENDING_RECOVERY');
+  assert.equal(coldStore.cache.has(k4), false, 'R5-M1: cold publish did not populate cache');
+  // Repair calibration -> Trigger refreshes cached calibration and reconciles cleanly!
+  fs.writeFileSync(calib4Path, savedCalib4);
+  assert.equal(h4Boot.store.matchAnyDetailed(c4.messages, k4).ambiguous, false);
+  assert.equal(h4Boot.t.calibration().get(k4)?.applied, ruleIdOf(r4), 'R5-H4: Trigger reloaded repaired calibration');
+
+  // R5-H5: `gemini-ccpa-noproj-...` legacy key allowed in isAllowedVictimKey & planned in planSupersedeManifest; strictPlan rejects unplanned files!
+  const dir5 = tmp();
+  const s5 = new RuleStore(path.join(dir5, 'store'), () => {});
+  const sessNoProj = `gemini-ccpa-noproj-my-cascade-1111111111`;
+  const legNoProj = `gemini-ccpa-noproj-my-cascade-2222222222`;
+  const otherCascade = `gemini-ccpa-noproj-other-cascade-2222222222`;
+  const anonNoProj = `gemini-ccpa-noproj-anon_deadbeef-1111111111`;
+  assert.equal(s5.isAllowedVictimKey(sessNoProj, legNoProj), true, 'R5-H5: noproj legacy key recognized');
+  assert.equal(s5.isAllowedVictimKey(sessNoProj, otherCascade), false, 'different cascade rejected');
+  assert.equal(s5.isAllowedVictimKey(anonNoProj, anonNoProj), false, 'R5-M4: anonymous session rejected by isAllowedVictimKey');
+  const legDir = path.join(dir5, 'store', legNoProj);
+  fs.mkdirSync(legDir, { recursive: true });
+  const legRule = { keepHead: 1, prefixLen: 5, prefixHash: sha('leg5'), summary: 'leg5', made: { at: '2026-10-01T00:00:00Z' } };
+  const legFile = path.join(legDir, `000005-${ruleIdOf(legRule).slice(0, 16)}.json`);
+  fs.writeFileSync(legFile, JSON.stringify(legRule));
+  const plan5 = s5.planSupersedeManifest(
+    sessNoProj, new Map([[legNoProj, new Set([ruleIdOf(legRule)])]]),
+    `000020-${sha('c5').slice(0, 16)}.json`, sha('c5'), sha('c5-bytes'), false, ruleIdOf(legRule), new Set([sessNoProj, legNoProj]),
+  );
+  assert.equal(plan5.tx.moves.length, 1, 'R5-H5: noproj legacy victim included in v2 manifest');
+  assert.equal(plan5.tx.moves[0].key, legNoProj);
+  // strictPlan rejects retirement if manifest map omits a file!
+  const strictRes = s5.supersedeRules(new Map([[legNoProj, new Set([ruleIdOf(legRule)])]]), new Map(), { strictPlan: true });
+  assert.equal(strictRes.failed, 1, 'R5-H5: strictPlan rejects unplanned victim move');
+  assert.ok(fs.existsSync(legFile), 'unplanned victim kept active');
+
+  // R5-M2: Escaping exception from saveCalibration triggers rollback AND preserves pre-existing calibDirty!
+  const dirM2 = tmp();
+  const hM2 = makeHarness(dirM2, { hardCap: 9000 });
+  const cM2 = claudeConv(20);
+  const kM2 = sessionKey(cM2);
+  const rM2 = await hM2.t.run(kM2, cM2, 5e5, true);
+  hM2.t.onUsage(kM2, { input_tokens: 4000 }, cM2, 4000, ruleIdOf(rM2));
+  const cM2Mut = claudeConv(35, { editAt: rM2.keepHead + 3, editText: 'calib throw' });
+  assert.equal(await hM2.t.ensureUnder(kM2, cM2Mut), null);
+  hM2.t.calibDirty = true;
+  const origSave = hM2.t.saveCalibration.bind(hM2.t);
+  hM2.t.saveCalibration = () => { throw new Error('disk EIO'); };
+  assert.equal(await hM2.t.ensureUnder(kM2, cM2Mut), null);
+  hM2.t.saveCalibration = origSave;
+  assert.ok(fs.existsSync(rM2._file), 'R5-M2: escaping saveCalibration exception rolled back and restored A');
+  assert.equal(hM2.t.calibDirty, true, 'R5-M2: pre-existing calibDirty preserved across failed recovery');
+
+  // R5-M4: Semantic manifest validation rejects bad kind/extension, unassociated sidecar, duplicate moves, and invalid calibration applied field!
+  const dirM4 = tmp();
+  const sM4 = new RuleStore(path.join(dirM4, 'store'), () => {});
+  const kM4 = `${SID}-1234567890`;
+  const cid = sha('m4-cand');
+  const baseValid = {
+    v: 2, txId: 'txm4', session: kM4, allowedKeys: [kM4],
+    refId: sha('m4-ref'), candidateId: cid, candidateSha256: sha('m4-bytes'),
+    candidateFile: `000020-${cid.slice(0, 16)}.json`, candidateExisted: false,
+    candidateSupFile: `000020-${cid.slice(0, 16)}.json`,
+    moves: [],
+  };
+  for (const bad of [
+    { ...baseValid, moves: [{ key: kM4, kind: 'json', srcName: 'not-json.txt', dstName: 'not-json.txt', sha256: sha('x') }] },
+    { ...baseValid, moves: [{ key: kM4, kind: 'sidecar', srcName: '000010-aaaaaaaaaaaaaaaa.json.resume2', dstName: '000010-aaaaaaaaaaaaaaaa.json.resume2', sha256: sha('x') }] },
+    { ...baseValid, moves: [
+      { key: kM4, kind: 'json', srcName: '000010-aaaaaaaaaaaaaaaa.json', dstName: '000010-aaaaaaaaaaaaaaaa.json', sha256: sha('x') },
+      { key: kM4, kind: 'json', srcName: '000010-aaaaaaaaaaaaaaaa.json', dstName: '000010-aaaaaaaaaaaaaaaa.2.json', sha256: sha('x') },
+    ] },
+  ]) {
+    sM4.writePendingRecovery(kM4, bad);
+    assert.equal(sM4.reconcilePendingRecovery(kM4), false, 'R5-M4: malformed manifest rejected fail-closed');
+  }
+  // Invalid calibration `applied` field -> fail-closed!
+  sM4.writePendingRecovery(kM4, baseValid);
+  fs.writeFileSync(path.join(dirM4, 'store', CALIBRATION_FILE), JSON.stringify({ [kM4]: { applied: 'not-a-64-hex' } }));
+  assert.equal(sM4.reconcilePendingRecovery(kM4), false, 'R5-M4: invalid calibration applied field fails closed');
 });
