@@ -3568,14 +3568,18 @@ test('R16-H2/H3 & R16-M1/M2/M4: reused candidate prefixLen mismatch rejected; vi
   fs.rmSync(path.join(dirM1, 'store', kM1, `${candFileM1}.resume`));
   fs.rmSync(candPathM1);
   const wrongTx = structuredClone(planM1.tx);
-  wrongTx.moves.find((m) => m.kind === 'json').origSigName = `${path.basename(rM1a._file)}.0000000000000000.sigs`;
+  const wrongMove = wrongTx.moves.find((m) => m.kind === 'json');
+  wrongMove.origSigName = `${path.basename(rM1a._file)}.0000000000000000.sigs`;
+  delete wrongMove.reservedSigDstName;
   hM1.store.writePendingRecovery(kM1, wrongTx);
   const logsM2Wrong = [];
   const sM2Wrong = new RuleStore(path.join(dirM1, 'store'), (m) => logsM2Wrong.push(m));
   assert.equal(sM2Wrong.reconcilePendingRecovery(kM1), false, 'R16-M2: wrong-generation origSigName rejected fail-closed');
   assert.ok(logsM2Wrong.some((l) => l.includes('origSigName mismatch')), 'R16-M2: rejected specifically on origSigName mismatch');
   const omittedTx = structuredClone(planM1.tx);
-  delete omittedTx.moves.find((m) => m.kind === 'json').origSigName;
+  const omittedMove = omittedTx.moves.find((m) => m.kind === 'json');
+  delete omittedMove.origSigName;
+  delete omittedMove.reservedSigDstName;
   hM1.store.writePendingRecovery(kM1, omittedTx);
   hM1.store.sigRedirects.set(rM1a._sigFile, path.join(supDirM1, path.basename(rM1a._sigFile)));
   assert.equal(hM1.store.reconcilePendingRecovery(kM1), true, 'R16-M2: omitted origSigName derived from digest-verified JSON');
@@ -3744,14 +3748,14 @@ test('R17-H1/H2/H3 & R17-M2/M3/M4: planning-time EIO never quarantines A or .sig
   fs.mkdirSync(dstDirM2, { recursive: true });
   const preExistingDst = path.join(dstDirM2, 'preexisting-marker');
   fs.writeFileSync(preExistingDst, 'untouched');
-  const origWriteM2 = fs.writeFileSync;
+  const origOpenM2a = fs.openSync;
   const origLinkM2 = fs.linkSync;
   const origUnlinkM2 = fs.unlinkSync;
   // (a) EEXIST on src must NOT delete pre-existing file
   let unlinkedOnSrcEexist = 0;
-  fs.writeFileSync = (p, ...rest) => {
+  fs.openSync = (p, ...rest) => {
     if (String(p).includes('.hl-probe-')) throw Object.assign(new Error('exists'), { code: 'EEXIST' });
-    return origWriteM2.call(fs, p, ...rest);
+    return origOpenM2a.call(fs, p, ...rest);
   };
   fs.unlinkSync = (p) => {
     if (String(p).includes('.hl-probe-')) unlinkedOnSrcEexist++;
@@ -3761,7 +3765,7 @@ test('R17-H1/H2/H3 & R17-M2/M3/M4: planning-time EIO never quarantines A or .sig
     assert.equal(sM2.probeHardLink(srcDirM2, dstDirM2).ok, false);
     assert.equal(unlinkedOnSrcEexist, 0, 'R17-M2: probeHardLink did not unlink unowned src on EEXIST');
   } finally {
-    fs.writeFileSync = origWriteM2;
+    fs.openSync = origOpenM2a;
     fs.unlinkSync = origUnlinkM2;
   }
   // (b) EEXIST on linkSync(dst) must unlink ONLY owned src, NEVER unowned dst
@@ -3873,4 +3877,249 @@ test('R17-H1/H2/H3 & R17-M2/M3/M4: planning-time EIO never quarantines A or .sig
   assert.equal(hM4dup.store.addSig(rDup1, unverifiedKey), true);
   assert.equal(rDupPeer._sigs.has(unverifiedKey), false, 'R17-M4: duplicate shortcut did not inject key into frozen peer');
   assert.equal(rDup1._journalBroken, true, 'R17-M4: freeze propagated back to stale handle');
+});
+
+test('R18-H1/H2 & R18-M1/M2/M3/M4 & R18-L1: persistent EIO fails closed across matching/compaction/onUsage/publish/summaryThinkingKeys without caching partial list; failed per-victim sig rollback freezes generation across evicted handles and avoids replay collision; late first sig on sig-free victim reconciles back to active _sigs; probeHardLink fstatSync failure preserves replacement; replay validates appended sig from single buffer; concurrent canonical arrival never overwritten; forbidGraft independently enforced', async () => {
+  // R18-H1: Keep EIO active after cache invalidation through matchAnyDetailed, ensureUnder, background run, onUsage, ordinary publish, and both summaryThinkingKeys modes!
+  const dirH1 = tmp();
+  const hH1 = makeHarness(dirH1, { hardCap: 9000 });
+  const cH1 = claudeConv(20);
+  const kH1 = sessionKey(cH1);
+  const rH1 = await hH1.t.run(kH1, cH1, 5e5, true);
+  hH1.store.addSig(rH1, `${'a'.repeat(32)}:${'1'.repeat(16)}`);
+  hH1.t.onUsage(kH1, { input_tokens: 4000 }, cH1, 4000, ruleIdOf(rH1));
+  const cH1Grow = claudeConv(35);
+  hH1.store.cache.delete(kH1);
+  const origReadH1 = fs.readFileSync;
+  fs.readFileSync = (p, ...rest) => {
+    if (p === rH1._file) throw Object.assign(new Error('persistent EIO'), { code: 'EIO' });
+    return origReadH1.call(fs, p, ...rest);
+  };
+  try {
+    const mDet = hH1.store.matchAnyDetailed(cH1Grow.messages, kH1);
+    assert.equal(mDet.hit, null, 'R18-H1: matchAnyDetailed fails closed on incomplete read');
+    assert.equal(mDet.ambiguous, true, 'R18-H1: matchAnyDetailed signals ambiguous on incomplete read');
+    assert.equal(await hH1.t.ensureUnder(kH1, cH1Grow), null, 'R18-H1: ensureUnder refuses compaction on incomplete read');
+    assert.equal(await hH1.t.run(kH1, cH1Grow, 5e5, false), null, 'R18-H1: background compaction refuses on incomplete read');
+    // onUsage with a different appliedHash MUST NOT replace s.applied when old is hidden by EIO!
+    hH1.t.onUsage(kH1, { input_tokens: 4500 }, cH1Grow, 4500, sha('fake-other-rule'), { start: false });
+    assert.equal(hH1.t.st(kH1).applied, ruleIdOf(rH1), 'R18-H1: onUsage preserved s.applied while old read was incomplete');
+    // Ordinary publish MUST refuse and NEVER cache a partial rule list!
+    const fakeRule = { ...rH1, prefixLen: rH1.prefixLen + 2, prefixHash: sha('r18h1-new'), summary: `${rH1.header || ''}R18H1-NEW` };
+    delete fakeRule._file; delete fakeRule._sigs; delete fakeRule._journalBroken;
+    assert.equal(hH1.store.publish(kH1, fakeRule), null, 'R18-H1: ordinary publish refused during incomplete read');
+    assert.equal(hH1.store.cache.has(kH1), false, 'R18-H1: partial rule list NOT cached');
+    // Both strict and partial summaryThinkingKeys fail closed / mark frozen!
+    assert.equal(hH1.store.summaryThinkingKeys(kH1), null, 'R18-H1: strict summaryThinkingKeys fails closed');
+    assert.equal(hH1.store.summaryThinkingKeys(kH1, { partial: true })?.frozen, true, 'R18-H1: partial summaryThinkingKeys marks frozen');
+  } finally {
+    fs.readFileSync = origReadH1;
+  }
+  // Once EIO clears, A reloads cleanly and matches identically to a fresh store!
+  const recovMatch = hH1.store.matchAnyDetailed(cH1.messages, kH1);
+  assert.equal(recovMatch.ambiguous, false);
+  assert.equal(ruleIdOf(recovMatch.hit?.rule), ruleIdOf(rH1), 'R18-H1: A immediately usable again after EIO clears');
+  assert.equal(hH1.store.summaryThinkingKeys(kH1)?.has('a'.repeat(32)), true);
+
+  // R18-H2: Cache eviction -> A.sigs moves to superseded/ -> A.json move fails -> A.sigs rollback ALSO fails -> late addSig via stale handle A1 is blocked (frozen), ZERO duplicate active journal, and replay succeeds cleanly once fault clears!
+  const dirH2 = tmp();
+  const hH2 = makeHarness(dirH2, { hardCap: 9000 });
+  const cH2 = claudeConv(20);
+  const kH2 = sessionKey(cH2);
+  const rA1 = await hH2.t.run(kH2, cH2, 5e5, true);
+  assert.equal(hH2.store.addSig(rA1, `${'b'.repeat(32)}:${'2'.repeat(16)}`), true);
+  hH2.t.onUsage(kH2, { input_tokens: 4000 }, cH2, 4000, ruleIdOf(rA1));
+  // Evict cache and reload so A2 sits in cache while A1 remains an outstanding handle!
+  hH2.store.cache.delete(kH2);
+  const rA2 = hH2.store.rules(kH2).find((r) => r._file === rA1._file);
+  assert.notEqual(rA2, rA1);
+  const cH2Mut = claudeConv(35, { editAt: rA1.keepHead + 3, editText: 'r18h2 per-victim rollback' });
+  assert.equal(await hH2.t.ensureUnder(kH2, cH2Mut), null);
+  const origMoveH2 = hH2.store.moveExclusive.bind(hH2.store);
+  let jsonMoveFailed = 0, sigRbFailed = 0;
+  hH2.store.moveExclusive = (src, dstDir, dstName) => {
+    // Allow A.sigs forward move into superseded/, fail A.json forward move, AND fail A.sigs reverse rollback!
+    if (src === rA1._file && dstDir === path.join(dirH2, 'store', kH2, 'superseded')) {
+      jsonMoveFailed++;
+      throw Object.assign(new Error('json move EIO'), { code: 'EIO' });
+    }
+    if (dstName === path.basename(rA1._sigFile) && dstDir === path.join(dirH2, 'store', kH2)) {
+      sigRbFailed++;
+      throw Object.assign(new Error('sig rollback EIO'), { code: 'EIO' });
+    }
+    return origMoveH2(src, dstDir, dstName);
+  };
+  try {
+    assert.equal(await hH2.t.ensureUnder(kH2, cH2Mut), null);
+  } finally {
+    hH2.store.moveExclusive = origMoveH2;
+  }
+  assert.equal(jsonMoveFailed, 1, 'R18-H2: A.json forward move failed');
+  assert.equal(sigRbFailed, 1, 'R18-H2: A.sigs reverse rollback failed');
+  assert.ok(!fs.existsSync(rA1._sigFile), 'R18-H2: A.sigs still in superseded/');
+  // Late signature through ORIGINAL outstanding handle A1 MUST refuse (frozen generation) and NEVER create colliding active .sigs!
+  assert.equal(hH2.store.addSig(rA1, `${'c'.repeat(32)}:${'3'.repeat(16)}`), false, 'R18-H2: stale handle A1 frozen across generation');
+  assert.ok(!fs.existsSync(rA1._sigFile), 'R18-H2: NO colliding active .sigs created by stale handle A1');
+  // Now replay succeeds cleanly after fault clears!
+  assert.equal(hH2.store.reconcilePendingRecovery(kH2), true, 'R18-H2: replay restored A.sigs cleanly with zero collision');
+  assert.ok(fs.existsSync(rA1._sigFile), 'R18-H2: A.sigs restored to active dir');
+  assert.equal(new RuleStore(path.join(dirH2, 'store'), () => {}).summaryThinkingKeys(kH2)?.has('b'.repeat(32)), true);
+
+  // R18-M1: Sig-free victim A retired -> calibration & JSON restore fail -> FIRST late signature arrives in superseded/ at reservedSigDstName -> replay restores BOTH JSON and late-created .sigs so active rule loads _sigs in warm AND fresh stores!
+  const dirM1 = tmp();
+  const hM1 = makeHarness(dirM1, { hardCap: 9000 });
+  const cM1 = claudeConv(20);
+  const kM1 = sessionKey(cM1);
+  const rSigFree = await hM1.t.run(kM1, cM1, 5e5, true);
+  assert.ok(!fs.existsSync(rSigFree._sigFile), 'R18-M1: victim starts with zero .sigs file');
+  hM1.t.onUsage(kM1, { input_tokens: 4000 }, cM1, 4000, ruleIdOf(rSigFree));
+  const cM1Mut = claudeConv(35, { editAt: rSigFree.keepHead + 3, editText: 'r18m1 first late sig' });
+  assert.equal(await hM1.t.ensureUnder(kM1, cM1Mut), null);
+  const origWriteCalibM1 = hM1.t.writeCalibration.bind(hM1.t);
+  const origRestoreM1 = hM1.store.restoreSuperseded.bind(hM1.store);
+  hM1.t.writeCalibration = () => { hM1.t.calibFailed = true; };
+  hM1.store.restoreSuperseded = () => ({ restored: 0, failed: 1 });
+  assert.equal(await hM1.t.ensureUnder(kM1, cM1Mut), null);
+  hM1.t.writeCalibration = origWriteCalibM1;
+  hM1.store.restoreSuperseded = origRestoreM1;
+  // First signature arrives while A is retired and rollback is unresolved -> lands at reservedSigDstName in superseded/!
+  const firstLateSig = `${'d'.repeat(32)}:${'4'.repeat(16)}`;
+  assert.equal(hM1.store.addSig(rSigFree, firstLateSig), true);
+  assert.ok(!fs.existsSync(rSigFree._sigFile), 'R18-M1: first late sig landed in superseded/, not active dir');
+  // Now replay restores A AND moves the late-created reserved journal back to active origSigFile!
+  assert.equal(hM1.store.reconcilePendingRecovery(kM1), true, 'R18-M1: replay restored sig-free victim and its late-created journal');
+  assert.ok(fs.existsSync(rSigFree._sigFile), 'R18-M1: late-created journal moved to active _sigFile');
+  assert.equal(hM1.store.sigRedirects.has(rSigFree._sigFile), false, 'R18-M1: redirect cleared after late sig reconciliation');
+  const warmRestored = hM1.store.rules(kM1).find((r) => r._file === rSigFree._file);
+  const freshRestored = new RuleStore(path.join(dirM1, 'store'), () => {}).rules(kM1).find((r) => r._file === rSigFree._file);
+  assert.equal(warmRestored?._sigs.has(firstLateSig), true, 'R18-M1: warm active rule loaded late first signature into _sigs');
+  assert.equal(freshRestored?._sigs.has(firstLateSig), true, 'R18-M1: fresh active rule loaded late first signature into _sigs');
+
+  // R18-M2: probeHardLink fstatSync failure refuses to unlink replacement entry when ownership identity was never established!
+  const dirM2 = tmp();
+  const sM2 = new RuleStore(path.join(dirM2, 'store'), () => {});
+  const srcM2 = path.join(dirM2, 'store', 'p-sess');
+  const dstM2 = path.join(srcM2, 'superseded');
+  fs.mkdirSync(dstM2, { recursive: true });
+  const origOpenM2 = fs.openSync;
+  const origFstatM2 = fs.fstatSync;
+  let capturedProbePath = null;
+  let probeFd = null;
+  fs.openSync = (p, ...rest) => {
+    const fd = origOpenM2.call(fs, p, ...rest);
+    if (String(p).includes('.hl-probe-')) { capturedProbePath = String(p); probeFd = fd; }
+    return fd;
+  };
+  fs.fstatSync = (fd, opts) => {
+    if (fd === probeFd) {
+      // Simulate replacement entry planted at capturedProbePath and fstat failing!
+      fs.writeFileSync(`${capturedProbePath}.repl`, 'foreign-replacement');
+      fs.renameSync(`${capturedProbePath}.repl`, capturedProbePath);
+      throw Object.assign(new Error('fstat EIO'), { code: 'EIO' });
+    }
+    return origFstatM2.call(fs, fd, opts);
+  };
+  try {
+    assert.equal(sM2.probeHardLink(srcM2, dstM2).ok, false, 'R18-M2: fstatSync failure fails probe');
+    assert.equal(fs.readFileSync(capturedProbePath, 'utf8'), 'foreign-replacement', 'R18-M2: replacement entry preserved untouched when ownership identity was not established');
+  } finally {
+    fs.openSync = origOpenM2;
+    fs.fstatSync = origFstatM2;
+  }
+
+  // R18-M3: Replay validates appended .sigs records from the single already-read buffer (ZERO second read of the .sigs file)!
+  const dirM3 = tmp();
+  const hM3 = makeHarness(dirM3, { hardCap: 9000 });
+  const cM3 = claudeConv(20);
+  const kM3 = sessionKey(cM3);
+  const rM3 = await hM3.t.run(kM3, cM3, 5e5, true);
+  assert.equal(hM3.store.addSig(rM3, `${'e'.repeat(32)}:${'5'.repeat(16)}`), true);
+  const planM3 = hM3.store.planSupersedeManifest(
+    kM3, new Map([[kM3, new Set([ruleIdOf(rM3)])]]),
+    `000030-${sha('r18m3').slice(0, 16)}.json`, sha('r18m3'), sha('r18m3-b'), false, ruleIdOf(rM3), new Set([kM3]),
+  );
+  // Append a valid extra line AFTER planning so st.size > m.size triggers appended-journal validation!
+  assert.equal(hM3.store.addSig(rM3, `${'f'.repeat(32)}:${'6'.repeat(16)}`), true);
+  hM3.store.writePendingRecovery(kM3, planM3.tx);
+  const origReadM3 = fs.readFileSync;
+  let sigReadsM3 = 0;
+  fs.readFileSync = (p, ...rest) => {
+    if (p === rM3._sigFile) {
+      sigReadsM3++;
+      if (sigReadsM3 >= 2) throw Object.assign(new Error('second read must not happen'), { code: 'EIO' });
+    }
+    return origReadM3.call(fs, p, ...rest);
+  };
+  try {
+    const sM3 = new RuleStore(path.join(dirM3, 'store'), () => {});
+    assert.equal(sM3.reconcilePendingRecovery(kM3), true, 'R18-M3: appended sig validated from single read buffer');
+    assert.equal(sigReadsM3, 1, 'R18-M3: exactly one read of .sigs file during replay');
+  } finally {
+    fs.readFileSync = origReadM3;
+  }
+
+  // R18-M4: Concurrent writer installs canonical file AFTER lstatSync(ENOENT) and immediately BEFORE createPrivate -> createPrivate NEVER overwrites it!
+  const dirM4 = tmp();
+  const hM4 = makeHarness(dirM4, { hardCap: 9000 });
+  const cM4 = claudeConv(20);
+  const kM4 = sessionKey(cM4);
+  const rM4a = await hM4.t.run(kM4, cM4, 5e5, true);
+  hM4.t.onUsage(kM4, { input_tokens: 4000 }, cM4, 4000, ruleIdOf(rM4a));
+  const cM4Mut = claudeConv(35, { editAt: rM4a.keepHead + 3, editText: 'r18m4 concurrent arrival' });
+  assert.equal(await hM4.t.ensureUnder(kM4, cM4Mut), null);
+  const concurrentBytes = JSON.stringify({ ...rM4a, prefixHash: sha('concurrent-unrelated'), summary: `${rM4a.header || ''}CONCURRENT-ARRIVAL-PRESERVED` });
+  let racedPath = null;
+  const origWritePendM4 = hM4.store.writePendingRecovery.bind(hM4.store);
+  const origWriteFileM4 = fs.writeFileSync;
+  let plantOnSubstituted = false;
+  hM4.store.writePendingRecovery = (s, tx) => {
+    racedPath = path.join(dirM4, 'store', s, tx.candidateFile);
+    plantOnSubstituted = true;
+    return origWritePendM4(s, tx);
+  };
+  fs.writeFileSync = (p, ...rest) => {
+    const out = origWriteFileM4.call(fs, p, ...rest);
+    // Inside publish(), SUBSTITUTED is written AFTER lstatSync(ENOENT) and IMMEDIATELY BEFORE createPrivate(file, payload)!
+    if (plantOnSubstituted && path.basename(String(p)) === 'SUBSTITUTED' && racedPath) {
+      plantOnSubstituted = false;
+      origWriteFileM4.call(fs, racedPath, concurrentBytes);
+    }
+    return out;
+  };
+  try {
+    assert.equal(await hM4.t.ensureUnder(kM4, cM4Mut), null, 'R18-M4: createPrivate refused to overwrite concurrently arrived canonical file');
+  } finally {
+    fs.writeFileSync = origWriteFileM4;
+    hM4.store.writePendingRecovery = origWritePendM4;
+  }
+  assert.equal(plantOnSubstituted, false, 'R18-M4: race window fired right before createPrivate');
+  assert.equal(fs.readFileSync(racedPath, 'utf8'), concurrentBytes, 'R18-M4: concurrently arrived canonical file preserved byte-for-byte');
+  assert.ok(fs.existsSync(rM4a._file), 'R18-M4: original victim A preserved active');
+
+  // R18-L1: Direct independent forbidGraft test where cache AND disk AGREE on grafted history!
+  const dirL1 = tmp();
+  const hL1 = makeHarness(dirL1, { hardCap: 9000 });
+  const cL1 = claudeConv(20);
+  const kL1 = sessionKey(cL1);
+  const rL1 = await hL1.t.run(kL1, cL1, 5e5, true);
+  const gObj = JSON.parse(fs.readFileSync(rL1._file, 'utf8'));
+  gObj.hasGraftedHistory = true;
+  fs.writeFileSync(rL1._file, JSON.stringify(gObj));
+  hL1.store.cache.delete(kL1);
+  const rL1Grafted = hL1.store.rules(kL1).find((r) => r._file === rL1._file);
+  assert.equal(rL1Grafted.hasGraftedHistory, true, 'R18-L1: cache and disk agree on grafted history');
+  assert.throws(
+    () => hL1.store.planSupersedeManifest(
+      kL1, new Map([[kL1, new Set([ruleIdOf(rL1Grafted)])]]),
+      `000030-${sha('r18l1').slice(0, 16)}.json`, sha('r18l1'), sha('r18l1-b'), false, ruleIdOf(rL1Grafted), new Set([kL1]), { forbidGraft: true },
+    ),
+    /carries grafted history; refusing retirement/,
+    'R18-L1: forbidGraft:true independently rejects even when cache and disk agree',
+  );
+  // Permitted case when predecessor carries graft (forbidGraft: false):
+  const allowedPlan = hL1.store.planSupersedeManifest(
+    kL1, new Map([[kL1, new Set([ruleIdOf(rL1Grafted)])]]),
+    `000030-${sha('r18l1').slice(0, 16)}.json`, sha('r18l1'), sha('r18l1-b'), false, ruleIdOf(rL1Grafted), new Set([kL1]), { forbidGraft: false },
+  );
+  assert.equal(allowedPlan.tx.moves.some((m) => m.kind === 'json' && m.srcName === path.basename(rL1._file)), true, 'R18-L1: forbidGraft:false permits retirement when predecessor carries graft');
 });
