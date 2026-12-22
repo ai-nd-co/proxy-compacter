@@ -1523,6 +1523,8 @@ export class RuleStore {
     this.dir = dir; this.log = log; this.cache = new Map();
     this.unresolvedPending = new Set();
     this.activePendingTx = new Set();
+    this.txIncomplete = new Set();
+    this.sigRedirects = new Map();
     this.keepHydrated = Number.isInteger(keepHydrated) && keepHydrated >= 0 ? keepHydrated : KEEP_HYDRATED_RULES;
     this.dehydrateBytes = Number.isFinite(dehydrateBytes) && dehydrateBytes >= 0 ? dehydrateBytes : DEHYDRATE_ATTACHMENTS_BYTES;
   }
@@ -1636,6 +1638,7 @@ export class RuleStore {
           if (this.activePendingTx.has(session)) {
             this.log(`ALARM rule store: unreadable rule ${file} during active recovery transaction (${e.code || e.message}); not quarantining`);
             txReadError = true;
+            this.txIncomplete.add(session);
             continue;
           }
           // A corrupt record is quarantined, not fatal for the other rules of this conversation. Falling back to an
@@ -1659,9 +1662,10 @@ export class RuleStore {
     return this.cache.get(session);
   }
   // Read-only disk verification for recovery activation: confirms the exact canonical candidate file exists on disk
-  // with the expected manifest SHA-256 and in-memory summary generation, and verifies that NO other `.json` file on
-  // disk (even one invisible to a warm cache) shares the same logical `ruleId` or is unreadable.
-  verifyActiveCanonicalCandidate(session, published, expectedSha256 = null) {
+  // with the expected manifest SHA-256 and in-memory summary generation, verifies that NO other `.json` file on disk
+  // (even one invisible to a warm cache) shares the same logical `ruleId` or is unreadable, and ensures every active
+  // `.json` file on disk in `session` (and `legacyKey` if present) was visible to post-publication matching.
+  verifyActiveCanonicalCandidate(session, published, expectedSha256 = null, extraKeys = []) {
     const d = path.join(this.dir, session);
     const pubFile = published?._file;
     const pubId = published ? ruleId(published) : null;
@@ -1683,18 +1687,66 @@ export class RuleStore {
     } catch (e) {
       return { ok: false, reason: `candidate ${pubBase} unreadable (${e.code || e.message})` };
     }
+    const cachedFiles = new Set((this.cache.get(session) || []).map((r) => r._file));
     for (const f of entries) {
       if (f === pubBase) continue;
       const fp = path.join(d, f);
       try {
         if (!fs.lstatSync(fp).isFile()) return { ok: false, reason: `non-regular rule file ${f} in active directory` };
         const r = JSON.parse(fs.readFileSync(fp, 'utf8'));
-        if (validRule(r) && ruleId(r) === pubId) return { ok: false, reason: `conflicting same-ID file ${f} on disk` };
+        if (validRule(r)) {
+          if (ruleId(r) === pubId) return { ok: false, reason: `conflicting same-ID file ${f} on disk` };
+          if (this.cache.has(session) && !cachedFiles.has(fp)) return { ok: false, reason: `active rule file ${f} on disk absent from post-match cache` };
+        }
       } catch (e) {
         return { ok: false, reason: `unreadable rule file ${f} during activation verification (${e.code || e.message})` };
       }
     }
+    for (const k of extraKeys) {
+      if (!k || k === session) continue;
+      const kd = path.join(this.dir, k);
+      let kEntries;
+      try {
+        if (!fs.existsSync(kd)) continue;
+        kEntries = fs.readdirSync(kd).filter((x) => x.endsWith('.json'));
+      } catch (e) {
+        return { ok: false, reason: `cannot list legacy dir ${k} (${e.code || e.message})` };
+      }
+      const kCached = new Set((this.cache.get(k) || []).map((r) => r._file));
+      for (const f of kEntries) {
+        const fp = path.join(kd, f);
+        try {
+          if (!fs.lstatSync(fp).isFile()) return { ok: false, reason: `non-regular legacy rule file ${k}/${f}` };
+          const r = JSON.parse(fs.readFileSync(fp, 'utf8'));
+          if (validRule(r) && this.cache.has(k) && !kCached.has(fp)) return { ok: false, reason: `legacy rule file ${k}/${f} on disk absent from post-match cache` };
+        } catch (e) {
+          return { ok: false, reason: `unreadable legacy rule file ${k}/${f} (${e.code || e.message})` };
+        }
+      }
+    }
     return { ok: true };
+  }
+  // Verify before clearing PENDING_RECOVERY on failed activation that every original planned victim file is present
+  // on disk with its exact planned generation (and append-only valid journal for `.sigs`).
+  verifyManifestOriginalsRestored(tx) {
+    if (!tx || !Array.isArray(tx.moves) || !tx.moves.length) return true;
+    for (const m of tx.moves) {
+      const src = path.join(this.dir, m.key, m.srcName);
+      try {
+        const dg = this.fileDigest(src);
+        if (m.kind === 'sig') {
+          if (dg.size < m.size) return false;
+          const prefixSha = crypto.createHash('sha256').update(fs.readFileSync(src).subarray(0, m.size)).digest('hex');
+          if (prefixSha !== m.sha256) return false;
+          if (dg.size > m.size && readJournal(src).broken) return false;
+        } else if (dg.sha256 !== m.sha256) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+    return true;
   }
   // Durable write-ahead manifest (`<store>/<session>/PENDING_RECOVERY`, no `.json` suffix so older binaries ignore it)
   // written before publishing a recovery candidate and cleared only after calibration commits or clean rollback.
@@ -2192,6 +2244,10 @@ export class RuleStore {
     const current = allowActivePending
       ? (this.cache.has(session) ? this.cache.get(session) : this.rules(session, { reconcile: false }))
       : this.rules(session);
+    if (allowActivePending && this.txIncomplete.has(session)) {
+      this.log(`ALARM rule store: ${session}: refusing publication after incomplete transactional read`);
+      return null;
+    }
     if (this.unresolvedPending.has(session)) {
       this.log(`ALARM rule store: ${session}: refusing publication while PENDING_RECOVERY is unresolved`);
       return null;
@@ -2525,7 +2581,9 @@ export class RuleStore {
   addSig(rule, key) {
     if (rule._sigs.has(key)) return true;
     if (rule._journalBroken) return false;
-    try { appendPrivate(rule._sigFile || sigFileFor(rule._file, rule), `${key}\n`); }
+    const baseSig = rule._sigFile || sigFileFor(rule._file, rule);
+    const targetSig = this.sigRedirects.get(baseSig) || baseSig;
+    try { appendPrivate(targetSig, `${key}\n`); }
     catch (e) {
       rule._journalBroken = true;
       this.log(`ALARM rule store: signature journal write failed (${e.message}); journal frozen, later blocks will not be trusted`);
@@ -2703,7 +2761,9 @@ export class RuleStore {
             const dst = this.moveExclusive(src, supDir, dstFor(x));
             fileMoves.push({ src, dst });
           }
-          setHidden(r, '_sigFile', movedSigDst || reserveUniqueSigPath(supDir, path.basename(origSigFile)));
+          const nextSigFile = movedSigDst || reserveUniqueSigPath(supDir, path.basename(origSigFile));
+          setHidden(r, '_sigFile', nextSigFile);
+          this.sigRedirects.set(origSigFile, nextSigFile);
           moved.add(r);
           for (const fm of fileMoves) executedPlanned.add(`${k}\0${path.basename(fm.src)}`);
           movedRecords.push({ key: k, rule: r, origSigFile, fileMoves });
@@ -2711,6 +2771,7 @@ export class RuleStore {
         } catch (e) {
           const rbFailed = rollbackMoves(fileMoves) + (e?.cleanupFailed ? 1 : 0);
           if (rbFailed > 0) { cacheDirty = true; rollbackFailed += rbFailed; }
+          this.sigRedirects.delete(origSigFile);
           setHidden(r, '_sigFile', origSigFile);
           if (sigEntries.length) r._journalBroken = true;
           this.log(`ALARM rule store: failed to supersede ${r._file} (${e.code || e.message}); ${rbFailed ? 'partial rollback — invalidating cache' : 'rolled back and kept active'}`);
@@ -2750,6 +2811,7 @@ export class RuleStore {
         }
       }
       if (ok) {
+        this.sigRedirects.delete(origSigFile);
         setHidden(rule, '_sigFile', origSigFile);
         const list = this.cache.get(key);
         if (Array.isArray(list) && !list.includes(rule)) this.cache.set(key, [...list, rule]);
@@ -4607,7 +4669,10 @@ export class Trigger {
       }
     }
     const activeTxKeys = pendingTxWritten ? [session, ...(legacyKey && legacyKey !== session ? [legacyKey] : [])] : [];
-    for (const k of activeTxKeys) this.store.activePendingTx.add(k);
+    for (const k of activeTxKeys) {
+      this.store.txIncomplete.delete(k);
+      this.store.activePendingTx.add(k);
+    }
     let published;
     try {
       try {
@@ -4634,10 +4699,15 @@ export class Trigger {
         throw e;
       }
       if (!published) {
-        if (pendingTxWritten && !this.store.clearPendingRecovery(session)) this.store.markUnresolvedPending(session, legacyKey);
+        if (pendingTxWritten) {
+          const originalsOk = !recoveryManifest?.tx?.moves?.length
+            || this.store.verifyManifestOriginalsRestored(recoveryManifest.tx);
+          if (!originalsOk || !this.store.clearPendingRecovery(session)) this.store.markUnresolvedPending(session, legacyKey);
+        }
         if (stackRecovery) {
           const activeSig = this.store.unresolvedPending.has(session) ? (recoveryBaseSig ?? 'unresolved') : this.recoveryRuleSetSig(session, legacyKey);
           state.failedRecovery = { refId, ruleSetSig: activeSig, at: Date.now() };
+          state.nextTryAt = Date.now() + this.retryMs;
         }
         this.log(`ALARM [compact] ${session}: rule publication returned no usable rule; keeping prior state`);
         return null;
@@ -4660,7 +4730,7 @@ export class Trigger {
           if (!isAnon && recoveryByKey?.size) {
             ({ retired, failed, rollbackFailed, movedRecords } = this.store.supersedeRules(recoveryByKey, recoveryManifest?.plannedByKeySrc || null, { strictPlan: pendingTxWritten, plannedMoves: recoveryManifest?.tx?.moves || null, allowActivePending: pendingTxWritten }));
           }
-          if (failed === 0 && rollbackFailed === 0) {
+          if (failed === 0 && rollbackFailed === 0 && !activeTxKeys.some((k) => this.store.txIncomplete.has(k))) {
             postMatch = this.store.matchAnyDetailed(M, session);
           }
         } catch (e) {
@@ -4670,24 +4740,44 @@ export class Trigger {
           this.log(`ALARM [compact] ${session}: hard-cap stack recovery could not activate cleanly (${reason}); restoring prior active stack`);
           let candRbFailed = 0, restFailed = 0;
           if (published === rule) {
-            const candPlan = recoveryManifest?.tx?.candidateSupFile
-              ? new Map([[session, new Map([[candidateFile, recoveryManifest.tx.candidateSupFile]])]])
-              : null;
-            // Roll back ONLY the exact newly created candidate file path (never touching any pre-existing rule under an alternative filename).
-            const rb = this.store.supersedeRules(
-              new Map([[session, new Set([pubId])]]),
-              candPlan,
-              { exactFiles: new Set([published._file]), allowActivePending: pendingTxWritten },
-            );
-            candRbFailed = rb.failed + rb.rollbackFailed + (rb.retired === 0 ? 1 : 0);
-            if (candRbFailed > 0) this.store.cache.delete(session);
+            // Verify persisted candidate bytes still match THIS transaction's planned generation before moving aside;
+            // if replaced by another generation on disk, preserve it in place and hold unresolved fail-closed.
+            const expectedCandSha = recoveryManifest?.tx?.candidateSha256 || null;
+            let candMatchesPlanned = true;
+            let candAbsent = false;
+            try {
+              const actualSha = this.store.fileSha256(published._file);
+              if (expectedCandSha && actualSha !== expectedCandSha) candMatchesPlanned = false;
+            } catch (ce) {
+              if (ce.code === 'ENOENT') candAbsent = true;
+              else candMatchesPlanned = false;
+            }
+            if (!candMatchesPlanned) {
+              this.log(`ALARM [compact] ${session}: refusing live candidate rollback for ${candidateFile}: persisted bytes do not match planned generation; keeping file in place and holding session unresolved`);
+              candRbFailed = 1;
+              this.store.cache.delete(session);
+            } else if (!candAbsent) {
+              const candPlan = recoveryManifest?.tx?.candidateSupFile
+                ? new Map([[session, new Map([[candidateFile, recoveryManifest.tx.candidateSupFile]])]])
+                : null;
+              // Roll back ONLY the exact newly created candidate file path (never touching any pre-existing rule under an alternative filename).
+              const rb = this.store.supersedeRules(
+                new Map([[session, new Set([pubId])]]),
+                candPlan,
+                { exactFiles: new Set([published._file]), allowActivePending: pendingTxWritten },
+              );
+              candRbFailed = rb.failed + rb.rollbackFailed + (rb.retired === 0 ? 1 : 0);
+              if (candRbFailed > 0) this.store.cache.delete(session);
+            }
           }
           if (invalidateCache) this.store.cache.delete(session);
           if (movedRecords.length) {
             ({ failed: restFailed } = this.store.restoreSuperseded(movedRecords));
           }
+          const originalsOk = !recoveryManifest?.tx?.moves?.length
+            || this.store.verifyManifestOriginalsRestored(recoveryManifest.tx);
           if (pendingTxWritten) {
-            if (rollbackFailed === 0 && candRbFailed === 0 && restFailed === 0) {
+            if (rollbackFailed === 0 && candRbFailed === 0 && restFailed === 0 && originalsOk) {
               if (!this.store.clearPendingRecovery(session)) this.store.markUnresolvedPending(session, legacyKey);
             } else {
               this.store.markUnresolvedPending(session, legacyKey);
@@ -4698,11 +4788,12 @@ export class Trigger {
           state.nextTryAt = Date.now() + this.retryMs;
           return null;
         };
+        const txReadIncomplete = activeTxKeys.some((k) => this.store.txIncomplete.has(k));
         const matchedBase = postMatch?.hit?.rule?.alignedFrom || postMatch?.hit?.rule || null;
-        const diskCheck = !activationErr && failed === 0 && rollbackFailed === 0
-          ? this.store.verifyActiveCanonicalCandidate(session, published, recoveryManifest?.tx?.candidateSha256 || null)
-          : { ok: false, reason: 'skipped after prior error' };
-        const usable = !activationErr && failed === 0 && rollbackFailed === 0 && !postMatch?.ambiguous
+        const diskCheck = !activationErr && !txReadIncomplete && failed === 0 && rollbackFailed === 0
+          ? this.store.verifyActiveCanonicalCandidate(session, published, recoveryManifest?.tx?.candidateSha256 || null, legacyKey ? [legacyKey] : [])
+          : { ok: false, reason: txReadIncomplete ? 'incomplete transactional read' : 'skipped after prior error' };
+        const usable = !activationErr && !txReadIncomplete && failed === 0 && rollbackFailed === 0 && !postMatch?.ambiguous
           && diskCheck.ok
           && postMatch?.hit?.session === session
           && matchedBase?._file === published._file
@@ -4710,8 +4801,8 @@ export class Trigger {
           && ruleIdOf(postMatch?.hit?.rule) === pubId;
         if (!usable) {
           return rollbackActivation(
-            activationErr ? `error=${activationErr.message}` : `failed=${failed}, rollbackFailed=${rollbackFailed}, ambiguous=${postMatch?.ambiguous}, disk=${diskCheck.ok ? 'ok' : diskCheck.reason}, matchedFile=${matchedBase?._file ? path.basename(matchedBase._file) : 'none'}`,
-            { invalidateCache: !diskCheck.ok },
+            activationErr ? `error=${activationErr.message}` : `failed=${failed}, rollbackFailed=${rollbackFailed}, txIncomplete=${txReadIncomplete}, ambiguous=${postMatch?.ambiguous}, disk=${diskCheck.ok ? 'ok' : diskCheck.reason}, matchedFile=${matchedBase?._file ? path.basename(matchedBase._file) : 'none'}`,
+            { invalidateCache: !diskCheck.ok || txReadIncomplete },
           );
         }
         // Persist calibration BEFORE advancing live state so an uncommitted recovery can never acquire dependent successors.
@@ -4750,7 +4841,10 @@ export class Trigger {
         this.log(`[compact] ${session}: hard-cap stack recovery published prefixLen=${published.prefixLen} hash=${published.prefixHash.slice(0, 12)} (recovered from prefixLen=${ref.prefixLen} hash=${ref.prefixHash.slice(0, 12)}; retired ${retired} rule(s))`);
       }
     } finally {
-      for (const k of activeTxKeys) this.store.activePendingTx.delete(k);
+      for (const k of activeTxKeys) {
+        this.store.activePendingTx.delete(k);
+        this.store.txIncomplete.delete(k);
+      }
     }
     if (published !== rule) { this.log(`[compact] ${session}: an identical rule already exists; keeping it`); return published; }
     state.compactionMs = rule.made.ms;

@@ -2649,38 +2649,37 @@ test('R11-H1/H2 & R11-M1: warm-cache alt same-ID file & replaced cached canonica
   assert.ok(!fs.existsSync(path.join(dir1, 'store', aKey, path.basename(rp2._file))), 'R11-H1: newly created canonical candidate rolled back');
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir1, 'store', CALIBRATION_FILE), 'utf8'))[aKey]?.applied, ruleIdOf(ra1));
 
-  // R11-H1 (part 2): Reused already-cached canonical file whose persisted bytes on disk changed is rejected and cache invalidated!
+  // R11-H1 (part 2) + R12-L1: Genuine candidateExisted=true with persisted V2 digest on disk + stale cached V1 summary -> rejected specifically by in-memory generation mismatch!
   const dir1b = tmp();
-  const h1b = makeHarness(dir1b, { hardCap: 9000 });
+  const h1b = makeHarness(dir1b, { hardCap: 500 });
   const rb1 = await h1b.t.run(aKey, a1, 5e5, true);
   h1b.t.onUsage(aKey, { input_tokens: 4000 }, a1, 4000, ruleIdOf(rb1));
-  // Pre-seed the canonical file with matching recoveredFrom so publish reuses the cached object, then mutate its bytes on disk while cached!
   const reusedCanon = path.join(dir1b, 'store', aKey, path.basename(rp2._file));
   const reusedObj = JSON.parse(fs.readFileSync(rp2._file, 'utf8'));
-  reusedObj.made = { ...(reusedObj.made || {}), recoveredFrom: ruleIdOf(rb1) };
-  reusedObj.summary = `${reusedObj.header || ''}CACHED-GEN-V1`;
+  reusedObj.made = { ...(reusedObj.made || {}), from: null, recoveredFrom: ruleIdOf(rb1) };
+  reusedObj.summary = `${reusedObj.header || ''}CACHED-GEN-V1 ${'z'.repeat(6000)}`;
   fs.writeFileSync(reusedCanon, JSON.stringify(reusedObj));
   h1b.store.cache.delete(aKey);
-  h1b.store.rules(aKey); // warm cache with CACHED-GEN-V1!
-  // Now replace the canonical file on disk with different summary bytes (still same ruleId & recoveredFrom) WITHOUT invalidating cache!
-  const replacedObj = { ...reusedObj, summary: `${reusedObj.header || ''}REPLACED-DISK-GEN-V2` };
-  fs.writeFileSync(reusedCanon, JSON.stringify(replacedObj));
-  // Force ensureUnder to run recovery (temporarily match rb1 misses by removing reusedCanon from match? Wait: reusedCanon already matches a2 -> mutate disk during publish instead!).
-  fs.rmSync(reusedCanon);
-  h1b.store.cache.delete(aKey);
+  h1b.store.rules(aKey); // warm cache with V1!
+  // Replace canonical file on disk with V2 (different summary, same ruleId & recoveredFrom) BEFORE candidate planning, WITHOUT invalidating cache!
+  const replacedObj = { ...reusedObj, summary: `${reusedObj.header || ''}REPLACED-DISK-GEN-V2 ${'z'.repeat(6000)}` };
+  const v2Bytes = JSON.stringify(replacedObj);
+  fs.writeFileSync(reusedCanon, v2Bytes);
+  const v2Sha = createHash('sha256').update(v2Bytes).digest('hex');
   assert.equal(await h1b.t.ensureUnder(aKey, a2), null);
-  // Seed cache with V1 right before writePendingRecovery, while disk holds V2!
+  let capturedTx1b = null;
   const origWritePending1b = h1b.store.writePendingRecovery.bind(h1b.store);
   h1b.store.writePendingRecovery = (s, tx) => {
-    fs.writeFileSync(reusedCanon, JSON.stringify(reusedObj));
-    h1b.store.cache.delete(aKey);
-    h1b.store.rules(aKey); // warm cache with V1
-    fs.writeFileSync(reusedCanon, JSON.stringify(replacedObj)); // disk now has V2 while cache holds V1!
+    capturedTx1b = tx;
     return origWritePending1b(s, tx);
   };
+  h1b.logs.length = 0;
   const res1b = await h1b.t.ensureUnder(aKey, a2);
   h1b.store.writePendingRecovery = origWritePending1b;
-  assert.equal(res1b, null, 'R11-H1: stale cached canonical candidate mismatching persisted disk bytes rejected');
+  assert.equal(res1b, null, 'R11-H1/R12-L1: stale cached V1 rejected even when candidateExisted=true & disk SHA matches V2');
+  assert.equal(capturedTx1b?.candidateExisted, true, 'R12-L1: manifest captured candidateExisted=true');
+  assert.equal(capturedTx1b?.candidateSha256, v2Sha, 'R12-L1: manifest captured persisted V2 digest');
+  assert.ok(h1b.logs.some((l) => l.includes('differs from in-memory generation')), 'R12-L1: rejected specifically by in-memory generation mismatch');
   assert.ok(!h1b.store.rules(aKey).some((r) => r.summary.includes('CACHED-GEN-V1')), 'R11-H1: stale cached V1 generation evicted');
   assert.ok(h1b.store.rules(aKey).some((r) => r.summary.includes('REPLACED-DISK-GEN-V2')), 'R11-H1: cache refreshed to persisted V2 generation');
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir1b, 'store', CALIBRATION_FILE), 'utf8'))[aKey]?.applied, ruleIdOf(rb1));
@@ -2735,9 +2734,24 @@ test('R11-H1/H2 & R11-M1: warm-cache alt same-ID file & replaced cached canonica
       const keys = h2.store.summaryThinkingKeys(k2);
       assert.ok(keys && keys.has('f'.repeat(32)), 'R11-H2 (eio): victim signatures remain recoverable');
     } else {
-      // Restore missing JSON to prove sigs were never destroyed and store remains clean.
+      // R12-H2: Before manual repair of missing victim JSON, PENDING_RECOVERY MUST stay on disk & fail closed across match, publish, blocking run, and summaryThinkingKeys!
+      assert.ok(fs.existsSync(h2.store.pendingRecoveryFile(k2)), 'R12-H2: PENDING_RECOVERY retained while planned victim is missing');
+      assert.equal(h2.store.unresolvedPending.has(k2), true, 'R12-H2: session held unresolved');
+      const blockedM = h2.store.matchAnyDetailed(c2.messages, k2);
+      assert.equal(blockedM.ambiguous, true, 'R12-H2: matching fails closed before repair');
+      assert.equal(blockedM.hit, null);
+      assert.equal(h2.store.publish(k2, { ...r2a, prefixLen: r2a.prefixLen + 2, prefixHash: sha('r12h2-pub') }), null, 'R12-H2: ordinary publish refused before repair');
+      assert.equal(await h2.t.ensureUnder(k2, c2Mut), null, 'R12-H2: blocking recovery refused before repair');
+      assert.equal(h2.store.summaryThinkingKeys(k2), null, 'R12-H2: summaryThinkingKeys reports incomplete state before repair');
+      // Restore original JSON -> SAME running store heals automatically without manual cache invalidation, and fresh store matches too!
       fs.writeFileSync(r2a._file, savedVictimBytes);
       assert.ok(fs.existsSync(origSigPath), 'R11-H2 (missing): victim .sigs journal preserved');
+      const healedM = h2.store.matchAnyDetailed(c2.messages, k2);
+      assert.equal(healedM.ambiguous, false, 'R12-H2: same running store healed automatically after restoring original JSON');
+      assert.equal(ruleIdOf(healedM.hit?.rule), ruleIdOf(r2a));
+      assert.ok(!fs.existsSync(h2.store.pendingRecoveryFile(k2)), 'R12-H2: PENDING_RECOVERY cleared once restored');
+      const freshS = new RuleStore(path.join(dir2, 'store'), () => {});
+      assert.equal(ruleIdOf(freshS.matchAnyDetailed(c2.messages, k2).hit?.rule), ruleIdOf(r2a), 'R12-H2: fresh store matches restored victim cleanly');
     }
   }
 
@@ -2769,4 +2783,123 @@ test('R11-H1/H2 & R11-M1: warm-cache alt same-ID file & replaced cached canonica
   assert.equal(walPresentDuringPostMatch, true, 'R11-M1: post-publish matchAnyDetailed did NOT self-reconcile or clear live PENDING_RECOVERY');
   assert.ok(r3b, 'R11-M1: recovery completed cleanly after post-publish cache eviction');
   assert.equal(h3.store.activePendingTx.size, 0, 'R11-M1: activePendingTx cleaned up in finally');
+});
+
+test('R12-H1 & R12-M1/M2: transactional EIO on competing Gemini fork refuses activation without hiding fork; late addSig after cache eviction redirects to superseded/.sigs; live rollback preserves replaced candidate bytes and holds unresolved', async () => {
+  // R12-H1: Unrelated unbackfilled Gemini fork B hits one-shot EIO during transactional reload after cache eviction -> MUST NOT publish/cache incomplete list or commit C!
+  const dir1 = tmp();
+  const h1 = makeHarness(dir1, { hardCap: 9000 });
+  const imgA = Buffer.from('r12h1-fork-a').toString('base64');
+  const imgB = Buffer.from('r12h1-fork-b').toString('base64');
+  const makeGem = (turns, imgData, extraEvict = new Set()) => {
+    const contents = [];
+    for (let i = 0; i < turns; i++) {
+      const parts = [{ text: `turn ${i} ${'w'.repeat(2400)}` }];
+      if (i === 4 && !extraEvict.has(i)) parts.push({ inlineData: { mimeType: 'image/png', data: imgData } });
+      contents.push({ role: i % 2 === 0 ? 'user' : 'model', parts });
+    }
+    const raw = { project: 'proj-r12h1', request: { contents } };
+    const conv = geminiToCanonical(raw);
+    return { body: { [GEMINI_PROTOCOL]: true, _geminiRaw: raw, tools: [{}], messages: conv.messages }, key: geminiSessionKey(raw, conv.messages) };
+  };
+  const gA = makeGem(18, imgA);
+  const gB = makeGem(18, imgB);
+  const rA = await h1.t.run(gA.key, gA.body, 5e5, true);
+  const rB = await h1.t.run(gB.key, gB.body, 5e5, true);
+  // Strip mediaOmit from both rA and rB (simulating legacy unbackfilled Gemini forks) and mark rA applied.
+  for (const r of [rA, rB]) {
+    const o = JSON.parse(fs.readFileSync(r._file, 'utf8'));
+    delete o.mediaOmit;
+    fs.writeFileSync(r._file, JSON.stringify(o));
+  }
+  h1.store.cache.delete(gA.key);
+  h1.t.onUsage(gA.key, { input_tokens: 4000 }, gA.body, 4000, ruleIdOf(rA));
+  const gAEvict = makeGem(28, imgA, new Set([4]));
+  assert.equal(await h1.t.ensureUnder(gA.key, gAEvict.body), null);
+  const origWritePending1 = h1.store.writePendingRecovery.bind(h1.store);
+  const origReadFile1 = fs.readFileSync;
+  let failForkBOnce = false;
+  h1.store.writePendingRecovery = (s, tx) => {
+    origWritePending1(s, tx);
+    h1.store.cache.delete(gA.key);
+    failForkBOnce = true;
+  };
+  fs.readFileSync = (p, ...rest) => {
+    if (failForkBOnce && p === rB._file) {
+      failForkBOnce = false;
+      throw Object.assign(new Error('one-shot fork-B EIO'), { code: 'EIO' });
+    }
+    return origReadFile1.call(fs, p, ...rest);
+  };
+  let res1;
+  try {
+    res1 = await h1.t.ensureUnder(gA.key, gAEvict.body);
+  } finally {
+    fs.readFileSync = origReadFile1;
+    h1.store.writePendingRecovery = origWritePending1;
+  }
+  assert.equal(res1, null, 'R12-H1: incomplete transactional read on competing fork B refused publication/activation');
+  assert.ok(fs.existsSync(rA._file) && fs.existsSync(rB._file), 'R12-H1: both rA and competing fork rB preserved intact on disk');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir1, 'store', CALIBRATION_FILE), 'utf8'))[gA.key]?.applied, ruleIdOf(rA), 'R12-H1: calibration retained rA');
+  const fresh1 = new RuleStore(path.join(dir1, 'store'), () => {});
+  assert.equal(fresh1.rules(gA.key).length, 2, 'R12-H1: fresh store sees exact same 2 intact rules with zero hidden candidate');
+
+  // R12-M1: Late addSig on an OLD stale rule object A1 after cache eviction & retirement redirects into superseded/.sigs!
+  const dirM1 = tmp();
+  const hM1 = makeHarness(dirM1, { hardCap: 9000 });
+  const cM1 = claudeConv(20);
+  const kM1 = sessionKey(cM1);
+  const rA1 = await hM1.t.run(kM1, cM1, 5e5, true);
+  hM1.t.onUsage(kM1, { input_tokens: 4000 }, cM1, 4000, ruleIdOf(rA1));
+  const origActiveSigPath = rA1._sigFile;
+  const cM1Mut = claudeConv(35, { editAt: rA1.keepHead + 3, editText: 'r12m1 late sig' });
+  assert.equal(await hM1.t.ensureUnder(kM1, cM1Mut), null);
+  // Evict cache before retirement so supersedeRules operates on a newly reconstructed object A2 while we still hold A1!
+  const origWritePendingM1 = hM1.store.writePendingRecovery.bind(hM1.store);
+  hM1.store.writePendingRecovery = (s, tx) => {
+    origWritePendingM1(s, tx);
+    hM1.store.cache.delete(kM1);
+  };
+  const rNewM1 = await hM1.t.ensureUnder(kM1, cM1Mut);
+  hM1.store.writePendingRecovery = origWritePendingM1;
+  assert.ok(rNewM1, 'R12-M1: recovery succeeded after cache eviction');
+  // Now deliver a late signature using the OLD pre-eviction rule reference rA1!
+  const lateSigKey = `${'a'.repeat(32)}:${'9'.repeat(16)}`;
+  assert.equal(hM1.store.addSig(rA1, lateSigKey), true, 'R12-M1: late addSig on old object A1 succeeded');
+  assert.ok(!fs.existsSync(origActiveSigPath), 'R12-M1: did NOT recreate orphan .sigs in active dir');
+  const freshM1 = new RuleStore(path.join(dirM1, 'store'), () => {});
+  const keysM1 = freshM1.summaryThinkingKeys(kM1);
+  assert.ok(keysM1 && keysM1.has('a'.repeat(32)), 'R12-M1: fresh summaryThinkingKeys discovers late signature in superseded/.sigs');
+
+  // R12-M2: Newly published candidate replaced on disk before failed activation -> live rollback MUST preserve replaced bytes in place & hold unresolved!
+  const dirM2 = tmp();
+  const hM2 = makeHarness(dirM2, { hardCap: 9000 });
+  const cM2 = claudeConv(20);
+  const kM2 = sessionKey(cM2);
+  const rM2a = await hM2.t.run(kM2, cM2, 5e5, true);
+  hM2.t.onUsage(kM2, { input_tokens: 4000 }, cM2, 4000, ruleIdOf(rM2a));
+  const cM2Mut = claudeConv(35, { editAt: rM2a.keepHead + 3, editText: 'r12m2 replaced cand' });
+  assert.equal(await hM2.t.ensureUnder(kM2, cM2Mut), null);
+  const origPubM2 = hM2.store.publish.bind(hM2.store);
+  let replacedCandPath = null;
+  let replacedCandBytes = null;
+  hM2.store.publish = (s, rule, opts) => {
+    const p = origPubM2(s, rule, opts);
+    if (p) {
+      replacedCandPath = p._file;
+      const o = JSON.parse(fs.readFileSync(p._file, 'utf8'));
+      o.summary = `${o.header || ''}EXTERNAL-REPLACEMENT-GEN`;
+      replacedCandBytes = JSON.stringify(o);
+      fs.writeFileSync(p._file, replacedCandBytes);
+    }
+    return p;
+  };
+  const resM2 = await hM2.t.ensureUnder(kM2, cM2Mut);
+  hM2.store.publish = origPubM2;
+  assert.equal(resM2, null, 'R12-M2: disk mismatch rejected activation');
+  assert.ok(fs.existsSync(replacedCandPath), 'R12-M2: replaced candidate bytes preserved in place (NOT moved to superseded/)');
+  assert.equal(fs.readFileSync(replacedCandPath, 'utf8'), replacedCandBytes, 'R12-M2: replaced candidate content untouched');
+  assert.ok(fs.existsSync(hM2.store.pendingRecoveryFile(kM2)), 'R12-M2: PENDING_RECOVERY retained while candidate ownership is unresolved');
+  assert.equal(hM2.store.unresolvedPending.has(kM2), true, 'R12-M2: session held unresolved fail-closed');
+  assert.equal(hM2.store.matchAnyDetailed(cM2Mut.messages, kM2).ambiguous, true, 'R12-M2: immediate rematch fails closed');
 });

@@ -506,30 +506,34 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    each planned file's presence and generation for the conversation's own uncarried `made.from` lineage into
    `<store>/<session>/superseded/` without deleting files, never touching unrelated branches, borrowed rules of other
    conversations, or pre-existing rules in shared anonymous directories, keeping JSON and sidecars on one collision-free
-   stem, redirecting in-flight `.sigs` writes into `superseded/`, and keeping `superseded/*.sigs` readable by
-   `summaryThinkingKeys` (failing closed / marking frozen whenever a session directory has unresolved pending recovery)
-   and superseded rules (including moved `.resume`/`.resume2`/`.media-omit` sidecars) resolvable by `ruleById` for
-   borrowers. Calibration persistence (`calibration.json`, guarded against overwriting corrupt files, coercing or
-   overwriting repaired per-session invalid entries even before first session initialization or during transient refresh
-   read errors while retaining dirty updates for retry, overwriting authoritative calibration with provisional defaults
-   when a transient read error recovers during a save, or pruning dormant pending sessions unless `PENDING_RECOVERY` is
-   positively proven absent via `ENOENT`, and holding provisional applied-rule transitions and compaction until
-   whole-file or per-session repair rehydrates authoritative state) runs before committing live `applied` state;
-   live transaction publication, retirement, post-publish matching, and rollback run under transaction-scoped ownership
-   (`activePendingTx`, avoiding self-reconciliation and corrupt-rule quarantine on cache misses or transient read errors
-   while the transaction owns `PENDING_RECOVERY`), strict retirement enforces complete planned-move accounting so a
-   missing or transiently unreadable planned victim can never be silently skipped, and post-publish activation verifies
-   directly against disk (independent of warm cache) that the canonical candidate matches its manifest SHA-256 and
-   in-memory generation with no conflicting same-ID alternative `.json` file in the directory; if
-   preflight, manifest planning, publication (retaining `PENDING_RECOVERY` and marking the session unresolved after a
-   thrown journaled publication unless genuine `ENOENT` proves the newly created candidate is absent), retirement
-   (propagating any failed hard-link cleanup as incomplete rollback with cache invalidation), post-publish matching, or
-   calibration persistence fails, only the exact newly created candidate file (including on anonymous recovery, never
-   touching pre-existing rules under alternative filenames) is moved into `superseded/`, previously retired files are
-   restored (retaining `PENDING_RECOVERY` and holding the session fail-closed with cache invalidation if rollback,
-   post-write publish cleanup, or journal removal fails), and repeated attempts for an unchanged active rule set
-   (preserving the pre-activation rule-set signature across unresolved reconciliation) across the session and any legacy
-   Gemini key are bounded by `retryMs`. Once calibration commits, `PENDING_RECOVERY` is cleared (or if removal fails, the session
+   stem, redirecting in-flight `.sigs` writes into `superseded/` across cache evictions via shared path redirection
+   (`sigRedirects`), and keeping `superseded/*.sigs` readable by `summaryThinkingKeys` (failing closed / marking frozen
+   whenever a session directory has unresolved pending recovery) and superseded rules (including moved
+   `.resume`/`.resume2`/`.media-omit` sidecars) resolvable by `ruleById` for borrowers. Calibration persistence
+   (`calibration.json`, guarded against overwriting corrupt files, coercing or overwriting repaired per-session invalid
+   entries even before first session initialization or during transient refresh read errors while retaining dirty
+   updates for retry, overwriting authoritative calibration with provisional defaults when a transient read error
+   recovers during a save, or pruning dormant pending sessions unless `PENDING_RECOVERY` is positively proven absent via
+   `ENOENT`, and holding provisional applied-rule transitions and compaction until whole-file or per-session repair
+   rehydrates authoritative state) runs before committing live `applied` state; live transaction publication,
+   retirement, post-publish matching, and rollback run under transaction-scoped ownership (`activePendingTx`, avoiding
+   self-reconciliation and corrupt-rule quarantine on cache misses or transient read errors while tracking
+   `txIncomplete` so an incomplete transactional read can never publish, cache, or activate a partial rule set), strict
+   retirement enforces complete planned-move accounting so a missing or transiently unreadable planned victim can never
+   be silently skipped, and post-publish activation verifies directly against disk (independent of warm cache) that the
+   canonical candidate matches its manifest SHA-256 and in-memory generation with no conflicting same-ID alternative
+   `.json` file or uncached active/legacy competitor on disk; if preflight, manifest planning, publication (retaining
+   `PENDING_RECOVERY` and marking the session unresolved after a thrown journaled publication unless genuine `ENOENT`
+   proves the newly created candidate is absent), retirement (propagating any failed hard-link cleanup as incomplete
+   rollback with cache invalidation), post-publish matching, or calibration persistence fails, only the exact newly
+   created candidate file whose persisted digest still matches the planned generation (including on anonymous recovery,
+   never touching pre-existing rules under alternative filenames or external replacement bytes) is moved into
+   `superseded/`, previously retired files are restored, and `PENDING_RECOVERY` is cleared only after verifying all
+   planned original victim files are intact on disk (retaining `PENDING_RECOVERY` and holding the session fail-closed
+   with cache invalidation if rollback, candidate ownership verification, victim presence/digest verification, post-write
+   publish cleanup, or journal removal fails), and repeated attempts for an unchanged active rule set (preserving the
+   pre-activation rule-set signature across unresolved reconciliation) across the session and any legacy Gemini key are
+   bounded by `retryMs`. Once calibration commits, `PENDING_RECOVERY` is cleared (or if removal fails, the session
    stays unresolved with invalidated cache — blocking matching, publication, calibration writes, and late `onUsage`
    applied-rule regressions — until cleanup succeeds). Across process interruptions (temp-file atomic replace without
    explicit fsync; power-loss durability is not claimed), the next store load replays the manifest file-by-file and
