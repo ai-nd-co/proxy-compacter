@@ -1847,18 +1847,22 @@ export class RuleStore {
       if (!Array.isArray(raw.allowedKeys) || !raw.allowedKeys.includes(session)
         || !raw.allowedKeys.every((k) => this.isAllowedVictimKey(session, k))) return false;
       if (!Array.isArray(raw.moves)) return false;
+      const norm = (x) => x.toLowerCase();
+      const normSess = norm(session);
+      const normCandFile = norm(raw.candidateFile);
+      const normCandSup = norm(raw.candidateSupFile);
       const seenSrc = new Set(), seenDst = new Set(), jsonStems = new Map();
       for (const m of raw.moves) {
         if (!m || typeof m !== 'object' || !raw.allowedKeys.includes(m.key) || !validKind(m.kind)) return false;
         if (!safeName(m.srcName) || !safeName(m.dstName) || !isHex64(m.sha256)) return false;
-        // Candidate path and its rollback destination must be strictly disjoint from all victim moves.
-        if (m.key === session && (m.srcName === raw.candidateFile || m.dstName === raw.candidateSupFile)) return false;
-        const sk = `${m.key}:${m.srcName}`, dk = `${m.key}:${m.dstName}`;
+        // Candidate path and its rollback destination must be strictly disjoint from all victim moves (including case-insensitive aliases).
+        if (norm(m.key) === normSess && (norm(m.srcName) === normCandFile || norm(m.dstName) === normCandSup)) return false;
+        const sk = `${norm(m.key)}:${norm(m.srcName)}`, dk = `${norm(m.key)}:${norm(m.dstName)}`;
         if (seenSrc.has(sk) || seenDst.has(dk)) return false;
         seenSrc.add(sk); seenDst.add(dk);
         if (m.kind === 'json') {
           if (!m.srcName.endsWith('.json') || !m.dstName.endsWith('.json')) return false;
-          jsonStems.set(sk, m.dstName);
+          jsonStems.set(`${m.key}:${m.srcName}`, m.dstName);
         } else if (m.kind === 'sig') {
           if (!Number.isInteger(m.size) || m.size < 0) return false;
         }
@@ -2034,35 +2038,39 @@ export class RuleStore {
       this.log(`[compact] rule store: ${session}: completed committed PENDING_RECOVERY retirement on load`);
       return true;
     }
-    // Uncommitted crash: move newly published uncommitted candidate aside and restore every planned victim file-by-file.
-    if (!raw.candidateExisted) {
-      const candSrc = path.join(sessDir, raw.candidateFile);
-      const candCheck = verifyCandidateFile(candSrc);
-      if (candCheck.status === 'error') {
-        this.log(`ALARM rule store: ${session}: PENDING_RECOVERY unverifiable or unexpected candidate at ${candSrc} (${candCheck.error}); holding fail-closed`);
+    // Uncommitted crash: verify candidate (preserve verified pre-existing reuse; move newly published candidate aside)
+    // and restore every planned victim file-by-file.
+    const candSrc = path.join(sessDir, raw.candidateFile);
+    const candCheck = verifyCandidateFile(candSrc);
+    if (raw.candidateExisted) {
+      if (candCheck.status !== 'verified') {
+        this.log(`ALARM rule store: ${session}: PENDING_RECOVERY reused pre-existing candidate at ${candSrc} failed verification (${candCheck.error}); holding fail-closed`);
         ok = false;
-      } else if (candCheck.status === 'verified') {
-        let entries = [];
-        try { entries = fs.readdirSync(sessDir); } catch { ok = false; }
-        const candSidecars = entries.filter((x) => x === `${raw.candidateFile}.resume` || x === `${raw.candidateFile}.resume2` || x === `${raw.candidateFile}.media-omit` || (x.startsWith(`${raw.candidateFile}.`) && x.endsWith('.sigs')));
-        const moveCandFile = (srcName, dstName) => {
-          const s = path.join(sessDir, srcName);
-          const t = path.join(sessSupDir, dstName);
-          const ss = fileState(s), ts = fileState(t);
-          if (ss.error || ts.error) { ok = false; return; }
-          if (!ss.exists) return;
-          if (ts.exists && ss.sha256 === ts.sha256) {
-            try { fs.unlinkSync(s); } catch { ok = false; }
-            return;
-          }
-          try { this.moveExclusive(s, sessSupDir, dstName); } catch (e) {
-            this.log(`ALARM rule store: ${session}: PENDING_RECOVERY candidate move failed ${s} -> ${t} (${e.code || e.message})`);
-            ok = false;
-          }
-        };
-        moveCandFile(raw.candidateFile, raw.candidateSupFile);
-        for (const x of candSidecars) moveCandFile(x, `${raw.candidateSupFile}${x.slice(raw.candidateFile.length)}`);
       }
+    } else if (candCheck.status === 'error') {
+      this.log(`ALARM rule store: ${session}: PENDING_RECOVERY unverifiable or unexpected candidate at ${candSrc} (${candCheck.error}); holding fail-closed`);
+      ok = false;
+    } else if (candCheck.status === 'verified') {
+      let entries = [];
+      try { entries = fs.readdirSync(sessDir); } catch { ok = false; }
+      const candSidecars = entries.filter((x) => x === `${raw.candidateFile}.resume` || x === `${raw.candidateFile}.resume2` || x === `${raw.candidateFile}.media-omit` || (x.startsWith(`${raw.candidateFile}.`) && x.endsWith('.sigs')));
+      const moveCandFile = (srcName, dstName) => {
+        const s = path.join(sessDir, srcName);
+        const t = path.join(sessSupDir, dstName);
+        const ss = fileState(s), ts = fileState(t);
+        if (ss.error || ts.error) { ok = false; return; }
+        if (!ss.exists) return;
+        if (ts.exists && ss.sha256 === ts.sha256) {
+          try { fs.unlinkSync(s); } catch { ok = false; }
+          return;
+        }
+        try { this.moveExclusive(s, sessSupDir, dstName); } catch (e) {
+          this.log(`ALARM rule store: ${session}: PENDING_RECOVERY candidate move failed ${s} -> ${t} (${e.code || e.message})`);
+          ok = false;
+        }
+      };
+      moveCandFile(raw.candidateFile, raw.candidateSupFile);
+      for (const x of candSidecars) moveCandFile(x, `${raw.candidateSupFile}${x.slice(raw.candidateFile.length)}`);
     }
     for (const m of raw.moves) {
       const kd = path.join(this.dir, m.key);
@@ -2112,7 +2120,7 @@ export class RuleStore {
   }
   // Publish a new rule. Rules are identified by prefix length AND hash; a published rule is immutable, so an
   // existing rule with the same identity wins.
-  publish(session, rule, { allowActivePending = false } = {}) {
+  publish(session, rule, { allowActivePending = false, serialized = null } = {}) {
     if ((!allowActivePending && !this.reconcilePendingRecovery(session)) || this.unresolvedPending.has(session)) {
       this.log(`ALARM rule store: ${session}: refusing publication while PENDING_RECOVERY is unresolved`);
       return null;
@@ -2149,7 +2157,7 @@ export class RuleStore {
     }
     // Durable marker: this conversation has been substituted at least once (see everSubstituted).
     fs.writeFileSync(path.join(d, 'SUBSTITUTED'), '', { mode: 0o600 });
-    writeFileAtomic(file, serializeRuleForDisk(rule));
+    writeFileAtomic(file, typeof serialized === 'string' ? serialized : serializeRuleForDisk(rule));
     rule._file = file; rule._sigs = new Set(); rule._journalBroken = false;
     setHidden(rule, '_sigFile', sigFileFor(file, rule));
     setHidden(rule, '_dehydrated', false);
@@ -2476,7 +2484,7 @@ export class RuleStore {
   // Verify that every target directory for retirement is a real directory and that `<dir>/superseded` is a writable
   // real directory. Runs in two passes (validate ALL targets first with zero writes, then create any missing
   // `superseded/` dirs) so a blocked target aborts without creating stray directories elsewhere.
-  preflightSupersede(byKey) {
+  preflightSupersede(byKey, { create = true } = {}) {
     if (!(byKey instanceof Map) || !byKey.size) return { ok: true };
     const toCreate = [];
     for (const [k, ruleIds] of byKey) {
@@ -2501,6 +2509,7 @@ export class RuleStore {
         toCreate.push(supDir);
       }
     }
+    if (!create) return { ok: true };
     for (const supDir of toCreate) {
       try {
         fs.mkdirSync(supDir, { mode: 0o700 });
@@ -2727,7 +2736,13 @@ export class RuleStore {
     const dirs = fs.existsSync(this.dir) ? fs.readdirSync(this.dir).filter((x) => x === session || (sid !== 'default' && x.startsWith(`${sid}-`))) : [];
     const keys = new Set();
     for (const d of dirs) {
-      for (const r of this.rules(d)) {
+      const activeRules = this.rules(d);
+      // If pending recovery for this directory is unresolved, active journals are unavailable: fail closed / mark frozen.
+      if (this.unresolvedPending.has(d)) {
+        if (!partial) return null;
+        keys.frozen = true;
+      }
+      for (const r of activeRules) {
         if (r._journalBroken) { if (!partial) return null; keys.frozen = true; }
         for (const k of r._sigs) keys.add(k.split(':')[0]);
       }
@@ -2983,13 +2998,16 @@ export class Trigger {
     if (!this.state.has(session)) {
       // a restart keeps the calibration and the stack to carry on (CALIBRATION_FILE)
       const saved = this.calibration().get(session);
-      this.state.set(session, { session, lock: null, lastBody: null, nextTryAt: 0, scale: saved?.scale ?? 1, applied: saved?.applied ?? null, appliedSeq: 0, usageSeq: 0, hubName: saved?.hubName ?? null, lastReqSeq: 0, refMisses: 0, refMissFor: saved?.applied ?? null, refMissReqSeq: null, lastMissSeq: 0, lastMissAt: 0, refGen: 0, failedRecovery: null, calibProvisional: Boolean(this.calibLoadFailed) });
+      const provisional = Boolean(this.calibLoadFailed || this.preservedRawCalib?.has(session));
+      this.state.set(session, { session, lock: null, lastBody: null, nextTryAt: 0, scale: saved?.scale ?? 1, applied: saved?.applied ?? null, appliedSeq: 0, usageSeq: 0, hubName: saved?.hubName ?? null, lastReqSeq: 0, refMisses: 0, refMissFor: saved?.applied ?? null, refMissReqSeq: null, lastMissSeq: 0, lastMissAt: 0, refGen: 0, failedRecovery: null, calibProvisional: provisional });
       if (saved?.usage) this.state.get(session).usageSample = { ...saved.usage };
     } else {
       const s = this.state.get(session);
       if (s.calibProvisional) {
-        const saved = this.calibration().get(session);
-        if (!this.calibLoadFailed) {
+        if (this.calibLoadFailed) this.calibration();
+        else this.refreshPreservedCalibration();
+        if (!this.calibLoadFailed && !this.preservedRawCalib?.has(session)) {
+          const saved = this.calib?.get(session);
           s.calibProvisional = false;
           if (saved) {
             if (s.applied === null && saved.applied) { s.applied = saved.applied; s.refMissFor = saved.applied; s.refGen++; }
@@ -3005,6 +3023,45 @@ export class Trigger {
 
   // --- calibration and applied rule across restarts (CALIBRATION_FILE) ---
   calibrationFile() { return path.join(this.store.dir, CALIBRATION_FILE); }
+  parseCalibrationEntry(v) {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+    if (v.applied !== undefined && v.applied !== null && !(typeof v.applied === 'string' && /^[0-9a-f]{64}$/.test(v.applied))) return null;
+    const scale = Number.isFinite(v.scale) && v.scale >= 1 && v.scale <= 4 ? v.scale : 1;
+    const applied = typeof v.applied === 'string' && /^[0-9a-f]{64}$/.test(v.applied) ? v.applied : null;
+    const hubName = typeof v.hubName === 'string' && VALID_HUB_NAME.test(v.hubName) ? v.hubName : null;
+    const u = v.usage, rule = u?.appliedHash;
+    const usage = u && typeof u === 'object' && Number.isFinite(u.total) && u.total > 0 && Number.isFinite(u.at) && u.at > 0
+      && (rule === null || (typeof rule === 'string' && /^[0-9a-f]{64}$/.test(rule))) ? { at: u.at, total: u.total, appliedHash: rule } : null;
+    return { scale, applied, at: Number.isFinite(v.at) ? v.at : 0, ...(usage ? { usage } : {}), ...(hubName ? { hubName } : {}) };
+  }
+  refreshPreservedCalibration() {
+    if (!this.preservedRawCalib?.size || !this.store?.dir) return;
+    const file = this.calibrationFile();
+    let o;
+    try {
+      o = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!o || typeof o !== 'object' || Array.isArray(o)) return;
+    } catch { return; }
+    for (const k of [...this.preservedRawCalib.keys()]) {
+      if (!Object.prototype.hasOwnProperty.call(o, k)) {
+        this.preservedRawCalib.delete(k);
+        continue;
+      }
+      const parsed = this.parseCalibrationEntry(o[k]);
+      if (parsed) {
+        this.preservedRawCalib.delete(k);
+        if (!this.calib?.has(k)) this.calib?.set(k, parsed);
+        const s = this.state.get(k);
+        if (s?.calibProvisional) {
+          s.calibProvisional = false;
+          if (s.applied === null && parsed.applied) { s.applied = parsed.applied; s.refMissFor = parsed.applied; s.refGen++; }
+          if (s.scale === 1 && parsed.scale) s.scale = parsed.scale;
+          if (!s.hubName && parsed.hubName) s.hubName = parsed.hubName;
+          if (!s.usageSample && parsed.usage) s.usageSample = { ...parsed.usage };
+        }
+      }
+    }
+  }
   calibration() {
     if (this.calib && !this.calibLoadFailed) return this.calib;
     const loaded = new Map();
@@ -3017,18 +3074,9 @@ export class Trigger {
       for (const [k, v] of Object.entries(o)) {
         if (k === '__proto__') continue;
         // Preserve malformed entries verbatim so unrelated sessions' writes never coerce unresolved commit evidence.
-        if (!v || typeof v !== 'object' || Array.isArray(v)
-          || (v.applied !== undefined && v.applied !== null && !(typeof v.applied === 'string' && /^[0-9a-f]{64}$/.test(v.applied)))) {
-          preserved.set(k, v);
-          continue;
-        }
-        const scale = Number.isFinite(v.scale) && v.scale >= 1 && v.scale <= 4 ? v.scale : 1;
-        const applied = typeof v.applied === 'string' && /^[0-9a-f]{64}$/.test(v.applied) ? v.applied : null;
-        const hubName = typeof v.hubName === 'string' && VALID_HUB_NAME.test(v.hubName) ? v.hubName : null;
-        const u = v.usage, rule = u?.appliedHash;
-        const usage = u && typeof u === 'object' && Number.isFinite(u.total) && u.total > 0 && Number.isFinite(u.at) && u.at > 0
-          && (rule === null || (typeof rule === 'string' && /^[0-9a-f]{64}$/.test(rule))) ? { at: u.at, total: u.total, appliedHash: rule } : null;
-        loaded.set(k, { scale, applied, at: Number.isFinite(v.at) ? v.at : 0, ...(usage ? { usage } : {}), ...(hubName ? { hubName } : {}) });
+        const parsed = this.parseCalibrationEntry(v);
+        if (!parsed) { preserved.set(k, v); continue; }
+        loaded.set(k, parsed);
       }
       this.calib = loaded;
       this.preservedRawCalib = preserved;
@@ -3053,6 +3101,7 @@ export class Trigger {
     if (this.store?.unresolvedPending?.has(session)) return;
     const m = this.calibration();
     if (this.calibLoadFailed) { this.calibFailed = true; return; }
+    this.refreshPreservedCalibration();
     if (this.preservedRawCalib?.has(session) && fs.existsSync(this.store.pendingRecoveryFile(session))) { this.calibFailed = true; return; }
     this.preservedRawCalib?.delete(session);
     const old = m.get(session);
@@ -3067,6 +3116,7 @@ export class Trigger {
   writeCalibration(at = Date.now()) {
     const m = this.calibration();
     if (this.calibLoadFailed) { this.calibFailed = true; return; }
+    this.refreshPreservedCalibration();
     this.calibWrittenAt = at;
     if (!this.store?.dir) return;
     for (const [k, v] of m) {
@@ -3517,12 +3567,13 @@ export class Trigger {
       s.appliedAt = Math.max(s.appliedAt ?? 0, requestAt);
       if (seq > 0) s.appliedSeq = Math.max(s.appliedSeq || 0, seq);
     }
-    if (total > 0 && typeof appliedHash === 'string' && appliedHash !== s.applied && !heldHit) {
+    if (total > 0 && typeof appliedHash === 'string' && appliedHash !== s.applied && !heldHit && !this.store?.unresolvedPending?.has(session)) {
       const old = s.applied ? this.ruleById(session, s.applied, { hydrate: false, includeSuperseded: true }) : null;
       const now = old ? this.ruleById(session, appliedHash, { hydrate: false, includeSuperseded: true }) : null;
-      const carries = !old || (now && carriesStack(now, old, (id) => this.ruleById(session, id, { hydrate: false, includeSuperseded: true })));
+      // Never treat an unavailable `old` rule (when s.applied is set) as carrying: an older late response must not regress s.applied.
+      const carries = !s.applied || (Boolean(old && now) && carriesStack(now, old, (id) => this.ruleById(session, id, { hydrate: false, includeSuperseded: true })));
       const late = isLate();
-      if (carries || (!late && (n < 0 || !holdsHistoryOfCompat(body.messages, old)))) {
+      if (carries || (!late && (!old || n < 0 || !holdsHistoryOfCompat(body.messages, old)))) {
         s.applied = appliedHash; s.appliedAt = Math.max(requestAt, carries ? (s.appliedAt ?? 0) : 0); s.held = null;
         if (seq > 0) s.appliedSeq = Math.max(seq, carries ? (s.appliedSeq || 0) : 0);
         else if (!carries) s.appliedSeq = 0;
@@ -3861,6 +3912,31 @@ export class Trigger {
           this.log(`ALARM [compact] ${session}: not compacting: hard-cap stack recovery refused because rebuilding from ${recoveryPrev ? `prefixLen=${recoveryPrev.prefixLen}` : 'turn 0'} would drop grafted history absent from the request`);
           stNow.nextTryAt = Date.now() + this.retryMs;
           return null;
+        }
+        // Pre-summarizer read-only preflight: reject blocked superseded destinations BEFORE calling the summarizer!
+        if (isAnon) {
+          const anonSup = path.join(this.store.dir, session, 'superseded');
+          let blocked = null;
+          try {
+            const stSup = fs.lstatSync(anonSup);
+            if (!stSup.isDirectory()) blocked = `${anonSup} exists and is not a real directory`;
+            else fs.accessSync(anonSup, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+          } catch (e) { if (e.code !== 'ENOENT') blocked = `cannot access ${anonSup} (${e.code || e.message})`; }
+          if (blocked) {
+            this.log(`ALARM [compact] ${session}: not compacting: hard-cap stack recovery preflight failed (${blocked})`);
+            stNow.failedRecovery = { refId, ruleSetSig: activeSig, at: Date.now() };
+            stNow.nextTryAt = Date.now() + this.retryMs;
+            return null;
+          }
+        } else {
+          const preCheckByKey = this.uncarriedStackByKey(session, ref, recoveryPrev, null, legacyKey ? [legacyKey] : []);
+          const preEarly = this.store.preflightSupersede(preCheckByKey, { create: false });
+          if (!preEarly.ok) {
+            this.log(`ALARM [compact] ${session}: not compacting: hard-cap stack recovery retirement preflight failed (${preEarly.error})`);
+            stNow.failedRecovery = { refId, ruleSetSig: activeSig, at: Date.now() };
+            stNow.nextTryAt = Date.now() + this.retryMs;
+            return null;
+          }
         }
         prev = recoveryPrev;
         stackRecovery = true;
@@ -4268,12 +4344,22 @@ export class Trigger {
         this.log(`ALARM [compact] ${session}: not publishing hard-cap stack recovery: rule matching became ambiguous or carried the prior stack during compaction`);
         return null;
       }
-      if (!isAnon) {
+      if (isAnon) {
+        const anonSupDir = path.join(this.store.dir, session, 'superseded');
+        const anonPre = this.store.ensureRealDir(anonSupDir, true);
+        if (!anonPre.ok) {
+          this.log(`ALARM [compact] ${session}: not publishing hard-cap stack recovery: rollback preflight failed (${anonPre.error}); rule not saved`);
+          state.failedRecovery = { refId, ruleSetSig: this.recoveryRuleSetSig(session, legacyKey), at: Date.now() };
+          state.nextTryAt = Date.now() + this.retryMs;
+          return null;
+        }
+      } else {
         const extraKeys = legacyKey ? [legacyKey] : [];
         recoveryByKey = this.uncarriedStackByKey(session, ref, prev, ruleId(rule), extraKeys);
-        const pre = this.store.preflightSupersede(recoveryByKey);
+        const pre = this.store.preflightSupersede(recoveryByKey, { create: true });
         if (!pre.ok) {
           this.log(`ALARM [compact] ${session}: not publishing hard-cap stack recovery: retirement preflight failed (${pre.error}); rule not saved`);
+          state.failedRecovery = { refId, ruleSetSig: this.recoveryRuleSetSig(session, legacyKey), at: Date.now() };
           state.nextTryAt = Date.now() + this.retryMs;
           return null;
         }
@@ -4323,19 +4409,21 @@ export class Trigger {
     }
     if (graft) rule.made.graft = { from: graft.file, parts: graft.parts };
     const candidateId = ruleId(rule);
-    let candidateSha256 = crypto.createHash('sha256').update(serializeRuleForDisk(rule)).digest('hex');
     const candidateFile = `${String(rule.prefixLen).padStart(6, '0')}-${candidateId.slice(0, 16)}.json`;
     let pendingTxWritten = false;
     let recoveryManifest = null;
+    let serializedRule = null;
     if (stackRecovery && !isAnon) {
       if (this.store.unresolvedPending.has(session) || (legacyKey && legacyKey !== session && this.store.unresolvedPending.has(legacyKey))) {
         this.log(`ALARM [compact] ${session}: not publishing hard-cap stack recovery: unresolved PENDING_RECOVERY exists`);
+        state.failedRecovery = { refId, ruleSetSig: this.recoveryRuleSetSig(session, legacyKey), at: Date.now() };
         state.nextTryAt = Date.now() + this.retryMs;
         return null;
       }
       const allowedKeys = new Set([session, ...(legacyKey && legacyKey !== session ? [legacyKey] : [])]);
       const candidatePath = path.join(this.store.dir, session, candidateFile);
       const candidateExisted = fs.existsSync(candidatePath);
+      let candidateSha256;
       if (candidateExisted) {
         // Validate an existing rule at candidatePath before writing PENDING_RECOVERY, and record its exact persisted digest.
         let existingParsed = null;
@@ -4356,6 +4444,9 @@ export class Trigger {
           state.nextTryAt = Date.now() + this.retryMs;
           return null;
         }
+      } else {
+        serializedRule = serializeRuleForDisk(rule);
+        candidateSha256 = crypto.createHash('sha256').update(serializedRule).digest('hex');
       }
       try {
         recoveryManifest = this.store.planSupersedeManifest(session, recoveryByKey, candidateFile, candidateId, candidateSha256, candidateExisted, refId, allowedKeys);
@@ -4363,19 +4454,21 @@ export class Trigger {
         pendingTxWritten = true;
       } catch (e) {
         this.log(`ALARM [compact] ${session}: not publishing hard-cap stack recovery: could not write PENDING_RECOVERY (${e.code || e.message}); rule not saved`);
+        state.failedRecovery = { refId, ruleSetSig: this.recoveryRuleSetSig(session, legacyKey), at: Date.now() };
         state.nextTryAt = Date.now() + this.retryMs;
         return null;
       }
     }
     let published;
     try {
-      published = this.store.publish(session, rule, { allowActivePending: pendingTxWritten });
+      published = this.store.publish(session, rule, { allowActivePending: pendingTxWritten, serialized: serializedRule });
     } catch (e) {
       if (pendingTxWritten && !this.store.clearPendingRecovery(session)) this.store.markUnresolvedPending(session, legacyKey);
       throw e;
     }
     if (!published) {
       if (pendingTxWritten && !this.store.clearPendingRecovery(session)) this.store.markUnresolvedPending(session, legacyKey);
+      if (stackRecovery) state.failedRecovery = { refId, ruleSetSig: this.recoveryRuleSetSig(session, legacyKey), at: Date.now() };
       this.log(`ALARM [compact] ${session}: rule publication returned no usable rule; keeping prior state`);
       return null;
     }
@@ -4420,6 +4513,9 @@ export class Trigger {
           } else {
             this.store.markUnresolvedPending(session, legacyKey);
           }
+        } else if (candRbFailed > 0) {
+          // Anonymous candidate could not be rolled back after activation failure: hold session fail-closed.
+          this.store.markUnresolvedPending(session, legacyKey);
         }
         state.failedRecovery = { refId, ruleSetSig: this.recoveryRuleSetSig(session, legacyKey), at: Date.now() };
         state.nextTryAt = Date.now() + this.retryMs;

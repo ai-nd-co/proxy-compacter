@@ -1755,8 +1755,9 @@ test('R6-H1/H3/H4/H5 & R6-M1/M2/M3/M4: unreadable candidate fails closed; cross-
   assert.equal(calib3After[kC]?.applied, cidC, 'R6-H3: unrelated session write did not prune dormant pending Session C');
   assert.equal(calib3After[kB]?.applied, sha('rule-b'));
 
-  // R6-H4: Short 4-message dense Gemini eviction (2/4 = 50%, 2/2 = 100% assistant -> protected & recovers) AND exact 45% boundary (8/18 = 44.4% rejected, 9/18 = 50% accepted)!
-  const makeShortDense = (turns, evicted = new Set(), textMutAsst = new Set()) => {
+  // R6-H4 + R7-L1: Short 4-message dense Gemini eviction (2/4 = 50%, 2/2 = 100% assistant -> protected & recovers),
+  // exact 45.0% boundary (9/20 = 45.0% accepted; 8/18 = 44.4% rejected; 9/18 = 50% accepted), with stable cascade_id!
+  const makeShortDense = (turns, cascadeId, evicted = new Set(), textMutAsst = new Set()) => {
     const contents = [
       { role: 'user', parts: [{ text: 'short dense opener' }] },
     ];
@@ -1773,14 +1774,14 @@ test('R6-H1/H3/H4/H5 & R6-M1/M2/M3/M4: unreadable candidate fails closed; cross-
         contents,
         systemInstruction: { parts: [{ text: 'Sys.' }] },
         tools: [{ functionDeclarations: [{ name: 'read_file', description: 'r' }] }],
-        labels: { cascade_id: `short-dense-${turns}` },
+        labels: { cascade_id: cascadeId },
       },
     });
   };
   // 4-message span (keepHead=1, prefixLen=5 -> 2 assistant + 2 user): both user images evicted -> 2/4 = 50% overall, 2/2 = 100% assistant!
   const dir4s = tmp();
   const h4s = makeHarness(dir4s, { hardCap: 1000 });
-  const g4Base = makeShortDense(3);
+  const g4Base = makeShortDense(3, 'short-dense-4');
   const r4Short = {
     keepHead: 1, prefixLen: 5, prefixCanon: RESUME2_CANON, geminiCanon: 2,
     prefixHash: resume2PrefixHash(g4Base.body.messages, 5, 1),
@@ -1791,18 +1792,38 @@ test('R6-H1/H3/H4/H5 & R6-M1/M2/M3/M4: unreadable candidate fails closed; cross-
   };
   h4s.store.publish(g4Base.key, r4Short);
   h4s.t.onUsage(g4Base.key, { input_tokens: 500 }, g4Base.body, 500, ruleIdOf(r4Short));
-  const g4Ev = makeShortDense(5, new Set([0, 1]));
-  assert.equal(await h4s.t.run(g4Base.key, g4Ev.body, 5e5, false), null, 'R6-H4: 4-message dense eviction (2/4=50%, 2/2 asst) protected below hardCap');
-  assert.equal(await h4s.t.ensureUnder(g4Base.key, g4Ev.body), null);
-  const r4Rec = await h4s.t.ensureUnder(g4Base.key, g4Ev.body);
+  const g4Ev = makeShortDense(5, 'short-dense-4', new Set([0, 1]));
+  assert.equal(g4Ev.key, g4Base.key, 'R7-L1: derived Gemini session keys match across baseline and extended requests');
+  assert.equal(await h4s.t.run(g4Ev.key, g4Ev.body, 5e5, false), null, 'R6-H4: 4-message dense eviction (2/4=50%, 2/2 asst) protected below hardCap');
+  assert.equal(await h4s.t.ensureUnder(g4Ev.key, g4Ev.body), null);
+  const r4Rec = await h4s.t.ensureUnder(g4Ev.key, g4Ev.body);
   assert.ok(r4Rec && r4Rec.made.recoveredFrom === ruleIdOf(r4Short), 'R6-H4: 4-message dense Gemini eviction recovers cleanly');
+
+  // Exact 45.0% equality on a 20-message span (keepHead=1, prefixLen=21 -> 10 assistant + 10 user):
+  // All 10 user evicted + 1 assistant mutated -> 9/20 = 45.0% overall, 9/10 = 90% assistant -> MUST be protected!
+  const dir20 = tmp();
+  const h20 = makeHarness(dir20, { hardCap: 50000 });
+  const g20Base = makeShortDense(12, 'short-dense-20');
+  const r20 = {
+    keepHead: 1, prefixLen: 21, prefixCanon: RESUME2_CANON, geminiCanon: 2,
+    prefixHash: resume2PrefixHash(g20Base.body.messages, 21, 1),
+    media: resumeMediaDigests(g20Base.body.messages, 1, 21),
+    prefixDigests: prefixDigestsOf(g20Base.body.messages, 21, 1),
+    summary: 'span 20 summary', blocks: [{ tag: 'p', attrs: {}, items: ['x'] }],
+    attachments: [], made: { at: '2026-10-01T00:00:00Z' },
+  };
+  h20.store.publish(g20Base.key, r20);
+  h20.t.onUsage(g20Base.key, { input_tokens: 500 }, g20Base.body, 500, ruleIdOf(r20));
+  const g20Exact = makeShortDense(14, 'short-dense-20', new Set([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), new Set([0]));
+  assert.equal(g20Exact.key, g20Base.key);
+  assert.equal(await h20.t.run(g20Exact.key, g20Exact.body, 5e5, false), null, 'R7-L1: exact 9/20 (45.0%, 9/10=90% asst) protected');
 
   // Exact 45% boundary on an 18-message span (keepHead=1, prefixLen=19 -> 9 assistant + 9 user):
   // All 9 user evicted + 1 assistant mutated -> 8/18 = 44.44% (< 45%) MUST be rejected (not protected)!
   // All 9 user evicted + 0 assistant mutated -> 9/18 = 50.0% (>= 45%) MUST be protected!
   const dir18 = tmp();
   const h18 = makeHarness(dir18, { hardCap: 50000 });
-  const g18Base = makeShortDense(12);
+  const g18Base = makeShortDense(12, 'short-dense-18');
   const r18 = {
     keepHead: 1, prefixLen: 19, prefixCanon: RESUME2_CANON, geminiCanon: 2,
     prefixHash: resume2PrefixHash(g18Base.body.messages, 19, 1),
@@ -1815,11 +1836,13 @@ test('R6-H1/H3/H4/H5 & R6-M1/M2/M3/M4: unreadable candidate fails closed; cross-
   h18.t.onUsage(g18Base.key, { input_tokens: 500 }, g18Base.body, 500, ruleIdOf(r18));
   const all9Users = new Set([0, 1, 2, 3, 4, 5, 6, 7, 8]);
   // 9/18 = 50% (>= 45%): protected below hardCap!
-  const g18Pass = makeShortDense(14, all9Users);
-  assert.equal(await h18.t.run(g18Base.key, g18Pass.body, 5e5, false), null, 'R6-H4: 9/18 (50%) dense eviction protected');
+  const g18Pass = makeShortDense(14, 'short-dense-18', all9Users);
+  assert.equal(g18Pass.key, g18Base.key);
+  assert.equal(await h18.t.run(g18Pass.key, g18Pass.body, 5e5, false), null, 'R6-H4: 9/18 (50%) dense eviction protected');
   // 8/18 = 44.44% (< 45%, even with 8/9 = 88.9% assistant!): NOT protected (treated as rewind)!
-  const g18Fail = makeShortDense(14, all9Users, new Set([0]));
-  const r18Rewind = await h18.t.run(g18Base.key, g18Fail.body, 5e5, false);
+  const g18Fail = makeShortDense(14, 'short-dense-18', all9Users, new Set([0]));
+  assert.equal(g18Fail.key, g18Base.key);
+  const r18Rewind = await h18.t.run(g18Fail.key, g18Fail.body, 5e5, false);
   assert.ok(r18Rewind && !r18Rewind.made.recoveredFrom, 'R6-H4: 8/18 (44.44% < 45%) rejected by exact ceil threshold');
 
   // R6-H5: Anonymous default-* recovery rolls back its newly created candidate on calibration failure without touching pre-existing anon rules!
@@ -1937,4 +1960,130 @@ test('R6-H1/H3/H4/H5 & R6-M1/M2/M3/M4: unreadable candidate fails closed; cross-
   );
   assert.equal(resM4.failed, 1, 'R6-M4: missing planned sidecar rejected by strict manifest execution');
   assert.ok(fs.existsSync(rM4._file), 'R6-M4: victim kept active when planned sidecar disappeared');
+});
+
+test('R7-H1/H2/H3 & R7-M1/M2/M3/M4: per-session calibration repair rehydrates & survives B write; late onUsage cannot regress B during unresolved cleanup; anon blocked superseded preflight prevents publish; uncommitted reused candidate verified; case-insensitive overlap rejected; preflight cooldown skips summarizer; summaryThinkingKeys fails closed when unresolved', async () => {
+  // R7-H1: Valid calibration JSON with one invalid entry for Session A + PENDING_RECOVERY -> repair A -> write B -> A's live applied, persisted calibration, and 1st-miss guard all hold!
+  const dir1 = tmp();
+  const h1 = makeHarness(dir1, { hardCap: 9000 });
+  const cA = claudeConv(20);
+  const kA = sessionKey(cA);
+  const kB = `${SID}-bbbbbbbbbb`;
+  const rA = await h1.t.run(kA, cA, 5e5, true);
+  const planA = h1.store.planSupersedeManifest(
+    kA, new Map([[kA, new Set([ruleIdOf(rA)])]]),
+    `000030-${sha('cand-a').slice(0, 16)}.json`, sha('cand-a'), sha('cand-a-b'), false, ruleIdOf(rA), new Set([kA]),
+  );
+  h1.store.writePendingRecovery(kA, planA.tx);
+  const calib1Path = path.join(dir1, 'store', CALIBRATION_FILE);
+  fs.writeFileSync(calib1Path, JSON.stringify({ [kA]: { applied: 'corrupt-per-session-entry', scale: 1, at: Date.now() } }));
+  const h1Boot = makeHarness(dir1, { hardCap: 9000 });
+  h1Boot.t.onRequest(kA, cA, false);
+  assert.equal(h1Boot.t.st(kA).calibProvisional, true, 'R7-H1: per-session invalid entry marks st(A) provisional');
+  assert.equal(h1Boot.store.matchAnyDetailed(cA.messages, kA).ambiguous, true);
+  // Repair A's entry on disk, reconcile A, then write unrelated B!
+  fs.writeFileSync(calib1Path, JSON.stringify({ [kA]: { applied: ruleIdOf(rA), scale: 1, at: Date.now() } }));
+  assert.equal(h1Boot.store.matchAnyDetailed(cA.messages, kA).ambiguous, false);
+  h1Boot.t.saveCalibration(kB, { scale: 1, applied: sha('rule-b-r7') });
+  const calib1Disk = JSON.parse(fs.readFileSync(calib1Path, 'utf8'));
+  assert.equal(calib1Disk[kA]?.applied, ruleIdOf(rA), 'R7-H1: B write did NOT overwrite repaired A with stale malformed entry');
+  assert.equal(h1Boot.t.st(kA).applied, ruleIdOf(rA), 'R7-H1: live st(A) rehydrated repaired applied rule');
+  const cAMut = claudeConv(35, { editAt: rA.keepHead + 3, editText: 'r7-h1 miss' });
+  assert.equal(await h1Boot.t.ensureUnder(kA, cAMut), null, 'R7-H1: 1st-miss stack guard still holds after repair');
+  assert.equal(h1Boot.t.st(kA).refMisses, 1);
+
+  // R7-H2: Older in-flight Q1 onUsage(A) arriving while committed B's journal unlink is failing MUST NOT regress s.applied back to A!
+  const dir2 = tmp();
+  const h2 = makeHarness(dir2, { hardCap: 9000 });
+  const c2 = claudeConv(20);
+  const k2 = sessionKey(c2);
+  const r2a = await h2.t.run(k2, c2, 5e5, true);
+  const q1Seq = ++h2.t._reqSeq;
+  h2.t.onUsage(k2, { input_tokens: 4000 }, c2, 4000, ruleIdOf(r2a), { requestSeq: q1Seq });
+  const c2Mut = claudeConv(35, { editAt: r2a.keepHead + 3, editText: 'r7-h2 edit' });
+  assert.equal(await h2.t.ensureUnder(k2, c2Mut), null);
+  const origClr2 = h2.store.clearPendingRecovery.bind(h2.store);
+  h2.store.clearPendingRecovery = () => false;
+  const r2b = await h2.t.ensureUnder(k2, c2Mut);
+  assert.ok(r2b);
+  assert.equal(h2.store.unresolvedPending.has(k2), true);
+  // Late Q1 response (older sequence!) arrives under A while k2 is unresolved!
+  h2.t.onUsage(k2, { input_tokens: 4000 }, c2, 4000, ruleIdOf(r2a), { requestSeq: q1Seq });
+  assert.equal(h2.t.st(k2).applied, ruleIdOf(r2b), 'R7-H2: late onUsage(A) did NOT regress live applied from B');
+  h2.store.clearPendingRecovery = origClr2;
+  assert.equal(h2.store.matchAnyDetailed(c2Mut.messages, k2).ambiguous, false);
+  assert.equal(h2.t.st(k2).applied, ruleIdOf(r2b), 'R7-H2: live applied still B after cleanup heals');
+  const calib2Disk = JSON.parse(fs.readFileSync(path.join(dir2, 'store', CALIBRATION_FILE), 'utf8'));
+  assert.equal(calib2Disk[k2]?.applied, ruleIdOf(r2b), 'R7-H2: persisted calibration still B');
+
+  // R7-H3 + R7-M3: Anonymous recovery with blocked `superseded` file aborts at preflight BEFORE calling summarizer, sets cooldown, and never exposes B!
+  const dir3 = tmp();
+  const h3 = makeHarness(dir3, { hardCap: 9000 });
+  h3.t.retryMs = 60_000;
+  const a1 = { tools: [{}], messages: claudeConv(20).messages };
+  const aKey = sessionKey(a1);
+  const ra1 = await h3.t.run(aKey, a1, 5e5, true);
+  h3.t.onUsage(aKey, { input_tokens: 4000 }, a1, 4000, ruleIdOf(ra1));
+  // Block `<anonDir>/superseded` with a regular file!
+  fs.writeFileSync(path.join(dir3, 'store', aKey, 'superseded'), 'not a dir');
+  const a2 = { tools: [{}], messages: claudeConv(35, { editAt: ra1.keepHead + 3, editText: 'anon blocked sup' }).messages };
+  assert.equal(await h3.t.ensureUnder(aKey, a2), null);
+  let anonCompactCalls = 0;
+  const origAnonComp = h3.t.compact;
+  h3.t.compact = async (args) => { anonCompactCalls++; return origAnonComp(args); };
+  assert.equal(await h3.t.ensureUnder(aKey, a2), null, 'R7-H3: anon blocked superseded refused pre-publish');
+  assert.equal(await h3.t.ensureUnder(aKey, a2), null, 'R7-M3: cooldown blocks repeat attempt');
+  assert.equal(anonCompactCalls, 0, 'R7-H3/M3: pre-summarizer preflight + cooldown avoided calling summarizer');
+  assert.equal(h3.store.rules(aKey).length, 1, 'R7-H3: only original anon rule active; B never published');
+  assert.equal(h3.store.matchAnyDetailed(a2.messages, aKey).hit, null, 'R7-H3: immediate rematch cannot see B');
+  assert.equal(new RuleStore(path.join(dir3, 'store'), () => {}).rules(aKey).length, 1, 'R7-H3: fresh reload cannot see B');
+
+  // R7-M1: Uncommitted replay with `candidateExisted: true` verifies reused candidate and fails closed if tampered/missing!
+  const dirM1 = tmp();
+  const hM1 = makeHarness(dirM1, { hardCap: 9000 });
+  const cM1 = claudeConv(20);
+  const kM1 = sessionKey(cM1);
+  const rM1 = await hM1.t.run(kM1, cM1, 5e5, true);
+  const reusedCandId = sha('reused-uncomm');
+  const reusedFile = `000030-${reusedCandId.slice(0, 16)}.json`;
+  const reusedTx = {
+    v: 2, txId: 'txm1u', session: kM1, allowedKeys: [kM1], refId: ruleIdOf(rM1),
+    candidateId: reusedCandId, candidateSha256: sha('expected-reused-bytes'),
+    candidateFile: reusedFile, candidateExisted: true, candidateSupFile: `${reusedFile.slice(0, -5)}.txm1u.json`,
+    moves: [],
+  };
+  hM1.store.writePendingRecovery(kM1, reusedTx);
+  // Missing reused pre-existing candidate -> MUST fail closed!
+  const sM1Miss = new RuleStore(path.join(dirM1, 'store'), () => {});
+  assert.equal(sM1Miss.reconcilePendingRecovery(kM1), false, 'R7-M1: uncommitted missing reused candidate fails closed');
+  assert.ok(fs.existsSync(path.join(dirM1, 'store', kM1, 'PENDING_RECOVERY')));
+
+  // R7-M2: Case-insensitive alias overlap between candidateFile and victim move is rejected fail-closed!
+  const dirM2 = tmp();
+  const sM2 = new RuleStore(path.join(dirM2, 'store'), () => {});
+  const kM2 = `${SID}-4444444444`;
+  const cid2 = 'abcdef0123456789'.repeat(4);
+  const cFileLower = `000020-${cid2.slice(0, 16)}.json`;
+  const cFileUpper = `000020-${cid2.slice(0, 16).toUpperCase()}.json`;
+  sM2.writePendingRecovery(kM2, {
+    v: 2, txId: 'txm2ci', session: kM2, allowedKeys: [kM2], refId: sha('refm2'),
+    candidateId: cid2, candidateSha256: sha('cbm2'), candidateFile: cFileLower,
+    candidateExisted: false, candidateSupFile: `${cFileLower.slice(0, -5)}.txm2ci.json`,
+    moves: [{ key: kM2, kind: 'json', srcName: cFileUpper, dstName: `${cFileLower.slice(0, -5)}.v.json`, sha256: sha('cbm2') }],
+  });
+  assert.equal(sM2.reconcilePendingRecovery(kM2), false, 'R7-M2: case-insensitive candidate/victim alias rejected fail-closed');
+
+  // R7-M4: summaryThinkingKeys returns null in strict mode and marks frozen in partial mode while directory is unresolved!
+  const dirM4 = tmp();
+  const hM4 = makeHarness(dirM4, { hardCap: 9000 });
+  const cM4 = claudeConv(20);
+  const kM4 = sessionKey(cM4);
+  const rM4 = await hM4.t.run(kM4, cM4, 5e5, true);
+  assert.equal(hM4.store.addSig(rM4, `${'d'.repeat(32)}:${'4'.repeat(16)}`), true);
+  // Plant malformed PENDING_RECOVERY so kM4 is unresolved!
+  fs.writeFileSync(path.join(dirM4, 'store', kM4, 'PENDING_RECOVERY'), '{bad');
+  const sM4Unres = new RuleStore(path.join(dirM4, 'store'), () => {});
+  assert.equal(sM4Unres.summaryThinkingKeys(kM4), null, 'R7-M4: strict summaryThinkingKeys fails closed when dir unresolved');
+  const partialKeys = sM4Unres.summaryThinkingKeys(kM4, { partial: true });
+  assert.equal(partialKeys.frozen, true, 'R7-M4: partial summaryThinkingKeys marks result frozen when dir unresolved');
 });
