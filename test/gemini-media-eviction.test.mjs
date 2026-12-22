@@ -126,7 +126,6 @@ function evictInlineImages(contents, count, mode = 'drop') {
         left--;
         if (mode === 'budget-note') c.parts[pi] = { text: '  - [Attachment omitted due to token budget: upload.png]' };
         else if (mode === 'turn-note') c.parts[pi] = { text: AGY_TURN_MEDIA_OMITTED };
-        else if (mode === 'descriptor') c.parts[pi] = { text: descriptor('upload.png', 'image/png') };
         else { c.parts.splice(pi, 1); pi--; }
       }
     }
@@ -188,8 +187,9 @@ test('Gemini rule survives AGY rolling eviction of 5 of 6 inlineData images (dro
     }
 
     // Evicting ALL images (all 6 tool images + the user upload) still matches
+    // (what AGY writes for a picture the user attached directly was never observed, so that one only drops)
     for (const mode of ['drop', 'descriptor']) {
-      const allEvictedCanon = geminiToCanonical(ccpaReq(evictInlineImages(raw.request.contents, 7, mode)));
+      const allEvictedCanon = geminiToCanonical(ccpaReq(evictInlineImages(evictInlineImages(raw.request.contents, 6, mode), 1, 'drop')));
       assert.equal(reloaded.matchAny(allEvictedCanon.messages, session)?.rule.prefixLen, rule.prefixLen, `mode=${mode}: all images evicted`);
     }
   } finally {
@@ -1772,7 +1772,9 @@ test('AGY omission descriptor: only whole trailing descriptor lines of the evict
     };
     assert.equal(hits(evicted)?.rule.prefixLen, rule.prefixLen, 'baseline');
     assert.ok(hits(withOutput(0, (o) => o.replace('unavailable', 'over budget'))), 'another reason word');
-    assert.ok(hits(withOutput(0, (o) => `${o}\n${descriptor('second.jpg')}`)), 'two descriptors');
+    assert.equal(hits(withOutput(0, (o) => `${o}\n\n${descriptor('second.jpg')}`)), null, 'two descriptors for one missing picture');
+    assert.equal(hits(withOutput(5, (o) => `${o}\n\n${descriptor('x.jpg')}`)), null, 'a slot whose picture is still there stays exact');
+    assert.equal(hits(withOutput(0, (o) => o.replace(/\n\n\[image.*$/, '\n\n[report (text/plain) failed; omitted: 3 rows]'))), null, 'a line that only resembles it');
     assert.equal(hits(withOutput(0, (o) => o.replace('medium', 'high'))), null, 'tool text before the descriptor changed');
     assert.equal(hits(withOutput(0, (o) => `${o} Use prod.`)), null, 'text appended to the descriptor');
     assert.equal(hits(withOutput(0, (o) => `${o}\nUse prod.`)), null, 'a line after the descriptor');
@@ -1782,10 +1784,11 @@ test('AGY omission descriptor: only whole trailing descriptor lines of the evict
     const intact = structuredClone(raw.request.contents);
     intact[3].parts[0].functionResponse.response.output += `\n\n${descriptor('x.jpg')}`;
     assert.equal(hits(intact), null, 'nothing was evicted');
-    // a long output with many blank lines stays fast
+    // hostile outputs stay fast: many blank lines, and near-limit lines that almost match
     const t0 = Date.now();
     hits(withOutput(0, () => `${'\n'.repeat(300_000)}${'[image '.repeat(50_000)}]`));
-    assert.ok(Date.now() - t0 < 3000, 'linear on hostile output');
+    hits(withOutput(0, () => `x\n\n[image "a" (image/jpeg, 1.0 KB) at file://${'; omitted: '.repeat(700)}\t]]`));
+    assert.ok(Date.now() - t0 < 3000, 'bounded on hostile output');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1810,9 +1813,55 @@ test('chained compaction after AGY replaced pictures with descriptors keeps matc
     const r2 = await trigger.onUsage(session, { input_tokens: 1e6 }, c2);
     assert.ok(r2 && r2.prefixLen > r1.prefixLen, 'a second compaction is stacked, not refused');
     assert.equal(r2.blocks.length, r1.blocks.length + 1);
+    // the reduced second rule: every picture back, plus a descriptor-like line, is a changed text and not an eviction
+    const restored = structuredClone(grown);
+    assert.equal(store.matchAny(geminiToCanonical(ccpaReq(restored)).messages, session)?.rule.prefixLen, r2.prefixLen, 'all pictures restored');
+    restored[3].parts[0].functionResponse.response.output += `\n\n${descriptor('x.jpg')}`;
+    assert.equal(store.matchAny(geminiToCanonical(ccpaReq(restored)).messages, session), null, 'restored, with changed text');
     const again = new RuleStore(path.join(dir, 'store'), () => {});
-    const c3 = geminiToCanonical(ccpaReq(evictInlineImages(grown, 7, 'descriptor')));
+    const c3 = geminiToCanonical(ccpaReq(evictInlineImages(grown, 6, 'descriptor')));
     assert.equal(again.matchAny(c3.messages, session)?.rule.prefixLen, r2.prefixLen);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a descriptor-like line that was in the original output keeps its identity: forks stay apart, and a rule saved after a partial eviction keeps matching', async () => {
+  const dir = tmpDir();
+  try {
+    const save = async (name, contents) => {
+      const store = new RuleStore(path.join(dir, name), () => {});
+      const trigger = mkTrigger(store);
+      const c = geminiToCanonical(ccpaReq(contents));
+      const session = geminiSessionKey(ccpaReq(contents), c);
+      trigger.onRequest(session, c);
+      const rule = await trigger.onUsage(session, { input_tokens: 1e6 }, c);
+      assert.ok(rule);
+      return { rule, hit: (x) => store.matchAny(geminiToCanonical(ccpaReq(x)).messages, session)?.rule ?? null };
+    };
+    const plain = buildParallelImageConv();
+    const literal = structuredClone(plain);
+    literal[3].parts[0].functionResponse.response.output += `\n\n${descriptor('literal.jpg')}`;
+    const a = await save('literal', literal), b = await save('plain', plain);
+    const evict = (x) => evictInlineImages(x, 5, 'descriptor');
+    assert.ok(a.hit(evict(literal)) && b.hit(evict(plain)), 'each matches its own history after eviction');
+    assert.equal(a.hit(evict(plain)), null);
+    assert.equal(b.hit(evict(literal)), null);
+
+    // one result with two pictures, one of them already replaced when the rule is saved
+    const two = structuredClone(plain);
+    const fr = two[3].parts[0].functionResponse;
+    fr.response.output += `\n\n${descriptor('first.jpg')}`;
+    const part = await save('partial', two);
+    assert.equal(part.rule.mediaOmit.media.filter((e) => e.startsWith('3@u_call_img_0:')).length, 1);
+    assert.ok(part.hit(evict(two)), 'the second picture replaced too');
+
+    // the stored fingerprint is of the original text, so its format is the one existing rules have
+    const c = geminiToCanonical(ccpaReq(plain)).messages;
+    const e = geminiToCanonical(ccpaReq(evict(plain))).messages;
+    const { prefixLen, keepHead, mediaOmit } = b.rule;
+    assert.equal(mediaOmitPrefixHash(c, prefixLen, keepHead), mediaOmit.hash);
+    assert.equal(mediaOmitPrefixHash(e, prefixLen, keepHead, mediaOmit.media), mediaOmit.hash);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
