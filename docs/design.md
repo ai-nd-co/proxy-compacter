@@ -381,7 +381,10 @@ The old rule is only read. It must pass the store's rule checks and `validateBlo
 sit in a store directory of that session; otherwise it is logged, the session is marked done with an error and never
 tried again. A graft that would make the request grow is left out of that compaction (the rule is published as it
 would have been) and the session stays pending. Sessions grafted or refused are kept in `<store>/graft-done.json`,
-so a restart never grafts twice; a stack that already holds grafted blocks is never grafted again either. The log:
+so a restart never grafts twice; a stack that already holds grafted history (recorded via `hasGraftedHistory: true`
+across merges and folds, `grafted="1"` block markers, `made.graft` ancestry, or a `graft-done.json` entry whose
+`into` rule sits in the same conversation key) is never grafted again and hard-cap stack-drop recovery refuses to
+rebuild from a point that would drop grafted history absent from the incoming request. The log:
 `graft: N session(s) still pending` or `graft: list empty` at start and after each graft, and
 `graft: <session8> grafted N part(s) from <old rule> (<chars> chars, ~<tok> est tokens); stack before fold X chars
 (~T est tokens), after fold Y chars (~T est tokens); open items +K carried`. A merge (`COMPACT_MERGE=1`) that merges
@@ -469,15 +472,156 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    own head is sent, the cut moves with it; logged once as `matched with its head lined up`). Rules store the effort messages of their head (`headControls`); an older rule
    is lined up only where its stored per-message digest names one of the known effort levels. At the same cut a rule
    of the conversation's own key wins, and within a key a rule matched as it is. Thinking signed under a lined-up head is recorded under a tag of that head.
-7. A compaction never drops the stack the conversation was last answered under (`<store>/calibration.json` keeps that
-   rule's id and the estimate's usage calibration per conversation key across restarts; written at once when the rule
-   changes, otherwise at most once a minute). When that rule matches no longer, or only an older rule of the stack does,
-   while the request still holds the messages just before that rule's cut (in their order), nothing is compacted and
-   `ALARM [compact] … not compacting …` is logged. An answer under a rule that does not carry that stack does not
-   replace it while the request still holds its history, nor does a late answer to an older request. When another
-   conversation's longer rule won the match, the compaction starts from this conversation's own rule that carries the
-   stack. The check runs again right before a new rule is published. A conversation rewound to before that cut
-   compacts as usual.
+7. Below the hard cap, a compaction never drops the stack the conversation was last answered under
+   (`<store>/calibration.json` keeps that rule's id and the estimate's usage calibration per conversation key across
+   restarts; written at once when the rule changes, otherwise at most once a minute). When that rule matches no longer,
+   or only an older rule of the stack does, while the request still holds the messages just before that rule's cut (in
+   their order, or by stored-digest in-place continuity at shift 0), nothing is compacted on the background trigger
+   or on idle-wake and `ALARM [compact] … not compacting …` is logged. An answer under a rule that does not carry that
+   stack does not replace it while the request still holds its history, nor does a late answer to an older request
+   (ordered by monotonic request sequence for both applied-rule — incorporating the latest active miss sequence/timestamp
+   for non-carrying transitions while preserving out-of-order descendant advancement — and usage-calibration updates when
+   available, else request timestamp). When another conversation's longer rule won the match, the compaction starts from this
+   conversation's own rule that carries the stack. The check runs again right before a new rule is published (including
+   repeating ambiguity/pending/incomplete verification before ordinary publication, not only hard-cap recovery). A
+   conversation rewound strictly before that cut (`messages.length < ref.prefixLen`) compacts as usual, while a request
+   holding all `ref.prefixLen` messages (`messages.length >= ref.prefixLen`) remains eligible for in-place continuity.
+   Only on the hard-cap blocking path (`ensureUnder`), when
+   the match is unambiguous and at least `STACK_RECOVERY_MISSES` (2) consecutive unambiguous main-thread requests
+   (counted once at observation via immutable request sequence and generation `refGen`; reset on any match, rewind,
+   ambiguity, or indeterminate authoritative/ancestry lookup so misses cannot accumulate across an unobserved rewind
+   during an I/O or unresolved-parent outage) have missed the applied stack while stored per-message digests verify in-place continuity (same opener,
+   head-control-aligned shift 0, and either ≥50% in-place with exact last-3 tail, ≥75% in-place with at least one match
+   in the last 10 prefix messages, or — for pre-`mediaOmit` media-bearing Gemini rules subject to dense user-turn image
+   eviction — ≥45% overall with ≥2 assistant turns, ≥85% assistant-turn match, and a match in the last 10 messages) and
+   three-valued grafted-history provenance (`hasGraftedHistory` / `grafted="1"` / `made.graft` ancestry / same-conversation `graft-done.json`
+   entry; checked both pre- and post-summarisation for both named and anonymous recovery symmetrically against
+   predecessor rule ancestry, refusing whenever either `ref` or `prev` ancestry is broken/missing/unreadable or
+   `graft-done.json` is unreadable as well as when grafted history would be dropped, and requiring any reused
+   pre-existing candidate to match the selected predecessor and carry the required grafted provenance) is positively verified safe, the proxy recovers by re-compacting
+   fresh from the longest exact non-tolerant `made.from` ancestor (or turn 0), recording `made.recoveredFrom` and
+   carrying owned non-anonymous recovery skills/pins/hub identity strictly at lowest priority. Before invoking the
+   summariser it runs read-only `<store>/<session>/superseded/` preflight (for all named and anonymous recovery paths,
+   including named borrowers whose own directory has zero victims); after summarisation and before writing archives or publishing, it checks
+   `latestPrefix`, `refGen`, unresolved pending-recovery state, ambiguity, and full two-pass preflight including an
+   ownership-verified hard-link capability probe (`probeHardLink`, capturing BigInt identity from the exclusively opened
+   descriptor via `fstatSync` before unlinking only verified owned files and failing preflight on any cleanup or
+   identity error) between each required active directory and its `superseded/` destination (refusing cleanly before
+   writing `PENDING_RECOVERY` or publishing a candidate on filesystems without hard links, so the prior active stack
+   remains usable and no unresolved transaction is left behind), then validates every planned victim's on-disk JSON
+   generation against the cached victim (identity, cut, predecessor, `lineage()`, graft provenance
+   `hasGraftedHistory`/`made.graft`/grafted blocks, and `sigFileFor` replacement digest; also refusing retirement
+   whenever an on-disk victim carries grafted history that the recovery predecessor does not, invalidating cache and
+   aborting cleanly without quarantining rules on OS I/O errors) and writes a generation-specific file-manifest journal
+   (`<store>/<session>/PENDING_RECOVERY`, `v: 2`, no `.json` suffix so older binaries ignore it) recording the planned
+   candidate SHA-256 (or exact persisted digest when reusing a verified same-provenance candidate) and every planned
+   JSON (including a collision-free `reservedSigDstName` for signature-free victims), sidecar, and `.sigs` move (with
+   exact byte length + prefix SHA-256 for append-only `.sigs` journals, strictly disjoint from the candidate path
+   including case-insensitive aliases; for anonymous recovery, a candidate-only journal with `anonCandidateOnly: true`
+   and `moves: []` that can never retire pre-existing rules) before strict hard-link-only exclusive publication
+   (`createPrivate(..., { strictHardLink: true })`, writing the complete payload to a private temporary file and
+   linking atomically into place, treating only verified `ENOENT` as absence so a concurrently arriving canonical file
+   or dangling symlink is never overwritten and an unexpected link failure cannot leave partial bytes at the final
+   candidate pathname). Only after publication succeeds (rejecting any unrelated pre-existing rule at the same
+   prefix identity) does it strictly execute the planned moves after verifying each planned file's presence and
+   generation for the conversation's own uncarried `made.from` lineage into `<store>/<session>/superseded/` without
+   deleting files, never touching unrelated branches, borrowed rules of other conversations, or pre-existing rules in
+   shared anonymous directories, keeping JSON and sidecars on one collision-free stem, redirecting in-flight `.sigs`
+   writes into `superseded/` across cache evictions via shared path redirection (`sigRedirects`, keeping each rule
+   handle's `_sigFile` at its canonical active path, pre-installing redirects for planned signature-free victims as
+   soon as `PENDING_RECOVERY` is written — so even an early failure before retirement routes legitimate late first
+   signatures to `reservedSigDstName` instead of creating an unverified active journal — installing redirects
+   immediately on each forward `.sigs` move,
+   updating routing immediately when each `.sigs` file returns to active during per-victim rollback, live restoration,
+   or incremental replay — determining signature-free ownership strictly by exact equality with `origSigFile` even when
+   an older generation's `.sigs` file shares the JSON basename, and validating & hard-linking any late-created `reservedSigDstName` regular journal back to
+   active for signature-free victims while keeping the superseded hard link and redirect intact until `PENDING_RECOVERY`
+   clears so any interrupted restoration retains recorded BigInt inode proof across retries and any unverified active
+   occupant at the signature-free path is preserved untouched and frozen fail-closed — while centralizing
+   generation-wide freezing via `freezeSigGeneration` in `brokenSigJournals` and keeping redirects intact whenever
+   signature restoration or committed/uncommitted replay fails (including early stat/read errors, digest mismatches,
+   collisions, missing generations, or move failures) in per-victim
+   rollback, full activation restoration, or replay so conflicting active
+   occupants are never modified, synchronizing `_sigs` and `_journalBroken`/`brokenSigJournals` across cached handles
+   sharing the same generation on late `addSig` without bypassing a frozen journal boundary, and clearing only the
+   exact restored victim generation's digest-verified derived `sigFileFor` / sig move on live restore or same-process
+   rollback replay so earlier committed redirects survive — even across regenerated rules sharing the same canonical
+   JSON basename — and outstanding restored handles write back to active `.sigs`), enforcing regular-file checks
+   (`lstatSync(...).isFile()`) uniformly across active (`readJournal`) and retired (`superseded/*.sigs`) signature
+   reads so symlinks and dangling symlinks freeze provenance conservatively, and keeping `superseded/*.sigs`
+   readable by `summaryThinkingKeys` (failing closed / marking frozen whenever root enumeration fails, a session
+   directory has unresolved pending recovery, an incomplete I/O read, or any active/retired generation in that
+   directory with a frozen signature journal in this process) and superseded rules (including moved
+   `.resume`/`.resume2`/`.media-omit` sidecars) resolvable via `ruleByIdDetailed` / `findSupersededByIdDetailed` for
+   borrowers (propagating accumulated `incomplete: true` across both active and superseded lookups whenever root
+   enumeration fails, a retired `.json` or sidecar is non-regular, malformed, or schema-invalid, or any scanned
+   parent/sibling directory has incomplete reads or unresolved `PENDING_RECOVERY`,
+   without discarding earlier incompleteness on a later match, so borrowers never bypass the stack-drop guard or
+   advance `applied` while an authoritative reference or parent transaction is unavailable; note operationally that
+   because Claude matching scans eligible non-Gemini directories in the shared store, a persistent unresolved recovery
+   or incomplete read in one Claude directory suppresses cross-conversation matching for sibling Claude sessions until
+   reconciled or repaired). Calibration persistence
+   (`calibration.json`, guarded against overwriting corrupt files, preserving malformed per-session entries verbatim
+   and refreshing both repaired entries AND updated still-malformed raw values on every successful read even before
+   first session initialization or during transient refresh read errors while retaining dirty
+   updates for retry, overwriting authoritative calibration with provisional defaults when a transient read error
+   recovers during a save, or pruning dormant pending sessions unless `PENDING_RECOVERY` is positively proven absent via
+   `ENOENT`, and holding provisional applied-rule transitions and compaction until whole-file or per-session repair
+   rehydrates authoritative state) runs before committing live `applied` state; live transaction publication,
+   retirement, post-publish matching, and rollback run under transaction-scoped ownership (`activePendingTx`, avoiding
+   self-reconciliation and corrupt-rule quarantine on cache misses or transient read errors while tracking
+   `txIncomplete` across JSON and matching-sidecar reads so an incomplete transactional read can never publish, retire,
+   cache, or activate a partial rule set and invalidates all affected transaction keys including legacy Gemini keys on
+   failure; ordinary rule loading likewise never quarantines files on OS I/O errors, reuses its directory listing
+   without unguarded re-reads including during corrupt-rule quarantine, records legacy `SUBSTITUTED` substitution
+   evidence in memory (`this.marked`) as soon as directory listing observes any rule or quarantined rule even when an
+   earlier rule/sidecar read fails, leaves the directory uncached for retry if marker creation fails — with
+   `everSubstituted` also failing closed conservatively to `true` on incomplete reads, unresolved pending recovery,
+   non-`ENOENT` marker stat errors, or store-root enumeration errors — and tracks `incompleteReads` across
+   directory listing, rule JSON, and matching sidecar OS I/O errors — while keeping genuinely malformed sidecars
+   ignorable/self-healing — so matching, compaction, `onUsage` applied-rule transitions and `held` caching (rechecking
+   unresolved state after cold rule loading and propagating both `incompleteReads` and `unresolvedPending`), ordinary
+   publication, and `summaryThinkingKeys` all fail closed without caching a partial list until I/O recovers), strict retirement enforces complete planned-move
+   accounting so a missing or transiently unreadable planned victim can never be silently skipped, and post-publish
+   activation verifies directly against disk (independent of warm cache, treating only genuine `ENOENT` as
+   legacy-directory absence) that BOTH the in-memory published object AND the post-match cached object for the canonical
+   candidate match the persisted manifest SHA-256, complete normalized matching metadata, and all replacement-bound fields
+   (`summary`, `replacementDigest`, presence-preserving `toolRefs`/`toolAdds`, `pinned`, `blocks`, `legacy`, `header`,
+   `hubName`, graft provenance, and `made.recoveredFrom`), and that every other active/legacy `.json` rule is schema-valid
+   and its complete matching metadata (`ruleId`, `prefixLen`, `keepHead`, `prefixHash`, `prefixCanon`, `geminiCanon`, `made.from`,
+   `lineage()` normalized `compactedAt`/`made.at`, `prefixDigests`, `headControls`, `media`, normalized attachment
+   count, and `.resume`/`.resume2`/`.media-omit` sidecars) matches the post-match cache with no conflicting same-ID
+   alternative `.json` file in either primary or legacy directories; every pre-commit failure exit (thrown publication, null publication — retaining
+   `PENDING_RECOVERY` on unknown/I/O candidate state for both newly planned and reused pre-existing candidates just like thrown publication — unrelated-rule rejection, or
+   failed retirement/matching/verification/calibration) converges through a single verified cleanup path
+   that moves aside only the exact newly created candidate file whose persisted digest still matches the planned
+   generation (including on anonymous recovery, never touching pre-existing rules under alternative filenames or
+   external replacement bytes), restores previously retired files non-overwritingly via `moveExclusive` (using atomic
+   hard-link + unlink with optional pre- and post-link BigInt inode and SHA-256 verification so candidate replay removal
+   cannot move replacement bytes arriving after initial verification, failing closed with zero modification to source or destination on unexpected post-publication
+   hard-link errors and preserving both generations if a newly arrived file occupies the original path), and clears
+   `PENDING_RECOVERY` only after verifying candidate absence/rollback, reconciling pre-installed signature-free
+   redirects, and verifying all planned original victim files
+   are intact on disk (retaining `PENDING_RECOVERY` and holding the session fail-closed with transaction-wide cache
+   invalidation otherwise), with repeated attempts for an unchanged active rule set (preserving the pre-activation
+   rule-set signature across unresolved reconciliation) across the session and any legacy Gemini key bounded by
+   `retryMs`. Once calibration commits, `PENDING_RECOVERY` is cleared (or if removal fails, the session stays
+   unresolved with invalidated cache — blocking matching, publication, calibration writes, and late `onUsage`
+   applied-rule regressions — until cleanup succeeds). Across process interruptions (temp-file atomic replace without
+   explicit fsync; power-loss durability is not claimed), the next store load replays the manifest file-by-file and
+   idempotently — verifying the committed candidate digest before finishing victim retirement when `calibration.json`
+   committed `candidateId`, or verifying a reused pre-existing candidate / rolling back a verified newly published
+   uncommitted candidate (moving candidate sidecars/sigs before candidate JSON, re-verifying the candidate's BigInt
+   identity and SHA-256 at removal time via `moveExclusive` before unlinking, and sweeping orphaned candidate sidecars
+   across repeated interruptions; treating only genuine `ENOENT` as absent and holding unreadable or non-regular
+   candidates fail-closed) and restoring SHA-256-verified victims (prefix-verified + append-validated from the single
+   already-read buffer for `.sigs`, verifying or deriving exact `origSigName` from digest-verified victim JSON,
+   reconciling any late-created `reservedSigDstName` journal back to active, and requiring matching BigInt device and
+   inode across all committed, candidate-cleanup, and victim-restore replay branches whenever both source and
+   destination exist so independently created byte-identical files are never unlinked) otherwise, and holding the
+   session fail-closed if the journal, calibration, candidate, or files cannot be verified cleanly. Note on rollback: older binaries (`711a7c0`, `5af6763`) read recovered active rules cleanly and ignore
+   `superseded/` and `PENDING_RECOVERY`, so they do not reconcile pending recoveries or scan `superseded/*.sigs` on
+   Claude (existing `SUBSTITUTED` thinking-stripping safety nets remain active).
 
 ## Safety
 

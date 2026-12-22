@@ -666,7 +666,7 @@ function handle(req, res, kind) {
     chunks.length = 0;
     let body = received;
     let applied = null, session = null, main = false, rule = null, substitutionFailed = false, env = null, binding = false, parsed = null;
-    let fwdEst = 0, requestAt, idleTracked = false, holdDeadline;
+    let fwdEst = 0, requestAt, requestSeq = null, observeGen = null, observed = false, idleTracked = false, holdDeadline;
     // Over the model's real context window the API rejects the request anyway. While a compaction for this conversation
     // is still running, a retryable 529 lets it publish its rule for the retry. With none running a retry could never
     // shrink, so the request is forwarded and the API answers it (no retry loop while GLM is down). Side requests get
@@ -690,7 +690,8 @@ function handle(req, res, kind) {
         main = isGemini ? isGeminiMainThread(rawParsed) : (!isCount && isMainThread(parsed));
         if (!geminiSide) {
           const betas = isGemini ? [] : String(req.headers['anthropic-beta'] || '').split(',').map((b) => b.trim());
-          const matched = () => store && Array.isArray(parsed.messages) ? store.matchAny(parsed.messages, session)?.rule || null : null;
+          const matchedDetailed = () => store && Array.isArray(parsed.messages) ? store.matchAnyDetailed(parsed.messages, session) : { hit: null, ambiguous: false };
+          const matched = () => matchedDetailed().hit?.rule || null;
           let prepared, preparedFor;
           const prepare = (candidate) => {
             if (prepared && candidate === preparedFor) return prepared;
@@ -720,8 +721,15 @@ function handle(req, res, kind) {
           };
           if (!isCount && compact && Array.isArray(parsed.messages) && parsed.messages.length && (isGemini || (Array.isArray(parsed.tools) && parsed.tools.length))) {
             requestAt = trigger.onRequest(session, parsed, false);
+            requestSeq = trigger.st(session).lastReqSeq;
           }
-          let next = prepare(matched());
+          const initialMatch = matchedDetailed();
+          if (main && compact && Array.isArray(parsed.messages) && parsed.messages.length) {
+            trigger.observeMatch(session, parsed.messages, initialMatch, { requestSeq, requestAt });
+            observeGen = trigger.st(session).refGen;
+            observed = true;
+          }
+          let next = prepare(initialMatch.hit?.rule || null);
           // the hold applies to every main request of a conversation whose idle-wake compaction is running
           if (main && compact && trigger.idleMinTokens && (isGemini || usesHourCache(parsed) || trigger.st(session).idleWake)) {
             // Nothing goes upstream until an idle-wake compaction of this conversation has settled (owner: "Don't let
@@ -745,7 +753,7 @@ function handle(req, res, kind) {
             idleTracked = true;
           }
           if (main && compact && next.estimate * trigger.st(session).scale > trigger.hardCap) {
-            await trigger.ensureUnder(session, parsed, (candidate) => prepare(candidate).estimate, holdDeadline)
+            await trigger.ensureUnder(session, parsed, (candidate) => prepare(candidate).estimate, holdDeadline, { requestSeq, observeGen, observed })
               .catch((e) => console.error(`#${n} blocking compaction failed: ${e.message}`));
             // The caller may have given up (timeout) while this request waited on a blocking compaction. Forwarding it
             // now would be a full-size call whose answer nobody receives; its retry gets the new rule instead.
@@ -854,12 +862,12 @@ function handle(req, res, kind) {
       if (isMsg && !isCount) usageTee(ur, { n, url: pathOnly(req.url), session, main, applied, ruleApplied: Boolean(rule), substitutionFailed, bytes: body.length, t: new Date().toISOString() },
         // no new background compaction once stopping: the exit would cut it (the usage is still recorded for the next process)
         main && trigger ? (u) => {
-          trigger.onUsage(session, u, parsed, fwdEst, ruleIdOf(rule), { requestAt, lastCompactionMs: rule?.made?.ms, start: !stopping });
+          trigger.onUsage(session, u, parsed, fwdEst, ruleIdOf(rule), { requestAt, requestSeq, lastCompactionMs: rule?.made?.ms, start: !stopping });
         } : null,
         rule ? (k) => store.addSig(rule, `${k}:${env}`) : null);
       else if (isGemini) geminiUsageTee(ur, { n, url: pathOnly(req.url), session, main, applied, substitutionFailed, bytes: body.length, t: new Date().toISOString() },
         main && trigger ? (u) => {
-          trigger.onUsage(session, u, parsed, fwdEst, ruleIdOf(rule), { requestAt, lastCompactionMs: rule?.made?.ms, start: !stopping });
+          trigger.onUsage(session, u, parsed, fwdEst, ruleIdOf(rule), { requestAt, requestSeq, lastCompactionMs: rule?.made?.ms, start: !stopping });
         } : null);
       // The upstream can die after its headers (a reset mid-stream). Unhandled, that 'error' on the response stream
       // takes the whole process down; handled, only this answer is cut and the client retries it.

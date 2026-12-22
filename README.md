@@ -152,7 +152,8 @@ What leaves your machine, and where to:
 - `UPSTREAM` and `GLM_BASE_URL` must be `https://` unless they point at this machine. GLM requests do not follow
   redirects.
 - On disk: rules, notes and archives in your data directory (or where `STORE_DIR` and `COMPACT_ARCHIVE_DIR` point),
-  readable by you only. Put custom locations under directories only you can write. On Windows the files rely on the
+  readable by you only (including retired rules preserved under `<store>/<session>/superseded/` after hard-cap stack
+  recovery; `uninstall --purge` deletes the managed store and archive directories under `dataDir`). Put custom locations under directories only you can write. On Windows the files rely on the
   ACLs of your profile directories and of the directories `install` creates; a key file in a custom directory that
   others can read is not checked there. `CAPTURE_DIR` (off by default) writes full request bodies, for debugging only.
 - The proxy sends nothing anywhere else and has no telemetry.
