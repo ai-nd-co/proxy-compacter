@@ -3186,8 +3186,8 @@ test('R14-H1/H2 & R14-M1/M2: competitor JSON field drift (prefixDigests, made.fr
     }
   }
 
-  // R14-H2 + R15-H1/H2: Unsupported hard links (linkSync throws EPERM) fails closed with ZERO modification to src or dst,
-  // and uncommitted replay rejects any unexpected different-inode destination file when active source matches!
+  // R14-H2 + R15-H1/H2 + R16-H1: Persistent unsupported hard links (linkSync throws EPERM throughout matching, publish,
+  // and fresh reload) refuses recovery in preflight BEFORE writing PENDING_RECOVERY or publishing B, keeping A usable!
   const dir2 = tmp();
   const h2 = makeHarness(dir2, { hardCap: 9000 });
   const c2 = claudeConv(20);
@@ -3198,18 +3198,35 @@ test('R14-H1/H2 & R14-M1/M2: competitor JSON field drift (prefixDigests, made.fr
   assert.equal(await h2.t.ensureUnder(k2, c2Mut), null);
   const origR2aBytes = fs.readFileSync(r2a._file, 'utf8');
   const origLink2 = fs.linkSync;
-  let linkEpermHits = 0;
-  fs.linkSync = () => { linkEpermHits++; throw Object.assign(new Error('no hard links'), { code: 'EPERM' }); };
+  let storeLinkEpermHits = 0;
+  fs.linkSync = (src, dst) => {
+    if (String(src).startsWith(path.join(dir2, 'store'))) storeLinkEpermHits++;
+    throw Object.assign(new Error('no hard links'), { code: 'EPERM' });
+  };
   let res2;
   try {
     res2 = await h2.t.ensureUnder(k2, c2Mut);
+    // Keep unsupported-link fault active through repeated matching, ordinary publication, and fresh-store reload!
+    assert.equal(res2, null, 'R16-H1: unsupported hard-link FS refused recovery cleanly before publication');
+    assert.ok(storeLinkEpermHits >= 1, 'R16-H1: store hard-link preflight probe hit EPERM');
+    assert.ok(!fs.existsSync(h2.store.pendingRecoveryFile(k2)), 'R16-H1: no unresolved PENDING_RECOVERY left on disk');
+    assert.equal(h2.store.unresolvedPending.has(k2), false, 'R16-H1: session not wedged in unresolvedPending');
+    assert.equal(h2.store.rules(k2).length, 1, 'R16-H1: candidate B was never published');
+    assert.equal(fs.readFileSync(r2a._file, 'utf8'), origR2aBytes, 'R16-H1: original victim A completely untouched');
+    const matchA = h2.store.matchAnyDetailed(c2.messages, k2);
+    assert.equal(matchA.ambiguous, false, 'R16-H1: A remains cleanly usable for its original history');
+    assert.equal(ruleIdOf(matchA.hit?.rule), ruleIdOf(r2a));
+    // Attempted ordinary compaction/publication on the SAME conversation (matching A) still succeeds under persistent EPERM!
+    const c2Grow = claudeConv(35);
+    const r2Grow = await h2.t.run(k2, c2Grow, 5e5, true);
+    assert.ok(r2Grow, 'R16-H1: ordinary publication on the same conversation unaffected by persistent linkSync EPERM');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir2, 'store', CALIBRATION_FILE), 'utf8'))[k2]?.applied, ruleIdOf(r2a));
+    const fresh2 = new RuleStore(path.join(dir2, 'store'), () => {});
+    assert.equal(ruleIdOf(fresh2.matchAnyDetailed(c2.messages, k2).hit?.rule), ruleIdOf(r2a), 'R16-H1: fresh store still matches A under persistent EPERM');
+    assert.equal(ruleIdOf(fresh2.matchAnyDetailed(c2Grow.messages, k2).hit?.rule), ruleIdOf(r2Grow), 'R16-H1: fresh store matches newly published ordinary rule under persistent EPERM');
   } finally {
     fs.linkSync = origLink2;
   }
-  assert.equal(res2, null, 'R15-H1: unsupported hard-link FS refused recovery cleanly');
-  assert.ok(linkEpermHits >= 1, 'R15-H1: linkSync EPERM actually fired');
-  assert.equal(fs.readFileSync(r2a._file, 'utf8'), origR2aBytes, 'R15-H1: original victim completely untouched on disk');
-  assert.equal(JSON.parse(fs.readFileSync(path.join(dir2, 'store', CALIBRATION_FILE), 'utf8'))[k2]?.applied, ruleIdOf(r2a), 'R15-H1: calibration retained A');
   // R15-H2: Uncommitted replay with intact active source AND an unexpected different-inode destination file holds fail-closed!
   const dir2b = tmp();
   const h2b = makeHarness(dir2b, { hardCap: 9000 });
@@ -3317,7 +3334,8 @@ test('R14-H1/H2 & R14-M1/M2: competitor JSON field drift (prefixDigests, made.fr
   assert.ok(legDirEaccesHits >= 1, 'R14-M2: legacy directory EACCES actually hit during activation verification');
   assert.equal(resM2, null, 'R14-M2: inaccessible legacy directory rejected activation fail-closed');
 
-  // R15-M1: Same canonical JSON basename regenerated generations (A1 committed retirement -> A2 regenerated same basename fails & replays) keeps A1's redirect intact while clearing ONLY A2's redirect!
+  // R15-M1 + R16-L1: Same canonical JSON basename regenerated generations (A1 committed retirement -> genuine rewind
+  // shorter than B's cut -> A2 applied & retired -> fails & replays) keeps A1's redirect intact while clearing ONLY A2's!
   const dir15m1 = tmp();
   const h15m1 = makeHarness(dir15m1, { hardCap: 9000 });
   const c15a = claudeConv(20);
@@ -3328,9 +3346,10 @@ test('R14-H1/H2 & R14-M1/M2: competitor JSON field drift (prefixDigests, made.fr
   h15m1.t.onUsage(k15, { input_tokens: 4000 }, c15a, 4000, ruleIdOf(rA1));
   const c15b = claudeConv(35, { editAt: rA1.keepHead + 3, editText: 'r15m1 retire A1' });
   assert.equal(await h15m1.t.ensureUnder(k15, c15b), null);
-  assert.ok(await h15m1.t.ensureUnder(k15, c15b));
+  const rB15 = await h15m1.t.ensureUnder(k15, c15b);
+  assert.ok(rB15);
   assert.ok(h15m1.store.sigRedirects.has(origSigA1), 'R15-M1: A1 redirect installed');
-  // Rewind & regenerate A2 at the EXACT SAME canonical JSON filename (`origJsonPath15`) with a DIFFERENT summary digest!
+  // Rewind strictly shorter than B's cut (`rB15.prefixLen`), regenerate A2 at the EXACT SAME canonical JSON filename (`origJsonPath15`)!
   const a2Obj = JSON.parse(fs.readFileSync(path.join(dir15m1, 'store', k15, 'superseded', path.basename(origJsonPath15)), 'utf8'));
   a2Obj.summary = `${a2Obj.header || ''}REGENERATED-A2-DISTINCT-SIG-DIGEST`;
   fs.writeFileSync(origJsonPath15, JSON.stringify(a2Obj));
@@ -3338,16 +3357,25 @@ test('R14-H1/H2 & R14-M1/M2: competitor JSON field drift (prefixDigests, made.fr
   const rA2 = h15m1.store.rules(k15).find((r) => r._file === origJsonPath15);
   const origSigA2 = rA2._sigFile;
   assert.notEqual(origSigA2, origSigA1, 'R15-M1: regenerated A2 shares canonical JSON basename but has distinct _sigFile digest');
-  h15m1.t.onUsage(k15, { input_tokens: 4000 }, c15a, 4000, ruleIdOf(rA2));
+  const rewindConv = { ...c15a, messages: c15a.messages.slice(0, rA2.prefixLen + 1) };
+  assert.ok(rewindConv.messages.length > rA2.prefixLen && rewindConv.messages.length < rB15.prefixLen, 'R16-L1: genuine rewind matching A2 and strictly shorter than B cut');
+  h15m1.t.onUsage(k15, { input_tokens: 2000 }, rewindConv, 2000, ruleIdOf(rA2), { start: false });
+  assert.equal(h15m1.t.st(k15).applied, ruleIdOf(rA2), 'R16-L1: applied stack genuinely rewound to A2');
   const c15c = claudeConv(36, { editAt: rA2.keepHead + 3, editText: 'r15m1 fail A2' });
   assert.equal(await h15m1.t.ensureUnder(k15, c15c), null);
+  let capturedTx15 = null;
+  const origWritePend15 = h15m1.store.writePendingRecovery.bind(h15m1.store);
   const origWriteCalib15 = h15m1.t.writeCalibration.bind(h15m1.t);
   const origRestore15 = h15m1.store.restoreSuperseded.bind(h15m1.store);
+  h15m1.store.writePendingRecovery = (s, tx) => { capturedTx15 = tx; return origWritePend15(s, tx); };
   h15m1.t.writeCalibration = () => { h15m1.t.calibFailed = true; };
   h15m1.store.restoreSuperseded = () => ({ restored: 0, failed: 1 });
   assert.equal(await h15m1.t.ensureUnder(k15, c15c), null);
+  h15m1.store.writePendingRecovery = origWritePend15;
   h15m1.t.writeCalibration = origWriteCalib15;
   h15m1.store.restoreSuperseded = origRestore15;
+  assert.ok(capturedTx15?.moves?.some((m) => m.kind === 'json' && m.srcName === path.basename(origJsonPath15) && m.origSigName === path.basename(origSigA2)), 'R16-L1: manifest captured A2 JSON and exact origSigName');
+  assert.equal(h15m1.store.sigRedirects.has(origSigA2), true, 'R16-L1: A2 redirect actually installed before replay');
   assert.equal(h15m1.store.reconcilePendingRecovery(k15), true, 'R15-M1: same-process replay restored A2');
   assert.equal(h15m1.store.sigRedirects.has(origSigA1), true, 'R15-M1: earlier committed A1 redirect preserved despite identical JSON basename');
   assert.equal(h15m1.store.sigRedirects.has(origSigA2), false, 'R15-M1: restored A2 redirect cleared');
@@ -3355,29 +3383,210 @@ test('R14-H1/H2 & R14-M1/M2: competitor JSON field drift (prefixDigests, made.fr
   assert.equal(h15m1.store.addSig(rA1, `${'d'.repeat(32)}:${'4'.repeat(16)}`), true);
   assert.ok(!fs.existsSync(origSigA1), 'R15-M1: late A1 sig did not create orphan active file');
 
-  // R15-M2: Longer Claude competitor with unchanged ruleId & made.from whose compactedAt lineage timestamps drift on disk -> rejected!
-  const dir15m2 = tmp();
-  const h15m2 = makeHarness(dir15m2, { hardCap: 9000 });
-  const c15m2a = claudeConv(20);
-  const k15m2 = sessionKey(c15m2a);
-  const rBase = await h15m2.t.run(k15m2, c15m2a, 5e5, true);
-  // Create a longer unrelated Claude competitor branch in the same session (made.from === null) whose compactedAt lineage drifts on disk!
-  const c15m2Long = claudeConv(36, { editAt: rBase.keepHead + 1, editText: 'unrelated branch longer competitor' });
-  const rCompLong = await h15m2.t.run(k15m2, c15m2Long, 5e5, true);
-  assert.equal(rCompLong.made?.from ?? null, null, 'R15-M2: competitor is an unrelated branch, not a planned victim');
-  h15m2.t.onUsage(k15m2, { input_tokens: 4000 }, c15m2a, 4000, ruleIdOf(rBase));
-  const c15m2Mut = claudeConv(35, { editAt: rBase.keepHead + 3, editText: 'r15m2 mut' });
-  assert.equal(await h15m2.t.ensureUnder(k15m2, c15m2Mut), null);
-  const origWritePending15m2 = h15m2.store.writePendingRecovery.bind(h15m2.store);
-  h15m2.store.writePendingRecovery = (s, tx) => {
-    const oLong = JSON.parse(fs.readFileSync(rCompLong._file, 'utf8'));
-    oLong.compactedAt = ['2026-01-01T00:00:00.000Z', ...(oLong.compactedAt || [])];
-    fs.writeFileSync(rCompLong._file, JSON.stringify(oLong));
-    return origWritePending15m2(s, tx);
+  // R15-M2 + R16-M3: Longer Claude competitor with unchanged ruleId & made.from whose compactedAt (non-empty, empty [], and absent) / made.at lineage drifts on disk -> rejected!
+  for (const linMode of ['nonEmpty', 'emptyArray', 'absentArray']) {
+    const dir15m2 = tmp();
+    const h15m2 = makeHarness(dir15m2, { hardCap: 9000 });
+    const c15m2a = claudeConv(20);
+    const k15m2 = sessionKey(c15m2a);
+    const rBase = await h15m2.t.run(k15m2, c15m2a, 5e5, true);
+    const c15m2Long = claudeConv(36, { editAt: rBase.keepHead + 1, editText: `unrelated branch ${linMode}` });
+    const rCompLong = await h15m2.t.run(k15m2, c15m2Long, 5e5, true);
+    assert.equal(rCompLong.made?.from ?? null, null, 'R15-M2: competitor is an unrelated branch, not a planned victim');
+    if (linMode === 'emptyArray' || linMode === 'absentArray') {
+      const oInit = JSON.parse(fs.readFileSync(rCompLong._file, 'utf8'));
+      if (linMode === 'emptyArray') oInit.compactedAt = [];
+      else delete oInit.compactedAt;
+      fs.writeFileSync(rCompLong._file, JSON.stringify(oInit));
+      h15m2.store.cache.delete(k15m2);
+      h15m2.store.rules(k15m2); // warm cache!
+    }
+    h15m2.t.onUsage(k15m2, { input_tokens: 4000 }, c15m2a, 4000, ruleIdOf(rBase));
+    const c15m2Mut = claudeConv(35, { editAt: rBase.keepHead + 3, editText: `r15m2 mut ${linMode}` });
+    assert.equal(await h15m2.t.ensureUnder(k15m2, c15m2Mut), null);
+    const origWritePending15m2 = h15m2.store.writePendingRecovery.bind(h15m2.store);
+    h15m2.store.writePendingRecovery = (s, tx) => {
+      const oLong = JSON.parse(fs.readFileSync(rCompLong._file, 'utf8'));
+      if (linMode === 'nonEmpty') oLong.compactedAt = ['2026-01-01T00:00:00.000Z', ...(oLong.compactedAt || [])];
+      else oLong.made = { ...(oLong.made || {}), at: '2025-01-01T00:00:00.000Z' };
+      fs.writeFileSync(rCompLong._file, JSON.stringify(oLong));
+      return origWritePending15m2(s, tx);
+    };
+    h15m2.logs.length = 0;
+    const res15m2 = await h15m2.t.ensureUnder(k15m2, c15m2Mut);
+    h15m2.store.writePendingRecovery = origWritePending15m2;
+    assert.equal(res15m2, null, `R15-M2/R16-M3 (${linMode}): competitor lineage drift rejected activation`);
+    assert.ok(h15m2.logs.some((l) => l.includes('absent from or differs from post-match cache')), `R16-M3 (${linMode}): logged competitor lineage mismatch`);
+  }
+});
+
+test('R16-H2/H3 & R16-M1/M2/M4: reused candidate prefixLen mismatch rejected; victim replaced before manifest planning refused & cache invalidated; committed & candidate replay require matching inode; inconsistent origSigName rejected & omitted origSigName derived; addSig synchronizes reloaded active cache handles', async () => {
+  // R16-H2: Reused canonical candidate keeps identical summary, ruleId, and recoveredFrom, changing ONLY prefixLen on disk -> rejected!
+  const dirH2 = tmp();
+  const hH2 = makeHarness(dirH2, { hardCap: 500 });
+  const a1 = { tools: [{}], messages: claudeConv(20).messages };
+  const aKey = sessionKey(a1);
+  const rb1 = await hH2.t.run(aKey, a1, 5e5, true);
+  hH2.t.onUsage(aKey, { input_tokens: 4000 }, a1, 4000, ruleIdOf(rb1));
+  const a2 = { tools: [{}], messages: claudeConv(35, { editAt: rb1.keepHead + 3, editText: 'r16h2 cut drift' }).messages };
+  const dirProbe = tmp();
+  const hProbe = makeHarness(dirProbe, { hardCap: 9000 });
+  const rp1 = await hProbe.t.run(aKey, a1, 5e5, true);
+  hProbe.t.onUsage(aKey, { input_tokens: 4000 }, a1, 4000, ruleIdOf(rp1));
+  await hProbe.t.ensureUnder(aKey, a2);
+  const rp2 = await hProbe.t.ensureUnder(aKey, a2);
+  const reusedPath = path.join(dirH2, 'store', aKey, path.basename(rp2._file));
+  const v1Obj = JSON.parse(fs.readFileSync(rp2._file, 'utf8'));
+  v1Obj.made = { ...(v1Obj.made || {}), from: null, recoveredFrom: ruleIdOf(rb1) };
+  v1Obj.summary = `${v1Obj.header || ''}SAME-SUMMARY-CUT-TEST ${'z'.repeat(6000)}`;
+  fs.writeFileSync(reusedPath, JSON.stringify(v1Obj));
+  hH2.store.cache.delete(aKey);
+  hH2.store.rules(aKey); // warm cache with V1 (original prefixLen)
+  // On disk, replace with V2 retaining IDENTICAL summary, ruleId (prefixHash+media), and recoveredFrom, changing ONLY prefixLen!
+  const v2Obj = { ...v1Obj, prefixLen: v1Obj.prefixLen + 1, prefixDigests: `${v1Obj.prefixDigests}00000000` };
+  fs.writeFileSync(reusedPath, JSON.stringify(v2Obj));
+  assert.equal(await hH2.t.ensureUnder(aKey, a2), null);
+  hH2.logs.length = 0;
+  assert.equal(await hH2.t.ensureUnder(aKey, a2), null, 'R16-H2: same-summary different-prefixLen reused candidate rejected');
+  assert.ok(hH2.logs.some((l) => l.includes('differs from in-memory generation')));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dirH2, 'store', CALIBRATION_FILE), 'utf8'))[aKey]?.applied, ruleIdOf(rb1));
+  const freshH2 = new RuleStore(path.join(dirH2, 'store'), () => {});
+  assert.equal(freshH2.rules(aKey).find((r) => r._file === reusedPath)?.prefixLen, v2Obj.prefixLen);
+  // Also prove replacement-bound field drift (same summary & prefixLen, changed changedFiles/attachments) on a reused candidate is rejected!
+  const dirH2b = tmp();
+  const hH2b = makeHarness(dirH2b, { hardCap: 500 });
+  const rb1b = await hH2b.t.run(aKey, a1, 5e5, true);
+  hH2b.t.onUsage(aKey, { input_tokens: 4000 }, a1, 4000, ruleIdOf(rb1b));
+  const reusedPathB = path.join(dirH2b, 'store', aKey, path.basename(rp2._file));
+  fs.writeFileSync(reusedPathB, JSON.stringify(v1Obj));
+  hH2b.store.cache.delete(aKey);
+  hH2b.store.rules(aKey); // warm cache with V1
+  const v2AttObj = { ...v1Obj, changedFiles: ['/tmp/synthetic-changed-file.txt'] };
+  fs.writeFileSync(reusedPathB, JSON.stringify(v2AttObj));
+  assert.equal(await hH2b.t.ensureUnder(aKey, a2), null);
+  hH2b.logs.length = 0;
+  assert.equal(await hH2b.t.ensureUnder(aKey, a2), null, 'R16-H2: same-summary same-prefixLen changed-replacement-digest reused candidate rejected');
+  assert.ok(hH2b.logs.some((l) => l.includes('differs from in-memory generation')));
+
+  // R16-H3: Victim JSON replaced on disk with a different valid generation BEFORE manifest planning -> planSupersedeManifest rejects, invalidates cache, and preserves replacement untouched!
+  const dirH3 = tmp();
+  const hH3 = makeHarness(dirH3, { hardCap: 9000 });
+  const cH3 = claudeConv(20);
+  const kH3 = sessionKey(cH3);
+  const rH3a = await hH3.t.run(kH3, cH3, 5e5, true);
+  hH3.t.onUsage(kH3, { input_tokens: 4000 }, cH3, 4000, ruleIdOf(rH3a));
+  const cH3Mut = claudeConv(35, { editAt: rH3a.keepHead + 3, editText: 'r16h3 victim changed' });
+  assert.equal(await hH3.t.ensureUnder(kH3, cH3Mut), null);
+  const replacedVictimObj = JSON.parse(fs.readFileSync(rH3a._file, 'utf8'));
+  replacedVictimObj.summary = `${replacedVictimObj.header || ''}REPLACED-VICTIM-BEFORE-PLAN`;
+  const replacedVictimBytes = JSON.stringify(replacedVictimObj);
+  const origPlanH3 = hH3.store.planSupersedeManifest.bind(hH3.store);
+  hH3.store.planSupersedeManifest = (...args) => {
+    fs.writeFileSync(rH3a._file, replacedVictimBytes);
+    return origPlanH3(...args);
   };
-  h15m2.logs.length = 0;
-  const res15m2 = await h15m2.t.ensureUnder(k15m2, c15m2Mut);
-  h15m2.store.writePendingRecovery = origWritePending15m2;
-  assert.equal(res15m2, null, 'R15-M2: competitor compactedAt lineage drift rejected activation');
-  assert.ok(h15m2.logs.some((l) => l.includes('absent from or differs from post-match cache')), 'R15-M2: logged competitor lineage mismatch');
+  assert.equal(await hH3.t.ensureUnder(kH3, cH3Mut), null, 'R16-H3: victim changed before manifest planning rejected recovery');
+  hH3.store.planSupersedeManifest = origPlanH3;
+  assert.equal(fs.readFileSync(rH3a._file, 'utf8'), replacedVictimBytes, 'R16-H3: replacement bytes preserved in place (NOT retired)');
+  assert.ok(!fs.existsSync(hH3.store.pendingRecoveryFile(kH3)), 'R16-H3: no WAL written after rejected planning');
+  assert.ok(hH3.store.rules(kH3).some((r) => r.summary.includes('REPLACED-VICTIM-BEFORE-PLAN')), 'R16-H3: cache invalidated & reloaded replacement');
+
+  // R16-M1: Committed retirement & uncommitted candidate cleanup both reject byte-identical files on DIFFERENT inodes!
+  const dirM1 = tmp();
+  const hM1 = makeHarness(dirM1, { hardCap: 9000 });
+  const cM1 = claudeConv(20);
+  const kM1 = sessionKey(cM1);
+  const rM1a = await hM1.t.run(kM1, cM1, 5e5, true);
+  const candObjM1 = {
+    ...rM1a,
+    prefixHash: sha('r16m1-ph'),
+    summary: `${rM1a.header || ''}R16M1-CAND`,
+    made: { ...(rM1a.made || {}), from: undefined, recoveredFrom: ruleIdOf(rM1a) },
+  };
+  delete candObjM1._file; delete candObjM1._sigs; delete candObjM1._journalBroken; delete candObjM1.made.from;
+  const candIdM1 = ruleIdOf(candObjM1);
+  const candFileM1 = `${String(candObjM1.prefixLen).padStart(6, '0')}-${candIdM1.slice(0, 16)}.json`;
+  const candPathM1 = path.join(dirM1, 'store', kM1, candFileM1);
+  const candBytesM1 = JSON.stringify(candObjM1);
+  fs.writeFileSync(candPathM1, candBytesM1);
+  const candShaM1 = createHash('sha256').update(candBytesM1).digest('hex');
+  const planM1 = hM1.store.planSupersedeManifest(
+    kM1, new Map([[kM1, new Set([ruleIdOf(rM1a)])]]),
+    candFileM1, candIdM1, candShaM1, false, ruleIdOf(rM1a), new Set([kM1]),
+  );
+  const supDirM1 = path.join(dirM1, 'store', kM1, 'superseded');
+  fs.mkdirSync(supDirM1, { recursive: true });
+  // (a) Committed retirement: place byte-identical copy on a DIFFERENT inode at supDirM1/<rM1a>
+  fs.writeFileSync(path.join(supDirM1, path.basename(rM1a._file)), fs.readFileSync(rM1a._file));
+  fs.writeFileSync(path.join(dirM1, 'store', CALIBRATION_FILE), JSON.stringify({ [kM1]: { applied: candIdM1, scale: 1, at: Date.now() } }));
+  hM1.store.writePendingRecovery(kM1, planM1.tx);
+  const logsM1a = [];
+  const sM1Committed = new RuleStore(path.join(dirM1, 'store'), (m) => logsM1a.push(m));
+  assert.equal(sM1Committed.reconcilePendingRecovery(kM1), false, 'R16-M1: committed replay rejected byte-identical different-inode destination');
+  assert.ok(logsM1a.some((l) => l.includes('different inode')), 'R16-M1: committed replay hit inode check specifically');
+  assert.ok(fs.existsSync(rM1a._file) && fs.existsSync(path.join(supDirM1, path.basename(rM1a._file))), 'R16-M1: both committed copies preserved');
+  // (b) Uncommitted candidate cleanup (JSON and sidecar): place byte-identical copies on DIFFERENT inodes in supDirM1
+  fs.rmSync(path.join(supDirM1, path.basename(rM1a._file)));
+  fs.writeFileSync(path.join(supDirM1, candFileM1), candBytesM1);
+  fs.writeFileSync(path.join(dirM1, 'store', kM1, `${candFileM1}.resume`), JSON.stringify({ hash: sha('sc'), media: [] }));
+  fs.writeFileSync(path.join(supDirM1, `${candFileM1}.resume`), JSON.stringify({ hash: sha('sc'), media: [] }));
+  fs.writeFileSync(path.join(dirM1, 'store', CALIBRATION_FILE), JSON.stringify({ [kM1]: { applied: ruleIdOf(rM1a), scale: 1, at: Date.now() } }));
+  const logsM1b = [];
+  const sM1Uncomm = new RuleStore(path.join(dirM1, 'store'), (m) => logsM1b.push(m));
+  assert.equal(sM1Uncomm.reconcilePendingRecovery(kM1), false, 'R16-M1: uncommitted candidate replay rejected byte-identical different-inode destination');
+  assert.ok(logsM1b.filter((l) => l.includes('different inode')).length >= 2, 'R16-M1: both candidate sidecar and JSON hit inode check');
+  assert.ok(fs.existsSync(candPathM1) && fs.existsSync(path.join(supDirM1, candFileM1)), 'R16-M1: both candidate JSON copies preserved');
+  assert.ok(fs.existsSync(path.join(dirM1, 'store', kM1, `${candFileM1}.resume`)) && fs.existsSync(path.join(supDirM1, `${candFileM1}.resume`)), 'R16-M1: both candidate sidecar copies preserved');
+
+  // R16-M2: Wrong-generation origSigName rejected fail-closed; omitted origSigName derived from digest-verified JSON!
+  fs.rmSync(path.join(supDirM1, candFileM1));
+  fs.rmSync(path.join(supDirM1, `${candFileM1}.resume`));
+  fs.rmSync(path.join(dirM1, 'store', kM1, `${candFileM1}.resume`));
+  fs.rmSync(candPathM1);
+  const wrongTx = structuredClone(planM1.tx);
+  wrongTx.moves.find((m) => m.kind === 'json').origSigName = `${path.basename(rM1a._file)}.0000000000000000.sigs`;
+  hM1.store.writePendingRecovery(kM1, wrongTx);
+  const logsM2Wrong = [];
+  const sM2Wrong = new RuleStore(path.join(dirM1, 'store'), (m) => logsM2Wrong.push(m));
+  assert.equal(sM2Wrong.reconcilePendingRecovery(kM1), false, 'R16-M2: wrong-generation origSigName rejected fail-closed');
+  assert.ok(logsM2Wrong.some((l) => l.includes('origSigName mismatch')), 'R16-M2: rejected specifically on origSigName mismatch');
+  const omittedTx = structuredClone(planM1.tx);
+  delete omittedTx.moves.find((m) => m.kind === 'json').origSigName;
+  hM1.store.writePendingRecovery(kM1, omittedTx);
+  hM1.store.sigRedirects.set(rM1a._sigFile, path.join(supDirM1, path.basename(rM1a._sigFile)));
+  assert.equal(hM1.store.reconcilePendingRecovery(kM1), true, 'R16-M2: omitted origSigName derived from digest-verified JSON');
+  assert.equal(hM1.store.sigRedirects.has(rM1a._sigFile), false, 'R16-M2: derived redirect cleared cleanly');
+
+  // R16-M4: Late addSig through pre-replay outstanding handle synchronizes _sigs AND _journalBroken across reloaded active cached handle!
+  const dirM4 = tmp();
+  const hM4 = makeHarness(dirM4, { hardCap: 9000 });
+  const cM4 = claudeConv(20);
+  const kM4 = sessionKey(cM4);
+  const oldHandle = await hM4.t.run(kM4, cM4, 5e5, true);
+  hM4.store.cache.delete(kM4);
+  const reloadedHandle = hM4.store.rules(kM4).find((r) => r._file === oldHandle._file);
+  assert.notEqual(reloadedHandle, oldHandle);
+  const lateKeyM4 = `${'e'.repeat(32)}:${'7'.repeat(16)}`;
+  assert.equal(hM4.store.addSig(oldHandle, lateKeyM4), true);
+  assert.equal(reloadedHandle._sigs.has(lateKeyM4), true, 'R16-M4: reloaded cached handle synchronized with late addSig');
+  assert.equal(hM4.store.summaryThinkingKeys(kM4)?.has('e'.repeat(32)), true, 'R16-M4: warm running store summaryThinkingKeys sees late signature');
+  const freshM4 = new RuleStore(path.join(dirM4, 'store'), () => {});
+  assert.equal(freshM4.summaryThinkingKeys(kM4)?.has('e'.repeat(32)), true, 'R16-M4: fresh store agrees with warm running store');
+  // Also prove journal freeze propagates across handles when append fails!
+  const origOpenM4 = fs.openSync;
+  fs.openSync = (p, ...rest) => {
+    if (String(p).endsWith('.sigs')) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    return origOpenM4.call(fs, p, ...rest);
+  };
+  try {
+    assert.equal(hM4.store.addSig(oldHandle, `${'f'.repeat(32)}:${'8'.repeat(16)}`), false);
+  } finally {
+    fs.openSync = origOpenM4;
+  }
+  assert.equal(oldHandle._journalBroken, true);
+  assert.equal(reloadedHandle._journalBroken, true, 'R16-M4: journal freeze propagated to reloaded cached handle');
+  assert.equal(hM4.store.summaryThinkingKeys(kM4), null, 'R16-M4: warm summaryThinkingKeys fails closed after propagated freeze');
+  // Even after cache invalidation, the frozen generation stays frozen in the running store!
+  hM4.store.cache.delete(kM4);
+  assert.equal(hM4.store.summaryThinkingKeys(kM4), null, 'R16-M4: journal freeze survives cache invalidation in running store');
 });
