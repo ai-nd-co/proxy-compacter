@@ -1737,6 +1737,7 @@ export class RuleStore {
       const prefixDigests = typeof diskR.prefixDigests === 'string' && validDigests(diskR.prefixDigests, diskR.prefixLen)
         ? diskR.prefixDigests : null;
       const attCount = Array.isArray(diskR.attachments) ? diskR.attachments.length : 0;
+      const lineageTimes = Array.isArray(diskR.compactedAt) ? diskR.compactedAt : (diskR.made?.at ? [diskR.made.at] : []);
       return {
         ok: true,
         id: ruleId(diskR),
@@ -1746,6 +1747,7 @@ export class RuleStore {
         prefixCanon: diskR.prefixCanon ?? null,
         geminiCanon: diskR.geminiCanon ?? null,
         madeFrom: diskR.made?.from ?? null,
+        lineageTimes,
         prefixDigests,
         headControls: diskR.headControls ?? null,
         media: diskR.media ?? null,
@@ -1756,6 +1758,7 @@ export class RuleStore {
       };
     };
     const cachedAttCount = (r) => (Number.isInteger(r?._attachmentCount) ? r._attachmentCount : (Array.isArray(r?.attachments) ? r.attachments.length : 0));
+    const cachedLineageTimes = (r) => (Array.isArray(r?.compactedAt) ? r.compactedAt : (r?.made?.at ? [r.made.at] : []));
     const matchesCachedCompetitor = (cachedR, diskMeta) => Boolean(cachedR)
       && ruleId(cachedR) === diskMeta.id
       && cachedR.prefixLen === diskMeta.prefixLen
@@ -1764,6 +1767,7 @@ export class RuleStore {
       && (cachedR.prefixCanon ?? null) === diskMeta.prefixCanon
       && (cachedR.geminiCanon ?? null) === diskMeta.geminiCanon
       && (cachedR.made?.from ?? null) === diskMeta.madeFrom
+      && JSON.stringify(cachedLineageTimes(cachedR)) === JSON.stringify(diskMeta.lineageTimes)
       && (typeof cachedR.prefixDigests === 'string' && validDigests(cachedR.prefixDigests, cachedR.prefixLen) ? cachedR.prefixDigests : null) === diskMeta.prefixDigests
       && JSON.stringify(cachedR.headControls ?? null) === JSON.stringify(diskMeta.headControls)
       && JSON.stringify(cachedR.media ?? null) === JSON.stringify(diskMeta.media)
@@ -1892,41 +1896,13 @@ export class RuleStore {
     return { size: buf.length, sha256: crypto.createHash('sha256').update(buf).digest('hex') };
   }
   fileSha256(filePath) { return this.fileDigest(filePath).sha256; }
+  // Atomic non-overwriting move within the same store filesystem using hard link + unlink. On filesystems that do
+  // not support hard links (`EPERM`, `ENOTSUP`, `EXDEV`, etc.), fails closed with zero modification to `src` or `dst`
+  // so recovery refuses cleanly rather than risking a non-atomic copy or overwrite.
   moveExclusive(src, dstDir, dstName) {
     if (!fs.lstatSync(src).isFile()) throw Object.assign(new Error('not a regular file'), { code: 'EINVAL' });
     const dst = path.join(dstDir, dstName);
-    try {
-      fs.linkSync(src, dst);
-    } catch (e) {
-      if (['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'].includes(e.code)) {
-        // Kernel-atomic exclusive creation (`O_CREAT|O_EXCL` / `CREATE_NEW`) so unsupported-hard-link filesystems
-        // have zero TOCTOU overwrite window against a concurrently arriving destination file.
-        const data = fs.readFileSync(src);
-        const fd = fs.openSync(dst, 'wx', 0o600);
-        try {
-          fs.writeFileSync(fd, data);
-        } catch (we) {
-          try { fs.closeSync(fd); } catch {}
-          try { fs.unlinkSync(dst); } catch (ce) {
-            we.cleanupFailed = true;
-            this.log(`ALARM rule store: failed to clean up partial exclusive copy ${dst} (${ce.code || ce.message})`);
-          }
-          throw we;
-        }
-        fs.closeSync(fd);
-        try {
-          fs.unlinkSync(src);
-        } catch (ue) {
-          try { fs.unlinkSync(dst); } catch (ce) {
-            ue.cleanupFailed = true;
-            this.log(`ALARM rule store: failed to clean up exclusive copy ${dst} after unlink failure (${ce.code || ce.message})`);
-          }
-          throw ue;
-        }
-        return dst;
-      }
-      throw e;
-    }
+    fs.linkSync(src, dst);
     try {
       fs.unlinkSync(src);
     } catch (ue) {
@@ -1992,7 +1968,8 @@ export class RuleStore {
             moves.push({ key: k, kind: 'sig', srcName: x, dstName, sha256: dg.sha256, size: dg.size });
           }
           kMap.set(f, dstJsonName);
-          moves.push({ key: k, kind: 'json', srcName: f, dstName: dstJsonName, sha256: this.fileSha256(path.join(d, f)) });
+          const origSigName = path.basename(r._sigFile || sigFileFor(r._file, r));
+          moves.push({ key: k, kind: 'json', srcName: f, dstName: dstJsonName, sha256: this.fileSha256(path.join(d, f)), origSigName });
           for (const x of sidecars) {
             const dstName = `${dstJsonName}${x.slice(f.length)}`;
             kMap.set(x, dstName);
@@ -2087,6 +2064,7 @@ export class RuleStore {
         seenSrc.add(sk); seenDst.add(dk);
         if (m.kind === 'json') {
           if (!m.srcName.endsWith('.json') || !m.dstName.endsWith('.json')) return false;
+          if (m.origSigName !== undefined && (!safeName(m.origSigName) || !m.origSigName.startsWith(`${m.srcName}.`) || !m.origSigName.endsWith('.sigs'))) return false;
           jsonStems.set(`${m.key}:${m.srcName}`, m.dstName);
         } else if (m.kind === 'sig') {
           if (!Number.isInteger(m.size) || m.size < 0) return false;
@@ -2316,9 +2294,14 @@ export class RuleStore {
         if (!srcMatches) {
           this.log(`ALARM rule store: ${session}: PENDING_RECOVERY active file digest mismatch at ${src}`);
           ok = false;
-        } else if (dSt.exists && sSt.dev === dSt.dev && sSt.ino === dSt.ino) {
-          try { fs.unlinkSync(dst); } catch (e) {
-            this.log(`ALARM rule store: ${session}: PENDING_RECOVERY duplicate link cleanup failed ${dst} (${e.code || e.message})`);
+        } else if (dSt.exists) {
+          if (sSt.dev === dSt.dev && sSt.ino === dSt.ino) {
+            try { fs.unlinkSync(dst); } catch (e) {
+              this.log(`ALARM rule store: ${session}: PENDING_RECOVERY duplicate link cleanup failed ${dst} (${e.code || e.message})`);
+              ok = false;
+            }
+          } else {
+            this.log(`ALARM rule store: ${session}: PENDING_RECOVERY unexpected destination file at ${dst} with different inode than active source`);
             ok = false;
           }
         }
@@ -2340,17 +2323,14 @@ export class RuleStore {
       this.unresolvedPending.add(session);
       return false;
     }
-    // Clear ONLY redirects belonging to the exact restored victim generations in `raw.moves`, preserving redirects
-    // for any earlier committed retirements in the same directory.
+    // Clear ONLY redirects belonging to the exact restored victim generations in `raw.moves` (keyed by exact
+    // `origSigName` / sig move, never by JSON basename prefix), preserving redirects for earlier committed
+    // retirements even when a regenerated rule shares the same canonical JSON filename.
     for (const m of raw.moves) {
-      const origPath = path.join(this.dir, m.key, m.srcName);
       if (m.kind === 'sig') {
-        this.sigRedirects.delete(origPath);
-      } else if (m.kind === 'json') {
-        const sigPrefix = `${origPath}.`;
-        for (const origSig of [...this.sigRedirects.keys()]) {
-          if (origSig.startsWith(sigPrefix) && origSig.endsWith('.sigs')) this.sigRedirects.delete(origSig);
-        }
+        this.sigRedirects.delete(path.join(this.dir, m.key, m.srcName));
+      } else if (m.kind === 'json' && typeof m.origSigName === 'string') {
+        this.sigRedirects.delete(path.join(this.dir, m.key, m.origSigName));
       }
     }
     for (const k of keysToCheck) this.cache.delete(k);

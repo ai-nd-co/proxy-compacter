@@ -3130,87 +3130,104 @@ test('R13-H1/H2/H3 & R13-M1/M2: thrown/unrelated publish verifies originals befo
   assert.equal(JSON.parse(fs.readFileSync(path.join(dirM2, 'store', CALIBRATION_FILE), 'utf8'))[gM2A.key]?.applied, ruleIdOf(rM2A));
 });
 
-test('R14-H1/H2 & R14-M1/M2: competitor JSON field drift (prefixDigests/made.from) rejected despite identical ruleId & sidecars; unsupported-hardlink fallback is kernel-exclusive without overwrite race; scoped redirect cleanup preserves earlier committed redirects & repairs outstanding handles; inaccessible legacy dir fails closed', async () => {
-  // R14-H1: Competitor keeps identical ruleId & sidecars, changing ONLY prefixDigests (or made.from) on disk while cache is warm -> rejected!
-  const dir1 = tmp();
-  const h1 = makeHarness(dir1, { hardCap: 9000 });
-  const cid1 = 'r14h1-json-field-drift';
-  const g1A = geminiBody(geminiRaw(16, { cascadeId: cid1 }));
-  const raw1B = geminiRaw(16, { cascadeId: cid1 });
-  for (const c of raw1B.request.contents) {
-    for (const p of c.parts) {
-      if (p.functionResponse?.parts?.[0]?.inlineData) p.functionResponse.parts[0].inlineData.data = Buffer.from(`r14h1-comp-${'Q'.repeat(200)}`).toString('base64');
+test('R14-H1/H2 & R14-M1/M2: competitor JSON field drift (prefixDigests, made.from, dehydrated attachments, compactedAt) rejected despite identical ruleId & sidecars; unsupported hard-link FS fails closed cleanly; generation-scoped redirect cleanup preserves earlier same-basename redirects & repairs outstanding handles; inaccessible legacy dir fails closed', async () => {
+  // R14-H1 + R15-L1: Competitor keeps identical ruleId & sidecars, testing independent drift in prefixDigests, made.from, and dehydrated attachment count + positive control!
+  for (const driftMode of ['positive', 'prefixDigests', 'madeFrom', 'attCount']) {
+    const dir1 = tmp();
+    const h1 = makeHarness(dir1, { hardCap: 9000 });
+    if (driftMode === 'attCount') {
+      h1.store.keepHydrated = 1;
+      h1.store.dehydrateBytes = 0;
+    }
+    const cid1 = `r14h1-${driftMode}`;
+    const g1A = geminiBody(geminiRaw(16, { cascadeId: cid1 }));
+    const raw1B = geminiRaw(16, { cascadeId: cid1 });
+    for (const c of raw1B.request.contents) {
+      for (const p of c.parts) {
+        if (p.functionResponse?.parts?.[0]?.inlineData) p.functionResponse.parts[0].inlineData.data = Buffer.from(`r14h1-comp-${driftMode}-${'Q'.repeat(200)}`).toString('base64');
+      }
+    }
+    const g1B = geminiBody(raw1B);
+    const r1A = await h1.t.run(g1A.key, g1A.body, 5e5, true);
+    const r1B = await h1.t.run(g1B.key, g1B.body, 5e5, true);
+    const o1A = JSON.parse(fs.readFileSync(r1A._file, 'utf8'));
+    delete o1A.mediaOmit;
+    fs.writeFileSync(r1A._file, JSON.stringify(o1A));
+    h1.store.cache.delete(g1A.key);
+    h1.store.rules(g1A.key); // warm cache!
+    h1.t.onUsage(g1A.key, { input_tokens: 4000 }, g1A.body, 4000, ruleIdOf(r1A));
+    const g1Evict = geminiBody(geminiRaw(24, { cascadeId: cid1, evicted: new Set([1, 2, 3, 4]) }));
+    assert.equal(await h1.t.ensureUnder(g1A.key, g1Evict.body), null);
+    const origWritePending1 = h1.store.writePendingRecovery.bind(h1.store);
+    h1.store.writePendingRecovery = (s, tx) => {
+      if (driftMode !== 'positive') {
+        const o1B = JSON.parse(fs.readFileSync(r1B._file, 'utf8'));
+        if (driftMode === 'prefixDigests') delete o1B.prefixDigests;
+        else if (driftMode === 'madeFrom') o1B.made = { ...(o1B.made || {}), from: sha('drifted-ancestor') };
+        else if (driftMode === 'attCount') o1B.attachments = [...(o1B.attachments || []), { label: 'extra', type: 'image', media_type: 'image/png', data: 'AA==' }];
+        fs.writeFileSync(r1B._file, JSON.stringify(o1B));
+      }
+      return origWritePending1(s, tx);
+    };
+    h1.logs.length = 0;
+    const res1 = await h1.t.ensureUnder(g1A.key, g1Evict.body);
+    h1.store.writePendingRecovery = origWritePending1;
+    if (driftMode === 'positive') {
+      assert.ok(res1, 'R15-L1: positive control activates cleanly when competitor metadata is unchanged');
+    } else {
+      assert.equal(res1, null, `R14-H1 (${driftMode}): competitor drift rejected activation despite identical ruleId & sidecars`);
+      assert.ok(h1.logs.some((l) => l.includes('absent from or differs from post-match cache')), `R15-L1 (${driftMode}): logged specific competitor metadata mismatch`);
+      const fresh1 = new RuleStore(path.join(dir1, 'store'), () => {});
+      const liveR14M1 = h1.store.matchAnyDetailed(g1Evict.body.messages, g1A.key);
+      const freshR14M1 = fresh1.matchAnyDetailed(g1Evict.body.messages, g1A.key);
+      assert.equal(liveR14M1.ambiguous, freshR14M1.ambiguous);
+      assert.equal(ruleIdOf(liveR14M1.hit?.rule) ?? null, ruleIdOf(freshR14M1.hit?.rule) ?? null);
+      assert.equal(liveR14M1.hit?.rule?._file ?? null, freshR14M1.hit?.rule?._file ?? null);
     }
   }
-  const g1B = geminiBody(raw1B);
-  const r1A = await h1.t.run(g1A.key, g1A.body, 5e5, true);
-  const r1B = await h1.t.run(g1B.key, g1B.body, 5e5, true);
-  const o1A = JSON.parse(fs.readFileSync(r1A._file, 'utf8'));
-  delete o1A.mediaOmit;
-  fs.writeFileSync(r1A._file, JSON.stringify(o1A));
-  h1.store.cache.delete(g1A.key);
-  h1.store.rules(g1A.key); // warm cache with r1B having prefixDigests!
-  h1.t.onUsage(g1A.key, { input_tokens: 4000 }, g1A.body, 4000, ruleIdOf(r1A));
-  const g1Evict = geminiBody(geminiRaw(24, { cascadeId: cid1, evicted: new Set([1, 2, 3, 4]) }));
-  assert.equal(await h1.t.ensureUnder(g1A.key, g1Evict.body), null);
-  // Mutate ONLY r1B's prefixDigests on disk (same ruleId, same sidecars!) without invalidating cache!
-  const origWritePending1 = h1.store.writePendingRecovery.bind(h1.store);
-  h1.store.writePendingRecovery = (s, tx) => {
-    const o1B = JSON.parse(fs.readFileSync(r1B._file, 'utf8'));
-    delete o1B.prefixDigests;
-    fs.writeFileSync(r1B._file, JSON.stringify(o1B));
-    return origWritePending1(s, tx);
-  };
-  const res1 = await h1.t.ensureUnder(g1A.key, g1Evict.body);
-  h1.store.writePendingRecovery = origWritePending1;
-  assert.equal(res1, null, 'R14-H1: competitor prefixDigests drift rejected activation despite identical ruleId & sidecars');
-  const fresh1 = new RuleStore(path.join(dir1, 'store'), () => {});
-  const liveR14M1 = h1.store.matchAnyDetailed(g1Evict.body.messages, g1A.key);
-  const freshR14M1 = fresh1.matchAnyDetailed(g1Evict.body.messages, g1A.key);
-  assert.equal(liveR14M1.ambiguous, freshR14M1.ambiguous);
-  assert.equal(ruleIdOf(liveR14M1.hit?.rule) ?? null, ruleIdOf(freshR14M1.hit?.rule) ?? null);
-  assert.equal(liveR14M1.hit?.rule?._file ?? null, freshR14M1.hit?.rule?._file ?? null);
 
-  // R14-H2: Unsupported hard links (linkSync throws EPERM) + conflicting destination planted right before openSync('wx') -> kernel EEXIST preserves both generations & holds unresolved!
+  // R14-H2 + R15-H1/H2: Unsupported hard links (linkSync throws EPERM) fails closed with ZERO modification to src or dst,
+  // and uncommitted replay rejects any unexpected different-inode destination file when active source matches!
   const dir2 = tmp();
   const h2 = makeHarness(dir2, { hardCap: 9000 });
   const c2 = claudeConv(20);
   const k2 = sessionKey(c2);
   const r2a = await h2.t.run(k2, c2, 5e5, true);
   h2.t.onUsage(k2, { input_tokens: 4000 }, c2, 4000, ruleIdOf(r2a));
-  const c2Mut = claudeConv(35, { editAt: r2a.keepHead + 3, editText: 'r14h2 exclusive wx' });
+  const c2Mut = claudeConv(35, { editAt: r2a.keepHead + 3, editText: 'r14h2 fail-closed link' });
   assert.equal(await h2.t.ensureUnder(k2, c2Mut), null);
-  const raceObj = JSON.parse(fs.readFileSync(r2a._file, 'utf8'));
-  raceObj.summary = `${raceObj.header || ''}CONCURRENT-RACE-GEN`;
-  const raceBytes = JSON.stringify(raceObj);
-  const origWriteCalib2 = h2.t.writeCalibration.bind(h2.t);
+  const origR2aBytes = fs.readFileSync(r2a._file, 'utf8');
   const origLink2 = fs.linkSync;
-  const origOpen2 = fs.openSync;
   let linkEpermHits = 0;
-  let wxRacePlanted = false;
-  h2.t.writeCalibration = () => { h2.t.calibFailed = true; };
   fs.linkSync = () => { linkEpermHits++; throw Object.assign(new Error('no hard links'), { code: 'EPERM' }); };
-  fs.openSync = (p, flags, ...rest) => {
-    // Plant the concurrent conflicting generation AT THE EXACT MOMENT restore calls openSync(r2a._file, 'wx')!
-    if (p === r2a._file && flags === 'wx' && !wxRacePlanted) {
-      wxRacePlanted = true;
-      fs.writeFileSync(r2a._file, raceBytes);
-    }
-    return origOpen2.call(fs, p, flags, ...rest);
-  };
   let res2;
   try {
     res2 = await h2.t.ensureUnder(k2, c2Mut);
   } finally {
     fs.linkSync = origLink2;
-    fs.openSync = origOpen2;
-    h2.t.writeCalibration = origWriteCalib2;
   }
-  assert.equal(res2, null);
-  assert.ok(linkEpermHits >= 1 && wxRacePlanted, 'R14-H2: unsupported-hardlink fallback and concurrent arrival race both exercised');
-  assert.equal(fs.readFileSync(r2a._file, 'utf8'), raceBytes, 'R14-H2: concurrent destination NOT overwritten by fallback');
-  assert.ok(fs.existsSync(path.join(dir2, 'store', k2, 'superseded', path.basename(r2a._file))), 'R14-H2: retired original preserved in superseded/');
-  assert.ok(fs.existsSync(h2.store.pendingRecoveryFile(k2)), 'R14-H2: PENDING_RECOVERY retained unresolved');
+  assert.equal(res2, null, 'R15-H1: unsupported hard-link FS refused recovery cleanly');
+  assert.ok(linkEpermHits >= 1, 'R15-H1: linkSync EPERM actually fired');
+  assert.equal(fs.readFileSync(r2a._file, 'utf8'), origR2aBytes, 'R15-H1: original victim completely untouched on disk');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir2, 'store', CALIBRATION_FILE), 'utf8'))[k2]?.applied, ruleIdOf(r2a), 'R15-H1: calibration retained A');
+  // R15-H2: Uncommitted replay with intact active source AND an unexpected different-inode destination file holds fail-closed!
+  const dir2b = tmp();
+  const h2b = makeHarness(dir2b, { hardCap: 9000 });
+  const r2b = await h2b.t.run(k2, c2, 5e5, true);
+  h2b.store.addSig(r2b, `${'c'.repeat(32)}:${'3'.repeat(16)}`);
+  const sigName2b = path.basename(r2b._sigFile);
+  const plan2b = h2b.store.planSupersedeManifest(
+    k2, new Map([[k2, new Set([ruleIdOf(r2b)])]]),
+    `000030-${sha('r15h2-cand').slice(0, 16)}.json`, sha('r15h2-cand'), sha('r15h2-bytes'), false, ruleIdOf(r2b), new Set([k2]),
+  );
+  h2b.store.writePendingRecovery(k2, plan2b.tx);
+  const supDir2b = path.join(dir2b, 'store', k2, 'superseded');
+  fs.mkdirSync(supDir2b, { recursive: true });
+  // Plant a truncated different-inode .sigs file at the planned destination while active source remains intact!
+  fs.writeFileSync(path.join(supDir2b, sigName2b), 'truncated-corrupt-sig-record');
+  const s2bReload = new RuleStore(path.join(dir2b, 'store'), () => {});
+  assert.equal(s2bReload.reconcilePendingRecovery(k2), false, 'R15-H2: unexpected different-inode destination held PENDING_RECOVERY fail-closed');
+  assert.ok(fs.existsSync(s2bReload.pendingRecoveryFile(k2)), 'R15-H2: WAL NOT cleared while truncated destination exists');
 
   // R14-M1: Committed retirement A->B keeps A's redirect alive even when a LATER failed recovery B->C rolls back via same-process replay, AND outstanding handle B resolves back to active .sigs after replay!
   const dirM1 = tmp();
@@ -3299,4 +3316,68 @@ test('R14-H1/H2 & R14-M1/M2: competitor JSON field drift (prefixDigests/made.fro
   }
   assert.ok(legDirEaccesHits >= 1, 'R14-M2: legacy directory EACCES actually hit during activation verification');
   assert.equal(resM2, null, 'R14-M2: inaccessible legacy directory rejected activation fail-closed');
+
+  // R15-M1: Same canonical JSON basename regenerated generations (A1 committed retirement -> A2 regenerated same basename fails & replays) keeps A1's redirect intact while clearing ONLY A2's redirect!
+  const dir15m1 = tmp();
+  const h15m1 = makeHarness(dir15m1, { hardCap: 9000 });
+  const c15a = claudeConv(20);
+  const k15 = sessionKey(c15a);
+  const rA1 = await h15m1.t.run(k15, c15a, 5e5, true);
+  const origJsonPath15 = rA1._file;
+  const origSigA1 = rA1._sigFile;
+  h15m1.t.onUsage(k15, { input_tokens: 4000 }, c15a, 4000, ruleIdOf(rA1));
+  const c15b = claudeConv(35, { editAt: rA1.keepHead + 3, editText: 'r15m1 retire A1' });
+  assert.equal(await h15m1.t.ensureUnder(k15, c15b), null);
+  assert.ok(await h15m1.t.ensureUnder(k15, c15b));
+  assert.ok(h15m1.store.sigRedirects.has(origSigA1), 'R15-M1: A1 redirect installed');
+  // Rewind & regenerate A2 at the EXACT SAME canonical JSON filename (`origJsonPath15`) with a DIFFERENT summary digest!
+  const a2Obj = JSON.parse(fs.readFileSync(path.join(dir15m1, 'store', k15, 'superseded', path.basename(origJsonPath15)), 'utf8'));
+  a2Obj.summary = `${a2Obj.header || ''}REGENERATED-A2-DISTINCT-SIG-DIGEST`;
+  fs.writeFileSync(origJsonPath15, JSON.stringify(a2Obj));
+  h15m1.store.cache.delete(k15);
+  const rA2 = h15m1.store.rules(k15).find((r) => r._file === origJsonPath15);
+  const origSigA2 = rA2._sigFile;
+  assert.notEqual(origSigA2, origSigA1, 'R15-M1: regenerated A2 shares canonical JSON basename but has distinct _sigFile digest');
+  h15m1.t.onUsage(k15, { input_tokens: 4000 }, c15a, 4000, ruleIdOf(rA2));
+  const c15c = claudeConv(36, { editAt: rA2.keepHead + 3, editText: 'r15m1 fail A2' });
+  assert.equal(await h15m1.t.ensureUnder(k15, c15c), null);
+  const origWriteCalib15 = h15m1.t.writeCalibration.bind(h15m1.t);
+  const origRestore15 = h15m1.store.restoreSuperseded.bind(h15m1.store);
+  h15m1.t.writeCalibration = () => { h15m1.t.calibFailed = true; };
+  h15m1.store.restoreSuperseded = () => ({ restored: 0, failed: 1 });
+  assert.equal(await h15m1.t.ensureUnder(k15, c15c), null);
+  h15m1.t.writeCalibration = origWriteCalib15;
+  h15m1.store.restoreSuperseded = origRestore15;
+  assert.equal(h15m1.store.reconcilePendingRecovery(k15), true, 'R15-M1: same-process replay restored A2');
+  assert.equal(h15m1.store.sigRedirects.has(origSigA1), true, 'R15-M1: earlier committed A1 redirect preserved despite identical JSON basename');
+  assert.equal(h15m1.store.sigRedirects.has(origSigA2), false, 'R15-M1: restored A2 redirect cleared');
+  // Late sig on A1 still routes to superseded/ without recreating active file!
+  assert.equal(h15m1.store.addSig(rA1, `${'d'.repeat(32)}:${'4'.repeat(16)}`), true);
+  assert.ok(!fs.existsSync(origSigA1), 'R15-M1: late A1 sig did not create orphan active file');
+
+  // R15-M2: Longer Claude competitor with unchanged ruleId & made.from whose compactedAt lineage timestamps drift on disk -> rejected!
+  const dir15m2 = tmp();
+  const h15m2 = makeHarness(dir15m2, { hardCap: 9000 });
+  const c15m2a = claudeConv(20);
+  const k15m2 = sessionKey(c15m2a);
+  const rBase = await h15m2.t.run(k15m2, c15m2a, 5e5, true);
+  // Create a longer unrelated Claude competitor branch in the same session (made.from === null) whose compactedAt lineage drifts on disk!
+  const c15m2Long = claudeConv(36, { editAt: rBase.keepHead + 1, editText: 'unrelated branch longer competitor' });
+  const rCompLong = await h15m2.t.run(k15m2, c15m2Long, 5e5, true);
+  assert.equal(rCompLong.made?.from ?? null, null, 'R15-M2: competitor is an unrelated branch, not a planned victim');
+  h15m2.t.onUsage(k15m2, { input_tokens: 4000 }, c15m2a, 4000, ruleIdOf(rBase));
+  const c15m2Mut = claudeConv(35, { editAt: rBase.keepHead + 3, editText: 'r15m2 mut' });
+  assert.equal(await h15m2.t.ensureUnder(k15m2, c15m2Mut), null);
+  const origWritePending15m2 = h15m2.store.writePendingRecovery.bind(h15m2.store);
+  h15m2.store.writePendingRecovery = (s, tx) => {
+    const oLong = JSON.parse(fs.readFileSync(rCompLong._file, 'utf8'));
+    oLong.compactedAt = ['2026-01-01T00:00:00.000Z', ...(oLong.compactedAt || [])];
+    fs.writeFileSync(rCompLong._file, JSON.stringify(oLong));
+    return origWritePending15m2(s, tx);
+  };
+  h15m2.logs.length = 0;
+  const res15m2 = await h15m2.t.ensureUnder(k15m2, c15m2Mut);
+  h15m2.store.writePendingRecovery = origWritePending15m2;
+  assert.equal(res15m2, null, 'R15-M2: competitor compactedAt lineage drift rejected activation');
+  assert.ok(h15m2.logs.some((l) => l.includes('absent from or differs from post-match cache')), 'R15-M2: logged competitor lineage mismatch');
 });
