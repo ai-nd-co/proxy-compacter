@@ -3776,7 +3776,7 @@ test('R17-H1/H2/H3 & R17-M2/M3/M4: planning-time EIO never quarantines A or .sig
   };
   try {
     assert.equal(sM2.probeHardLink(srcDirM2, dstDirM2).ok, false);
-    assert.equal(unlinkedPathsB.filter((p) => p.includes('/superseded/')).length, 0, 'R17-M2: probeHardLink did not unlink unowned dst on EEXIST');
+    assert.equal(unlinkedPathsB.filter((p) => p.startsWith(`${dstDirM2}${path.sep}`)).length, 0, 'R17-M2: probeHardLink did not unlink unowned dst on EEXIST');
     assert.equal(unlinkedPathsB.length, 1, 'R17-M2: probeHardLink cleaned up only its owned src');
   } finally {
     fs.linkSync = origLinkM2;
@@ -3785,7 +3785,7 @@ test('R17-H1/H2/H3 & R17-M2/M3/M4: planning-time EIO never quarantines A or .sig
   // (c) Unlink cleanup failure after linkSync succeeds MUST fail preflight!
   const leftoversM2 = [];
   fs.unlinkSync = (p) => {
-    if (String(p).includes('/superseded/.hl-probe-')) {
+    if (String(p).startsWith(`${dstDirM2}${path.sep}.hl-probe-`)) {
       leftoversM2.push(String(p));
       throw Object.assign(new Error('unlink EPERM'), { code: 'EPERM' });
     }
@@ -3850,7 +3850,7 @@ test('R17-H1/H2/H3 & R17-M2/M3/M4: planning-time EIO never quarantines A or .sig
   assert.ok(rNew, 'R17-M4: rOld retired cleanly');
   const origOpenM4r = fs.openSync;
   fs.openSync = (p, ...rest) => {
-    if (String(p).includes('/superseded/') && String(p).endsWith('.sigs')) throw Object.assign(new Error('no space'), { code: 'ENOSPC' });
+    if (String(p).includes(`${path.sep}superseded${path.sep}`) && String(p).endsWith('.sigs')) throw Object.assign(new Error('no space'), { code: 'ENOSPC' });
     return origOpenM4r.call(fs, p, ...rest);
   };
   try {
