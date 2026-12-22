@@ -30,7 +30,7 @@ export const AGY_TURN_MEDIA_OMITTED = '[Attached images and documents from this 
 const AGY_ATTACHMENT_OMITTED_RE = /^(?:  - )?\[Attachment omitted due to token budget: [^\n\]]+\]$/;
 // AGY's usual form (measured 2026-12-22): it removes the picture AND writes a descriptor into the text of the same tool
 // result, `<output>\n\n[image "a.jpg" (image/jpeg, 162.9 KB) at file:///tmp/a.jpg; omitted: unavailable]`.
-const AGY_DESCRIPTOR_RE = /^\[[a-z]+ "[^"\n]*" \([\w.+-]+\/[\w.+-]+, [\d.]+ [KMG]?B\) at file:\/\/[^\n]*; omitted: [^\n\]]+\]$/;
+const AGY_DESCRIPTOR_RE = /^\[[a-z]+ "[^"\n]*" \([\w.+-]+\/[\w.+-]+, [\d.]+ [KMG]?B\) at file:\/\/(?:(?!; omitted: )[^\n])*; omitted: [^\n\]]+\]$/;
 // Drop at most `max` whole trailing descriptor lines, each with the separator AGY put before it; the rest stays exact.
 function stripAgyDescriptors(text, max) {
   let t = text;

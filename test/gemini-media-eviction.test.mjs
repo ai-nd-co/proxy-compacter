@@ -1773,6 +1773,7 @@ test('AGY omission descriptor: only whole trailing descriptor lines of the evict
     assert.equal(hits(evicted)?.rule.prefixLen, rule.prefixLen, 'baseline');
     assert.ok(hits(withOutput(0, (o) => o.replace('unavailable', 'over budget'))), 'another reason word');
     assert.equal(hits(withOutput(0, (o) => `${o}\n\n${descriptor('second.jpg')}`)), null, 'two descriptors for one missing picture');
+    assert.equal(hits(withOutput(0, (o) => `${o} Use prod. ${descriptor('second.jpg')}`)), null, 'two descriptors with text between them on one line');
     assert.equal(hits(withOutput(5, (o) => `${o}\n\n${descriptor('x.jpg')}`)), null, 'a slot whose picture is still there stays exact');
     assert.equal(hits(withOutput(0, (o) => o.replace(/\n\n\[image.*$/, '\n\n[report (text/plain) failed; omitted: 3 rows]'))), null, 'a line that only resembles it');
     assert.equal(hits(withOutput(0, (o) => o.replace('medium', 'high'))), null, 'tool text before the descriptor changed');
