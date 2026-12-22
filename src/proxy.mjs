@@ -725,7 +725,7 @@ function handle(req, res, kind) {
           }
           const initialMatch = matchedDetailed();
           if (main && compact && Array.isArray(parsed.messages) && parsed.messages.length) {
-            trigger.observeMatch(session, parsed.messages, initialMatch, { requestSeq });
+            trigger.observeMatch(session, parsed.messages, initialMatch, { requestSeq, requestAt });
             observeGen = trigger.st(session).refGen;
             observed = true;
           }

@@ -989,6 +989,13 @@ function parseJournalText(text) {
   return { sigs, broken: tail !== '' };
 }
 export function readJournal(file) {
+  let st;
+  try { st = fs.lstatSync(file); }
+  catch (e) {
+    if (e.code === 'ENOENT') return { sigs: new Set(), broken: false };
+    throw e;
+  }
+  if (!st.isFile()) return { sigs: new Set(), broken: true };
   let text;
   try { text = fs.readFileSync(file, 'utf8'); }
   catch (e) {
@@ -1219,7 +1226,7 @@ function alignForHistoryCheck(messages, ref) {
 function hasInPlaceContinuity(messages, ref, n = 3) {
   const digests = typeof ref?.prefixDigests === 'string' ? ref.prefixDigests : ref?.resume2?.digests;
   if (!Array.isArray(messages) || typeof digests !== 'string' || digests.length !== ref.prefixLen * 8) return false;
-  if (messages.length <= ref.prefixLen || ref.prefixLen <= ref.keepHead) return false;
+  if (messages.length < ref.prefixLen || ref.prefixLen <= ref.keepHead) return false;
   const have = prefixDigestsOf(messages, ref.prefixLen, ref.keepHead);
   if (have.slice(0, 8) !== digests.slice(0, 8)) return false;
   const spanLen = ref.prefixLen - ref.keepHead;
@@ -1719,18 +1726,19 @@ export class RuleStore {
         }
       }
       // Stores written before the SUBSTITUTED marker existed: any rule or quarantined rule is evidence.
-      // Reuse the already-listed directory entries and skip on incomplete reads so a failing directory never rethrows.
-      // If marker creation fails, retain substitution evidence in memory (`this.marked`) and leave the directory
-      // uncached so marker creation is retried on the next load while `everSubstituted` strips thinking conservatively.
-      if (!txReadError && dirListed && !dirEntries.includes('SUBSTITUTED')
+      // Record substitution evidence in memory immediately whenever the directory listing reveals a rule or quarantined
+      // rule — even if an earlier rule/sidecar read hit an I/O error (`txReadError`) — and persist the marker when the
+      // load is complete (leaving the directory uncached for retry if marker creation fails).
+      if (dirListed && !dirEntries.includes('SUBSTITUTED')
         && dirEntries.some((x) => /\.json($|\.corrupt-)/.test(x))) {
-        try {
-          fs.writeFileSync(path.join(d, 'SUBSTITUTED'), '', { mode: 0o600 });
-          (this.marked ??= new Set()).add(session);
-        } catch (me) {
-          this.log(`ALARM rule store: ${session}: failed to write legacy SUBSTITUTED marker (${me.code || me.message}); preserving in memory and retrying on next load`);
-          (this.marked ??= new Set()).add(session);
-          txReadError = true;
+        (this.marked ??= new Set()).add(session);
+        if (!txReadError) {
+          try {
+            fs.writeFileSync(path.join(d, 'SUBSTITUTED'), '', { mode: 0o600 });
+          } catch (me) {
+            this.log(`ALARM rule store: ${session}: failed to write legacy SUBSTITUTED marker (${me.code || me.message}); preserving in memory and retrying on next load`);
+            txReadError = true;
+          }
         }
       }
       if (txReadError) return list;
@@ -1860,13 +1868,12 @@ export class RuleStore {
       try {
         if (!fs.lstatSync(fp).isFile()) return { ok: false, reason: `non-regular rule file ${f} in active directory` };
         const r = JSON.parse(fs.readFileSync(fp, 'utf8'));
-        if (validRule(r)) {
-          if (ruleId(r) === pubId) return { ok: false, reason: `conflicting same-ID file ${f} on disk` };
-          const meta = loadDiskMatchMeta(r, fp);
-          if (!meta.ok) return { ok: false, reason: meta.reason };
-          if (!this.cache.has(session) || !matchesCachedCompetitor(cachedByFile.get(fp), meta)) {
-            return { ok: false, reason: `active rule file ${f} on disk absent from or differs from post-match cache` };
-          }
+        if (!validRule(r)) return { ok: false, reason: `invalid rule schema in ${f} during activation verification` };
+        if (ruleId(r) === pubId) return { ok: false, reason: `conflicting same-ID file ${f} on disk` };
+        const meta = loadDiskMatchMeta(r, fp);
+        if (!meta.ok) return { ok: false, reason: meta.reason };
+        if (!this.cache.has(session) || !matchesCachedCompetitor(cachedByFile.get(fp), meta)) {
+          return { ok: false, reason: `active rule file ${f} on disk absent from or differs from post-match cache` };
         }
       } catch (e) {
         return { ok: false, reason: `unreadable rule file ${f} during activation verification (${e.code || e.message})` };
@@ -1888,12 +1895,12 @@ export class RuleStore {
         try {
           if (!fs.lstatSync(fp).isFile()) return { ok: false, reason: `non-regular legacy rule file ${k}/${f}` };
           const r = JSON.parse(fs.readFileSync(fp, 'utf8'));
-          if (validRule(r)) {
-            const meta = loadDiskMatchMeta(r, fp);
-            if (!meta.ok) return { ok: false, reason: meta.reason };
-            if (!this.cache.has(k) || !matchesCachedCompetitor(kCachedByFile.get(fp), meta)) {
-              return { ok: false, reason: `legacy rule file ${k}/${f} on disk absent from or differs from post-match cache` };
-            }
+          if (!validRule(r)) return { ok: false, reason: `invalid legacy rule schema in ${k}/${f} during activation verification` };
+          if (ruleId(r) === pubId) return { ok: false, reason: `conflicting same-ID legacy file ${k}/${f} on disk` };
+          const meta = loadDiskMatchMeta(r, fp);
+          if (!meta.ok) return { ok: false, reason: meta.reason };
+          if (!this.cache.has(k) || !matchesCachedCompetitor(kCachedByFile.get(fp), meta)) {
+            return { ok: false, reason: `legacy rule file ${k}/${f} on disk absent from or differs from post-match cache` };
           }
         } catch (e) {
           return { ok: false, reason: `unreadable legacy rule file ${k}/${f} (${e.code || e.message})` };
@@ -2028,10 +2035,27 @@ export class RuleStore {
     if (cleanupErr) return { ok: false, error: cleanupErr };
     return { ok: true };
   }
-  moveExclusive(src, dstDir, dstName) {
-    if (!fs.lstatSync(src).isFile()) throw Object.assign(new Error('not a regular file'), { code: 'EINVAL' });
+  moveExclusive(src, dstDir, dstName, { expectedStat = null, expectedSha256 = null } = {}) {
+    const srcSt = fs.lstatSync(src, { bigint: true });
+    if (!srcSt.isFile()) throw Object.assign(new Error('not a regular file'), { code: 'EINVAL' });
+    if (expectedStat && (srcSt.dev !== expectedStat.dev || srcSt.ino !== expectedStat.ino)) {
+      throw Object.assign(new Error('source file identity changed before move'), { code: 'ESTALE' });
+    }
     const dst = path.join(dstDir, dstName);
     fs.linkSync(src, dst);
+    if (expectedStat || expectedSha256) {
+      let okLinked = false;
+      try {
+        const dstSt = fs.lstatSync(dst, { bigint: true });
+        okLinked = dstSt.isFile()
+          && (!expectedStat || (dstSt.dev === expectedStat.dev && dstSt.ino === expectedStat.ino))
+          && (!expectedSha256 || this.fileSha256(dst) === expectedSha256);
+      } catch {}
+      if (!okLinked) {
+        try { fs.unlinkSync(dst); } catch {}
+        throw Object.assign(new Error('linked file identity or digest changed before unlink'), { code: 'ESTALE' });
+      }
+    }
     try {
       fs.unlinkSync(src);
     } catch (ue) {
@@ -2389,30 +2413,36 @@ export class RuleStore {
             // A different generation sits at active path; only OK if our planned victim already reached dst.
             if (!dstMatches) {
               this.log(`ALARM rule store: ${session}: PENDING_RECOVERY committed mismatch at ${src}`);
+              if (m.kind === 'sig') this.freezeSigGeneration(src);
               ok = false;
             }
           } else if (dstMatches) {
             // Crash between linkSync(src, dst) and unlinkSync(src): unlink src ONLY when src and dst share the exact same inode.
             if (sSt.dev !== dSt.dev || sSt.ino !== dSt.ino) {
               this.log(`ALARM rule store: ${session}: PENDING_RECOVERY unexpected destination file at ${dst} with different inode than active source`);
+              if (m.kind === 'sig') this.freezeSigGeneration(src);
               ok = false;
             } else {
               try { fs.unlinkSync(src); } catch (e) {
                 this.log(`ALARM rule store: ${session}: PENDING_RECOVERY unlink failed for ${src} (${e.code || e.message})`);
+                if (m.kind === 'sig') this.freezeSigGeneration(src);
                 ok = false;
               }
             }
           } else if (!dSt.exists) {
             try { this.moveExclusive(src, supDir, m.dstName); } catch (e) {
               this.log(`ALARM rule store: ${session}: PENDING_RECOVERY move failed ${src} -> ${dst} (${e.code || e.message})`);
+              if (m.kind === 'sig') this.freezeSigGeneration(src);
               ok = false;
             }
           } else {
             this.log(`ALARM rule store: ${session}: PENDING_RECOVERY destination collision at ${dst}`);
+            if (m.kind === 'sig') this.freezeSigGeneration(src);
             ok = false;
           }
         } else if (!dstMatches) {
           this.log(`ALARM rule store: ${session}: PENDING_RECOVERY committed victim missing or mismatched at ${dst}`);
+          if (m.kind === 'sig') this.freezeSigGeneration(src);
           ok = false;
         }
       }
@@ -2446,12 +2476,17 @@ export class RuleStore {
       let entries = [];
       try { entries = fs.readdirSync(sessDir); } catch { ok = false; }
       const candSidecars = entries.filter((x) => x === `${raw.candidateFile}.resume` || x === `${raw.candidateFile}.resume2` || x === `${raw.candidateFile}.media-omit` || (x.startsWith(`${raw.candidateFile}.`) && x.endsWith('.sigs')));
-      const moveCandFile = (srcName, dstName) => {
+      const moveCandFile = (srcName, dstName, expectedCand = null) => {
         const s = path.join(sessDir, srcName);
         const t = path.join(sessSupDir, dstName);
         const ss = fileState(s), ts = fileState(t);
         if (ss.error || ts.error) { ok = false; return; }
         if (!ss.exists) return;
+        if (expectedCand && (ss.sha256 !== expectedCand.sha256 || ss.dev !== expectedCand.dev || ss.ino !== expectedCand.ino)) {
+          this.log(`ALARM rule store: ${session}: PENDING_RECOVERY candidate generation changed between verification and cleanup at ${s}; holding fail-closed`);
+          ok = false;
+          return;
+        }
         if (ts.exists) {
           if (ss.dev === ts.dev && ss.ino === ts.ino) {
             try { fs.unlinkSync(s); } catch (e) {
@@ -2464,14 +2499,18 @@ export class RuleStore {
           }
           return;
         }
-        try { this.moveExclusive(s, sessSupDir, dstName); } catch (e) {
+        try {
+          this.moveExclusive(s, sessSupDir, dstName, expectedCand ? { expectedStat: expectedCand, expectedSha256: expectedCand.sha256 } : {});
+        } catch (e) {
           this.log(`ALARM rule store: ${session}: PENDING_RECOVERY candidate move failed ${s} -> ${t} (${e.code || e.message})`);
           ok = false;
         }
       };
       // Move candidate sidecars/sigs BEFORE candidate JSON so an interruption between files never orphans them.
       for (const x of candSidecars) moveCandFile(x, `${raw.candidateSupFile}${x.slice(raw.candidateFile.length)}`);
-      if (candCheck.status === 'verified') moveCandFile(raw.candidateFile, raw.candidateSupFile);
+      if (candCheck.status === 'verified') {
+        moveCandFile(raw.candidateFile, raw.candidateSupFile, { dev: candCheck.st.dev, ino: candCheck.st.ino, sha256: raw.candidateSha256 });
+      }
     }
     const derivedSigPathsToClear = [];
     const deferredReservedSigs = [];
@@ -3269,9 +3308,10 @@ export class RuleStore {
           if (failedSigs.size > 0) {
             // Keep failed signature redirects pointing to `superseded/` and freeze the exact generation across ALL
             // outstanding and reloaded handles so a late response can never recreate a colliding active journal.
+            for (const fsig of failedSigs) this.freezeSigGeneration(fsig, fsig === origSigFile ? r : null);
             this.freezeSigGeneration(origSigFile, r);
           } else {
-            this.sigRedirects.delete(origSigFile);
+            if (!allowActivePending) this.sigRedirects.delete(origSigFile);
             if (sigEntries.length && rbFailed > 0) {
               this.freezeSigGeneration(origSigFile, r);
             }
@@ -3307,7 +3347,7 @@ export class RuleStore {
       const { key, rule, origSigFile, nextSigFile, fileMoves } = movedRecords[i];
       let ok = true;
       let lateSigChecked = false;
-      const hadMovedSig = fileMoves.some((fm) => fm.src.endsWith('.sigs'));
+      const hadMovedSig = fileMoves.some((fm) => fm.src === origSigFile);
       const restoreLateReservedSig = () => {
         if (lateSigChecked) return true;
         lateSigChecked = true;
@@ -3423,21 +3463,29 @@ export class RuleStore {
     }
     let incomplete = false;
     const readSupSidecar = (p) => {
-      try { if (!fs.lstatSync(p).isFile()) return { present: true, data: null, ioErr: false }; }
+      try { if (!fs.lstatSync(p).isFile()) return { present: true, data: null, ioErr: true }; }
       catch (se) {
         if (se.code === 'ENOENT') return { present: false, data: null, ioErr: false };
         return { present: true, data: null, ioErr: true };
       }
       try { return { present: true, data: JSON.parse(fs.readFileSync(p, 'utf8')), ioErr: false }; }
-      catch (re) { return { present: true, data: null, ioErr: typeof re?.code === 'string' }; }
+      catch (re) { return { present: true, data: null, ioErr: re?.code !== 'ENOENT' }; }
     };
     for (const f of supEntries) {
       if (!f.endsWith('.json')) continue;
       const file = path.join(supDir, f);
       try {
-        if (!fs.lstatSync(file).isFile()) continue;
+        if (!fs.lstatSync(file).isFile()) {
+          this.log(`ALARM rule store: non-regular superseded rule entry ${file}; treating lookup as incomplete`);
+          incomplete = true;
+          continue;
+        }
         const r = JSON.parse(fs.readFileSync(file, 'utf8'));
-        if (!validRule(r)) continue;
+        if (!validRule(r)) {
+          this.log(`ALARM rule store: schema-invalid superseded rule ${file}; treating lookup as incomplete`);
+          incomplete = true;
+          continue;
+        }
         if (ruleId(r) === id) {
           let resume, resume2, mediaOmit = r.mediaOmit;
           if (r.prefixCanon !== RESUME_CANON && r.prefixCanon !== RESUME2_CANON) {
@@ -3465,8 +3513,8 @@ export class RuleStore {
           return { rule, incomplete };
         }
       } catch (fe) {
-        if (typeof fe?.code === 'string' && fe.code !== 'ENOENT') {
-          this.log(`ALARM rule store: unreadable superseded rule ${file} (${fe.code})`);
+        if (fe?.code !== 'ENOENT') {
+          this.log(`ALARM rule store: unreadable or malformed superseded rule ${file} (${fe?.code || fe?.message})`);
           incomplete = true;
         }
       }
@@ -3540,13 +3588,23 @@ export class RuleStore {
     return keys;
   }
   everSubstituted(session) {
-    if (this.marked?.has(session)) return true;
-    if (fs.existsSync(path.join(this.dir, session, 'SUBSTITUTED'))) return true;
+    if (this.marked?.has(session) || this.incompleteReads.has(session) || this.unresolvedPending.has(session)) return true;
+    const markerExistsOrErr = (dirName) => {
+      try {
+        fs.lstatSync(path.join(this.dir, dirName, 'SUBSTITUTED'));
+        return true;
+      } catch (e) {
+        return e.code !== 'ENOENT';
+      }
+    };
+    if (markerExistsOrErr(session)) return true;
     const sid = session.replace(/-[0-9a-f]{10}$/, '');
     if (sid === 'default') return false;
-    if (this.marked && [...this.marked].some((x) => x.startsWith(`${sid}-`))) return true;
+    if ((this.marked && [...this.marked].some((x) => x.startsWith(`${sid}-`)))
+      || [...this.incompleteReads].some((x) => x.startsWith(`${sid}-`))
+      || [...this.unresolvedPending].some((x) => x.startsWith(`${sid}-`))) return true;
     try {
-      return fs.readdirSync(this.dir).some((x) => x.startsWith(`${sid}-`) && fs.existsSync(path.join(this.dir, x, 'SUBSTITUTED')));
+      return fs.readdirSync(this.dir).some((x) => x.startsWith(`${sid}-`) && markerExistsOrErr(x));
     } catch (e) {
       if (e.code === 'ENOENT') return false;
       return true;
@@ -3860,6 +3918,10 @@ export class Trigger {
           if (!s.hubName && parsed.hubName) s.hubName = parsed.hubName;
           if (!s.usageSample && parsed.usage) s.usageSample = { ...parsed.usage };
         }
+      } else {
+        // Refresh the preserved raw value on every successful disk read so an unrelated save never overwrites a newer
+        // partial repair with an earlier stale malformed snapshot.
+        this.preservedRawCalib.set(k, o[k]);
       }
     }
     return true;
@@ -4042,7 +4104,7 @@ export class Trigger {
   // Track consecutive unambiguous main-thread requests where `s.applied` is not carried while the request still holds
   // its history. O(1) on the happy path (exact match to `s.applied`); resets to 0 and bumps `refGen` on any carrying
   // match, rewind, or ambiguity. Deduplicated per request via immutable `requestSeq`.
-  observeMatch(session, messages, matchRes, { requestSeq = null } = {}) {
+  observeMatch(session, messages, matchRes, { requestSeq = null, requestAt = null } = {}) {
     const s = this.st(session);
     const refId = s.applied;
     const seq = Number.isInteger(requestSeq) && requestSeq > 0 ? requestSeq : (s.lastReqSeq || 0);
@@ -4138,7 +4200,8 @@ export class Trigger {
     s.refMissReqSeq = seq || null;
     s.refMisses += 1;
     if (seq > 0) s.lastMissSeq = Math.max(s.lastMissSeq || 0, seq);
-    s.lastMissAt = Date.now();
+    const missAt = Number.isFinite(requestAt) && requestAt > 0 ? requestAt : Date.now();
+    s.lastMissAt = Math.max(s.lastMissAt || 0, missAt);
     return s.refMisses;
   }
 
@@ -4210,8 +4273,7 @@ export class Trigger {
       const ancRes = this.ruleByIdDetailed(session, cur, { hydrate: false, includeSuperseded: true });
       const anc = ancRes.rule;
       if (anc && (anc.hasGraftedHistory || anc.blocks?.some(isGrafted) || anc.made?.graft)) return 'grafted';
-      if (ancRes.incomplete) return 'unknown';
-      if (!anc) return 'none';
+      if (ancRes.incomplete || !anc) return 'unknown';
       cur = (anc.alignedFrom || anc).made?.from;
     }
     if (typeof cur === 'string' && seen.size >= 256) return 'unknown';
@@ -4448,7 +4510,9 @@ export class Trigger {
         : ((s.lastMissSeq || 0) === 0 && requestAt > (s.lastMissAt || 0));
       if (newerThanMiss && s.refMisses > 0) { s.refMisses = 0; s.refGen++; }
     }
-    const isLate = () => (seq > 0 && (s.appliedSeq || 0) > 0 ? seq < s.appliedSeq : requestAt < (s.appliedAt ?? 0));
+    const latestAppliedOrMissSeq = Math.max(s.appliedSeq || 0, s.refMisses > 0 ? (s.lastMissSeq || 0) : 0);
+    const latestAppliedOrMissAt = Math.max(s.appliedAt ?? 0, s.refMisses > 0 ? (s.lastMissAt || 0) : 0);
+    const isLate = () => (seq > 0 && latestAppliedOrMissSeq > 0 ? seq < latestAppliedOrMissSeq : requestAt < latestAppliedOrMissAt);
     const heldHit = !!s.held && typeof appliedHash === 'string' && s.held.id === appliedHash && s.held.from === s.applied && s.held.n === n && Date.now() - s.held.at < HELD_RECHECK_MS;
     if (total > 0 && heldHit && !isLate()) {
       s.appliedAt = Math.max(s.appliedAt ?? 0, requestAt);
@@ -4854,27 +4918,31 @@ export class Trigger {
         const recoveryPrev = this.selectRecoveryPredecessor(session, M, ref, { isAnon, legacyKey });
         const refGraftState = this.graftedProvenanceState(session, ref);
         const prevGraftState = this.ruleGraftAncestryState(session, recoveryPrev);
-        if (refGraftState === 'unknown' || (refGraftState === 'grafted' && prevGraftState !== 'grafted')) {
-          this.log(`ALARM [compact] ${session}: not compacting: hard-cap stack recovery refused because ${refGraftState === 'unknown' ? 'grafted-history provenance could not be verified due to store I/O error' : `rebuilding from ${recoveryPrev ? `prefixLen=${recoveryPrev.prefixLen}` : 'turn 0'} would drop grafted history absent from the request`}`);
+        if (refGraftState === 'unknown' || prevGraftState === 'unknown' || (refGraftState === 'grafted' && prevGraftState !== 'grafted')) {
+          this.log(`ALARM [compact] ${session}: not compacting: hard-cap stack recovery refused because ${refGraftState === 'unknown' || prevGraftState === 'unknown' ? 'grafted-history provenance could not be verified due to missing or unreadable store records' : `rebuilding from ${recoveryPrev ? `prefixLen=${recoveryPrev.prefixLen}` : 'turn 0'} would drop grafted history absent from the request`}`);
           stNow.nextTryAt = Date.now() + this.retryMs;
           return null;
         }
-        // Pre-summarizer read-only preflight: reject blocked superseded destinations BEFORE calling the summarizer!
-        if (isAnon) {
-          const anonSup = path.join(this.store.dir, session, 'superseded');
-          let blocked = null;
+        // Pre-summarizer read-only preflight: reject blocked superseded destinations BEFORE calling the summarizer
+        // (including named borrowers whose own directory has zero victims, since candidate rollback still targets `<session>/superseded`).
+        const checkSupReadOnly = (dirPath) => {
           try {
-            const stSup = fs.lstatSync(anonSup);
-            if (!stSup.isDirectory()) blocked = `${anonSup} exists and is not a real directory`;
-            else fs.accessSync(anonSup, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
-          } catch (e) { if (e.code !== 'ENOENT') blocked = `cannot access ${anonSup} (${e.code || e.message})`; }
-          if (blocked) {
-            this.log(`ALARM [compact] ${session}: not compacting: hard-cap stack recovery preflight failed (${blocked})`);
-            stNow.failedRecovery = { refId, ruleSetSig: activeSig, at: Date.now() };
-            stNow.nextTryAt = Date.now() + this.retryMs;
+            const stSup = fs.lstatSync(dirPath);
+            if (!stSup.isDirectory()) return `${dirPath} exists and is not a real directory`;
+            fs.accessSync(dirPath, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
             return null;
+          } catch (e) {
+            return e.code === 'ENOENT' ? null : `cannot access ${dirPath} (${e.code || e.message})`;
           }
-        } else {
+        };
+        const sessSupErr = checkSupReadOnly(path.join(this.store.dir, session, 'superseded'));
+        if (sessSupErr) {
+          this.log(`ALARM [compact] ${session}: not compacting: hard-cap stack recovery ${isAnon ? 'preflight' : 'retirement preflight'} failed (${sessSupErr})`);
+          stNow.failedRecovery = { refId, ruleSetSig: activeSig, at: Date.now() };
+          stNow.nextTryAt = Date.now() + this.retryMs;
+          return null;
+        }
+        if (!isAnon) {
           const preCheckByKey = this.uncarriedStackByKey(session, ref, recoveryPrev, null, legacyKey ? [legacyKey] : []);
           const preEarly = this.store.preflightSupersede(preCheckByKey, { create: false });
           if (!preEarly.ok) {
@@ -5297,6 +5365,14 @@ export class Trigger {
       this.log(`[compact] ${session}: prefix superseded during compaction prefixLen=${rule.prefixLen} hash=${rule.prefixHash.slice(0, 12)}`);
       return null;
     }
+    if (!stackRecovery) {
+      const ordPrePub = this.store.matchAnyDetailed(M, session);
+      if (ordPrePub.ambiguous || this.store.unresolvedPending.has(session) || this.store.incompleteReads.has(session)) {
+        this.log(`ALARM [compact] ${session}: not publishing: rule matching became ambiguous, incomplete, or unresolved during compaction`);
+        state.nextTryAt = Date.now() + this.retryMs;
+        return null;
+      }
+    }
     let recoveryByKey = null;
     if (stackRecovery) {
       if (state.applied !== refId || !refNow || ruleId(refNow) !== refId
@@ -5391,10 +5467,22 @@ export class Trigger {
     let recoveryManifest = null;
     let serializedRule = null;
     let candidateExisted = false;
+    let refGraftPost = 'none';
+    let prevGraftPost = 'none';
+    const plannedReservedSigs = [];
     if (stackRecovery) {
       if (this.store.unresolvedPending.has(session) || (legacyKey && legacyKey !== session && this.store.unresolvedPending.has(legacyKey))) {
         this.log(`ALARM [compact] ${session}: not publishing hard-cap stack recovery: unresolved PENDING_RECOVERY exists`);
         state.failedRecovery = { refId, ruleSetSig: this.recoveryRuleSetSig(session, legacyKey), at: Date.now() };
+        state.nextTryAt = Date.now() + this.retryMs;
+        return null;
+      }
+      // Verify three-valued graft provenance for BOTH named and anonymous recovery before checking reuse or writing WAL.
+      refGraftPost = this.graftedProvenanceState(session, refNow);
+      prevGraftPost = this.ruleGraftAncestryState(session, prev);
+      if (refGraftPost === 'unknown' || prevGraftPost === 'unknown' || (refGraftPost === 'grafted' && prevGraftPost !== 'grafted')) {
+        this.log(`ALARM [compact] ${session}: not publishing hard-cap stack recovery: grafted-history provenance could not be verified or would be dropped`);
+        state.failedRecovery = { refId, ruleSetSig: recoveryBaseSig ?? 'graft-check-failed', at: Date.now() };
         state.nextTryAt = Date.now() + this.retryMs;
         return null;
       }
@@ -5414,13 +5502,20 @@ export class Trigger {
         return null;
       }
       let candidateSha256;
+      const expectedPrevId = prev ? ruleId(prev) : undefined;
       if (candidateExisted) {
-        // Validate an existing rule at candidatePath before writing PENDING_RECOVERY, and record its exact persisted digest.
+        // Validate an existing rule at candidatePath before writing PENDING_RECOVERY (including predecessor lineage
+        // and graft provenance whenever recovery requires carrying a grafted predecessor), and record its exact digest.
         let existingParsed = null;
         try {
           if (!fs.lstatSync(candidatePath).isFile()) throw new Error('not a regular file');
           existingParsed = JSON.parse(fs.readFileSync(candidatePath, 'utf8'));
-          if (!validRule(existingParsed) || ruleId(existingParsed) !== candidateId || existingParsed.made?.recoveredFrom !== refId) {
+          const samePred = (existingParsed?.made?.from ?? undefined) === expectedPrevId;
+          const graftOk = refGraftPost !== 'grafted'
+            || (Boolean(existingParsed.hasGraftedHistory || existingParsed.blocks?.some(isGrafted) || existingParsed.made?.graft)
+              && this.ruleGraftAncestryState(session, existingParsed) === 'grafted');
+          if (!validRule(existingParsed) || ruleId(existingParsed) !== candidateId || existingParsed.made?.recoveredFrom !== refId
+            || !samePred || !graftOk) {
             existingParsed = null;
           } else {
             candidateSha256 = this.store.fileSha256(candidatePath);
@@ -5429,7 +5524,7 @@ export class Trigger {
           existingParsed = null;
         }
         if (!existingParsed) {
-          this.log(`ALARM [compact] ${session}: not activating hard-cap stack recovery: an unrelated or unreadable rule already exists at ${candidateFile}; keeping prior stack`);
+          this.log(`ALARM [compact] ${session}: not activating hard-cap stack recovery: an unrelated, incompatible, or unreadable rule already exists at ${candidateFile}; keeping prior stack`);
           state.failedRecovery = { refId, ruleSetSig: recoveryBaseSig ?? 'candidate-check-failed', at: Date.now() };
           state.nextTryAt = Date.now() + this.retryMs;
           return null;
@@ -5458,17 +5553,20 @@ export class Trigger {
           this.store.writePendingRecovery(session, tx);
         } else {
           const allowedKeys = new Set([session, ...(legacyKey && legacyKey !== session ? [legacyKey] : [])]);
-          const refGraftPost = this.graftedProvenanceState(session, refNow);
-          const prevGraftPost = this.ruleGraftAncestryState(session, prev);
-          if (refGraftPost === 'unknown' || (refGraftPost === 'grafted' && prevGraftPost !== 'grafted')) {
-            this.log(`ALARM [compact] ${session}: not publishing hard-cap stack recovery: grafted-history provenance could not be verified or would be dropped`);
-            state.failedRecovery = { refId, ruleSetSig: recoveryBaseSig ?? 'graft-check-failed', at: Date.now() };
-            state.nextTryAt = Date.now() + this.retryMs;
-            return null;
-          }
           const forbidGraft = prevGraftPost !== 'grafted';
           recoveryManifest = this.store.planSupersedeManifest(session, recoveryByKey, candidateFile, candidateId, candidateSha256, candidateExisted, refId, allowedKeys, { forbidGraft });
           this.store.writePendingRecovery(session, recoveryManifest.tx);
+          // Pre-install redirects for every planned signature-free victim immediately upon writing PENDING_RECOVERY so
+          // even an early failure before supersedeRules() routes legitimate late first signatures to `reservedSigDstName`
+          // rather than creating an unverified active journal that would wedge replay.
+          for (const m of recoveryManifest.tx.moves) {
+            if (m.kind === 'json' && typeof m.reservedSigDstName === 'string' && typeof m.origSigName === 'string') {
+              const origSigFile = path.join(this.store.dir, m.key, m.origSigName);
+              const lateSupSig = path.join(this.store.dir, m.key, 'superseded', m.reservedSigDstName);
+              this.store.sigRedirects.set(origSigFile, lateSupSig);
+              plannedReservedSigs.push({ origSigFile, lateSupSig });
+            }
+          }
         }
         pendingTxWritten = true;
       } catch (e) {
@@ -5484,19 +5582,66 @@ export class Trigger {
       this.store.activePendingTx.add(k);
     }
     // Single verified pre-commit failure finalizer shared by thrown publication, null publication, unrelated-rule
-    // rejection, and activation rollback: invalidates transaction caches when requested, verifies all planned manifest
-    // originals are intact on disk before clearing PENDING_RECOVERY, holds unresolved fail-closed otherwise, and
-    // records deterministic cooldown against the pre-activation rule-set signature.
+    // rejection, and activation rollback: invalidates transaction caches when requested, reconciles any pre-installed
+    // signature-free reserved redirects, verifies all planned manifest originals are intact on disk before clearing
+    // PENDING_RECOVERY, holds unresolved fail-closed otherwise, and records deterministic cooldown against the
+    // pre-activation rule-set signature.
     const finalizePendingFailure = ({ candOk = true, rollbackOk = true, invalidateAll = false, deferredSigCleanups = [] } = {}) => {
       if (invalidateAll) {
         for (const k of activeTxKeys) this.store.cache.delete(k);
       }
       const originalsOk = !recoveryManifest?.tx?.moves?.length
         || this.store.verifyManifestOriginalsRestored(recoveryManifest.tx);
+      const allCleanups = [...deferredSigCleanups];
+      const handledOrigSigs = new Set(deferredSigCleanups.map((c) => c.origSigFile));
+      let reservedOk = true;
+      if (pendingTxWritten && candOk && rollbackOk && originalsOk && plannedReservedSigs.length) {
+        for (const { origSigFile, lateSupSig } of plannedReservedSigs) {
+          if (handledOrigSigs.has(origSigFile)) continue;
+          let actSt = null;
+          try { actSt = fs.lstatSync(origSigFile, { bigint: true }); }
+          catch (ae) {
+            if (ae.code !== 'ENOENT') {
+              this.store.freezeSigGeneration(origSigFile);
+              reservedOk = false; continue;
+            }
+          }
+          let lateSt = null;
+          try { lateSt = fs.lstatSync(lateSupSig, { bigint: true }); }
+          catch (le) {
+            if (le.code !== 'ENOENT') {
+              this.store.freezeSigGeneration(origSigFile);
+              reservedOk = false; continue;
+            }
+          }
+          if (actSt) {
+            if (!lateSt || !actSt.isFile() || !lateSt.isFile() || actSt.dev !== lateSt.dev || actSt.ino !== lateSt.ino) {
+              this.store.freezeSigGeneration(origSigFile);
+              reservedOk = false; continue;
+            }
+          }
+          if (!lateSt) {
+            allCleanups.push({ origSigFile, lateSupSig: null });
+          } else if (!lateSt.isFile()) {
+            this.store.freezeSigGeneration(origSigFile);
+            reservedOk = false;
+          } else {
+            try {
+              const parsed = parseJournalText(fs.readFileSync(lateSupSig, 'utf8'));
+              if (parsed.broken) { this.store.freezeSigGeneration(origSigFile); reservedOk = false; continue; }
+              if (!actSt) fs.linkSync(lateSupSig, origSigFile);
+              allCleanups.push({ origSigFile, lateSupSig });
+            } catch {
+              this.store.freezeSigGeneration(origSigFile);
+              reservedOk = false;
+            }
+          }
+        }
+      }
       if (pendingTxWritten) {
-        if (candOk && rollbackOk && originalsOk) {
+        if (candOk && rollbackOk && originalsOk && reservedOk) {
           if (this.store.clearPendingRecovery(session)) {
-            for (const { origSigFile, lateSupSig } of deferredSigCleanups) {
+            for (const { origSigFile, lateSupSig } of allCleanups) {
               if (lateSupSig) { try { fs.unlinkSync(lateSupSig); } catch {} }
               this.store.sigRedirects.delete(origSigFile);
             }
@@ -5533,21 +5678,31 @@ export class Trigger {
         throw e;
       }
       if (!published) {
-        let nullCandOk = !pendingTxWritten || candidateExisted;
-        if (pendingTxWritten && !candidateExisted) {
+        let nullCandOk = !pendingTxWritten;
+        if (pendingTxWritten) {
           const cp = path.join(this.store.dir, session, candidateFile);
-          try {
-            const st = fs.lstatSync(cp);
-            if (!st.isFile()) {
-              // Verified non-regular occupant (e.g. symlink/dir): createPrivate only creates regular files, so not ours.
-              nullCandOk = true;
-            } else {
-              // Verified external file ONLY when digest positively differs from our planned generation.
-              nullCandOk = this.store.fileSha256(cp) !== recoveryManifest?.tx?.candidateSha256;
+          if (candidateExisted) {
+            // Positively re-verify reused pre-existing candidate on disk before allowing WAL cleanup!
+            try {
+              const st = fs.lstatSync(cp);
+              nullCandOk = st.isFile() && this.store.fileSha256(cp) === recoveryManifest?.tx?.candidateSha256;
+            } catch {
+              nullCandOk = false;
             }
-          } catch (se) {
-            // Only confirmed ENOENT proves absence; any OS I/O error leaves candidate state unknown -> retain WAL!
-            if (se.code === 'ENOENT') nullCandOk = true;
+          } else {
+            try {
+              const st = fs.lstatSync(cp);
+              if (!st.isFile()) {
+                // Verified non-regular occupant (e.g. symlink/dir): createPrivate only creates regular files, so not ours.
+                nullCandOk = true;
+              } else {
+                // Verified external file ONLY when digest positively differs from our planned generation.
+                nullCandOk = this.store.fileSha256(cp) !== recoveryManifest?.tx?.candidateSha256;
+              }
+            } catch (se) {
+              // Only confirmed ENOENT proves absence; any OS I/O error leaves candidate state unknown -> retain WAL!
+              if (se.code === 'ENOENT') nullCandOk = true;
+            }
           }
         }
         finalizePendingFailure({ candOk: nullCandOk, invalidateAll: true });
@@ -5557,10 +5712,14 @@ export class Trigger {
       }
       if (stackRecovery) {
         const pubId = ruleId(published);
-        // Do not retire the prior stack in favor of an unrelated pre-existing rule that shares the same prefix identity.
-        if (published !== rule && published.made?.recoveredFrom !== refId) {
+        const expectedPrevId = prev ? ruleId(prev) : undefined;
+        const reusedGraftOk = refGraftPost !== 'grafted'
+          || (Boolean(published.hasGraftedHistory || published.blocks?.some(isGrafted) || published.made?.graft)
+            && this.ruleGraftAncestryState(session, published) === 'grafted');
+        // Do not retire the prior stack in favor of an unrelated or graft-incompatible pre-existing rule that shares the same prefix identity.
+        if (published !== rule && (published.made?.recoveredFrom !== refId || (published.made?.from ?? undefined) !== expectedPrevId || !reusedGraftOk)) {
           finalizePendingFailure({ candOk: true, invalidateAll: true });
-          this.log(`ALARM [compact] ${session}: not activating hard-cap stack recovery: an unrelated rule already exists at prefixLen=${published.prefixLen} hash=${published.prefixHash.slice(0, 12)}; keeping prior stack`);
+          this.log(`ALARM [compact] ${session}: not activating hard-cap stack recovery: an unrelated rule already exists (or is incompatible with the recovery predecessor) at prefixLen=${published.prefixLen} hash=${published.prefixHash.slice(0, 12)}; keeping prior stack`);
           state.nextTryAt = Date.now() + this.retryMs;
           return null;
         }
