@@ -1592,27 +1592,49 @@ export class RuleStore {
           const sigFile = sigFileFor(file, r);
           const { sigs, broken } = readJournal(sigFile);
           if (broken) this.log(`ALARM rule store: signature journal for ${file} has a malformed record; signatures after it are not trusted and the journal is frozen`);
-          // an older rule's resume fingerprint: an unreadable one is ignored (recorded again on the next exact match)
+          // an older rule's resume fingerprint: an unreadable one is ignored (recorded again on the next exact match),
+          // except during an active recovery transaction where unreadable existing metadata marks the read incomplete.
+          const readSidecar = (p) => {
+            try { fs.lstatSync(p); } catch (se) {
+              if (se.code === 'ENOENT') return { present: false, data: null };
+              return { present: true, data: null, err: se };
+            }
+            try { return { present: true, data: JSON.parse(fs.readFileSync(p, 'utf8')), err: null }; }
+            catch (re) { return { present: true, data: null, err: re }; }
+          };
           let resume, resume2;
-          if (r.prefixCanon !== RESUME_CANON && r.prefixCanon !== RESUME2_CANON && fs.existsSync(resumeFileFor(file))) {
-            try { const f = JSON.parse(fs.readFileSync(resumeFileFor(file), 'utf8')); if (validFingerprint(f)) resume = { hash: f.hash, media: f.media }; } catch {}
-            if (!resume) this.log(`ALARM rule store: unreadable resume fingerprint for ${file}; ignored`);
+          if (r.prefixCanon !== RESUME_CANON && r.prefixCanon !== RESUME2_CANON) {
+            const sc = readSidecar(resumeFileFor(file));
+            if (sc.present) {
+              if (!sc.err && validFingerprint(sc.data)) resume = { hash: sc.data.hash, media: sc.data.media };
+              else {
+                if (this.activePendingTx.has(session)) { txReadError = true; this.txIncomplete.add(session); }
+                this.log(`ALARM rule store: unreadable resume fingerprint for ${file}; ignored`);
+              }
+            }
           }
-          if (r.prefixCanon !== RESUME2_CANON && fs.existsSync(resume2FileFor(file))) {
-            try {
-              const f = JSON.parse(fs.readFileSync(resume2FileFor(file), 'utf8'));
-              if (f.v === 2 && validFingerprint(f)) resume2 = { v: 2, hash: f.hash, media: f.media, ...(validDigests(f.digests, r.prefixLen) ? { digests: f.digests } : {}) };
-            } catch {}
-            if (!resume2) this.log(`ALARM rule store: unreadable resume fingerprint for ${file}; ignored, recorded again on the next match`);
+          if (r.prefixCanon !== RESUME2_CANON) {
+            const sc = readSidecar(resume2FileFor(file));
+            if (sc.present) {
+              if (!sc.err && sc.data?.v === 2 && validFingerprint(sc.data)) {
+                resume2 = { v: 2, hash: sc.data.hash, media: sc.data.media, ...(validDigests(sc.data.digests, r.prefixLen) ? { digests: sc.data.digests } : {}) };
+              } else {
+                if (this.activePendingTx.has(session)) { txReadError = true; this.txIncomplete.add(session); }
+                this.log(`ALARM rule store: unreadable resume fingerprint for ${file}; ignored, recorded again on the next match`);
+              }
+            }
           }
           let mediaOmit = r.mediaOmit;
           let mediaOmitFromSidecar = false;
-          if (r.geminiCanon === 2 && !mediaOmit && fs.existsSync(mediaOmitFileFor(file))) {
-            try {
-              const f = JSON.parse(fs.readFileSync(mediaOmitFileFor(file), 'utf8'));
-              if (validMediaOmit(f, r.prefixLen, r.keepHead, ruleId(r))) { mediaOmit = f; mediaOmitFromSidecar = true; }
-            } catch {}
-            if (!mediaOmit) this.log(`ALARM rule store: unreadable media-omit fingerprint for ${file}; ignored, recorded again on the next intact match`);
+          if (r.geminiCanon === 2 && !mediaOmit) {
+            const sc = readSidecar(mediaOmitFileFor(file));
+            if (sc.present) {
+              if (!sc.err && validMediaOmit(sc.data, r.prefixLen, r.keepHead, ruleId(r))) { mediaOmit = sc.data; mediaOmitFromSidecar = true; }
+              else {
+                if (this.activePendingTx.has(session)) { txReadError = true; this.txIncomplete.add(session); }
+                this.log(`ALARM rule store: unreadable media-omit fingerprint for ${file}; ignored, recorded again on the next intact match`);
+              }
+            }
           }
           delete r.resume; delete r.resume2;
           if (r.prefixDigests !== undefined && !validDigests(r.prefixDigests, r.prefixLen)) delete r.prefixDigests;   // diagnostics + retained-head exclusion only
@@ -1687,7 +1709,39 @@ export class RuleStore {
     } catch (e) {
       return { ok: false, reason: `candidate ${pubBase} unreadable (${e.code || e.message})` };
     }
-    const cachedFiles = new Set((this.cache.get(session) || []).map((r) => r._file));
+    const loadDiskMatchMeta = (diskR, fp) => {
+      const readStrictSidecar = (p) => {
+        try { if (!fs.lstatSync(p).isFile()) return { ok: false, data: null }; }
+        catch (se) { if (se.code === 'ENOENT') return { ok: true, data: null }; return { ok: false, data: null }; }
+        try { return { ok: true, data: JSON.parse(fs.readFileSync(p, 'utf8')) }; }
+        catch { return { ok: false, data: null }; }
+      };
+      let resume = null, resume2 = null, mediaOmit = diskR.mediaOmit ?? null;
+      if (diskR.prefixCanon !== RESUME_CANON && diskR.prefixCanon !== RESUME2_CANON) {
+        const sc = readStrictSidecar(resumeFileFor(fp));
+        if (!sc.ok) return { ok: false, reason: `unreadable resume sidecar for ${path.basename(fp)}` };
+        if (sc.data && validFingerprint(sc.data)) resume = { hash: sc.data.hash, media: sc.data.media };
+      }
+      if (diskR.prefixCanon !== RESUME2_CANON) {
+        const sc = readStrictSidecar(resume2FileFor(fp));
+        if (!sc.ok) return { ok: false, reason: `unreadable resume2 sidecar for ${path.basename(fp)}` };
+        if (sc.data && sc.data.v === 2 && validFingerprint(sc.data)) {
+          resume2 = { v: 2, hash: sc.data.hash, media: sc.data.media, ...(validDigests(sc.data.digests, diskR.prefixLen) ? { digests: sc.data.digests } : {}) };
+        }
+      }
+      if (diskR.geminiCanon === 2 && !mediaOmit) {
+        const sc = readStrictSidecar(mediaOmitFileFor(fp));
+        if (!sc.ok) return { ok: false, reason: `unreadable media-omit sidecar for ${path.basename(fp)}` };
+        if (sc.data && validMediaOmit(sc.data, diskR.prefixLen, diskR.keepHead, ruleId(diskR))) mediaOmit = sc.data;
+      }
+      return { ok: true, id: ruleId(diskR), resume, resume2, mediaOmit };
+    };
+    const matchesCachedCompetitor = (cachedR, diskMeta) => Boolean(cachedR)
+      && ruleId(cachedR) === diskMeta.id
+      && JSON.stringify(cachedR.resume ?? null) === JSON.stringify(diskMeta.resume ?? null)
+      && JSON.stringify(cachedR.resume2 ?? null) === JSON.stringify(diskMeta.resume2 ?? null)
+      && JSON.stringify(cachedR.mediaOmit ?? null) === JSON.stringify(diskMeta.mediaOmit ?? null);
+    const cachedByFile = new Map((this.cache.get(session) || []).map((r) => [r._file, r]));
     for (const f of entries) {
       if (f === pubBase) continue;
       const fp = path.join(d, f);
@@ -1696,7 +1750,13 @@ export class RuleStore {
         const r = JSON.parse(fs.readFileSync(fp, 'utf8'));
         if (validRule(r)) {
           if (ruleId(r) === pubId) return { ok: false, reason: `conflicting same-ID file ${f} on disk` };
-          if (this.cache.has(session) && !cachedFiles.has(fp)) return { ok: false, reason: `active rule file ${f} on disk absent from post-match cache` };
+          if (this.cache.has(session)) {
+            const meta = loadDiskMatchMeta(r, fp);
+            if (!meta.ok) return { ok: false, reason: meta.reason };
+            if (!matchesCachedCompetitor(cachedByFile.get(fp), meta)) {
+              return { ok: false, reason: `active rule file ${f} on disk absent from or differs from post-match cache` };
+            }
+          }
         }
       } catch (e) {
         return { ok: false, reason: `unreadable rule file ${f} during activation verification (${e.code || e.message})` };
@@ -1712,13 +1772,19 @@ export class RuleStore {
       } catch (e) {
         return { ok: false, reason: `cannot list legacy dir ${k} (${e.code || e.message})` };
       }
-      const kCached = new Set((this.cache.get(k) || []).map((r) => r._file));
+      const kCachedByFile = new Map((this.cache.get(k) || []).map((r) => [r._file, r]));
       for (const f of kEntries) {
         const fp = path.join(kd, f);
         try {
           if (!fs.lstatSync(fp).isFile()) return { ok: false, reason: `non-regular legacy rule file ${k}/${f}` };
           const r = JSON.parse(fs.readFileSync(fp, 'utf8'));
-          if (validRule(r) && this.cache.has(k) && !kCached.has(fp)) return { ok: false, reason: `legacy rule file ${k}/${f} on disk absent from post-match cache` };
+          if (validRule(r) && this.cache.has(k)) {
+            const meta = loadDiskMatchMeta(r, fp);
+            if (!meta.ok) return { ok: false, reason: meta.reason };
+            if (!matchesCachedCompetitor(kCachedByFile.get(fp), meta)) {
+              return { ok: false, reason: `legacy rule file ${k}/${f} on disk absent from or differs from post-match cache` };
+            }
+          }
         } catch (e) {
           return { ok: false, reason: `unreadable legacy rule file ${k}/${f} (${e.code || e.message})` };
         }
@@ -2226,7 +2292,13 @@ export class RuleStore {
       this.unresolvedPending.add(session);
       return false;
     }
-    for (const k of keysToCheck) this.cache.delete(k);
+    for (const k of keysToCheck) {
+      this.cache.delete(k);
+      const prefix = `${path.join(this.dir, k)}${path.sep}`;
+      for (const origSig of [...this.sigRedirects.keys()]) {
+        if (origSig.startsWith(prefix)) this.sigRedirects.delete(origSig);
+      }
+    }
     this.unresolvedPending.delete(session);
     this.log(`[compact] rule store: ${session}: rolled back uncommitted PENDING_RECOVERY on load`);
     return true;
@@ -2683,9 +2755,9 @@ export class RuleStore {
       let rbFailed = 0;
       for (let i = moves.length - 1; i >= 0; i--) {
         const { src, dst } = moves[i];
-        try { fs.renameSync(dst, src); } catch (e) {
-          rbFailed++;
-          this.log(`ALARM rule store: rollback rename failed ${dst} -> ${src} (${e.code || e.message})`);
+        try { this.moveExclusive(dst, path.dirname(src), path.basename(src)); } catch (e) {
+          rbFailed += 1 + (e?.cleanupFailed ? 1 : 0);
+          this.log(`ALARM rule store: non-overwriting rollback restore failed ${dst} -> ${src} (${e.code || e.message})`);
         }
       }
       return rbFailed;
@@ -2694,6 +2766,12 @@ export class RuleStore {
       if (typeof k !== 'string' || !k || !(ruleIds instanceof Set) || !ruleIds.size) continue;
       const d = path.join(this.dir, k);
       const list = this.rules(k, { reconcile: !allowActivePending });
+      if (this.txIncomplete.has(k)) {
+        this.log(`ALARM rule store: refusing retirement in ${k} after incomplete transactional read`);
+        this.cache.delete(k);
+        failed += Math.max(1, ruleIds.size);
+        continue;
+      }
       const victims = list.filter((r) => typeof r._file === 'string' && path.dirname(r._file) === d && ruleIds.has(ruleId(r))
         && (!(exactFiles instanceof Set) || exactFiles.has(r._file)));
       if (!victims.length) continue;
@@ -2778,7 +2856,7 @@ export class RuleStore {
           failed++;
         }
       }
-      if (cacheDirty) this.cache.delete(k);
+      if (cacheDirty || this.txIncomplete.has(k)) this.cache.delete(k);
       else if (moved.size) this.cache.set(k, list.filter((r) => !moved.has(r)));
     }
     // Authoritative strict-manifest accounting: every planned move must have been executed, even if a planned victim was
@@ -2805,16 +2883,20 @@ export class RuleStore {
       let ok = true;
       for (let j = fileMoves.length - 1; j >= 0; j--) {
         const { src, dst } = fileMoves[j];
-        try { fs.renameSync(dst, src); } catch (e) {
+        try { this.moveExclusive(dst, path.dirname(src), path.basename(src)); } catch (e) {
           ok = false;
-          this.log(`ALARM rule store: failed to restore ${dst} -> ${src} (${e.code || e.message})`);
+          this.log(`ALARM rule store: non-overwriting restore failed ${dst} -> ${src} (${e.code || e.message})`);
         }
       }
       if (ok) {
         this.sigRedirects.delete(origSigFile);
         setHidden(rule, '_sigFile', origSigFile);
-        const list = this.cache.get(key);
-        if (Array.isArray(list) && !list.includes(rule)) this.cache.set(key, [...list, rule]);
+        if (this.txIncomplete.has(key)) {
+          this.cache.delete(key);
+        } else {
+          const list = this.cache.get(key);
+          if (Array.isArray(list) && !list.includes(rule)) this.cache.set(key, [...list, rule]);
+        }
         restored++;
       } else {
         this.cache.delete(key);
@@ -4673,6 +4755,28 @@ export class Trigger {
       this.store.txIncomplete.delete(k);
       this.store.activePendingTx.add(k);
     }
+    // Single verified pre-commit failure finalizer shared by thrown publication, null publication, unrelated-rule
+    // rejection, and activation rollback: invalidates transaction caches when requested, verifies all planned manifest
+    // originals are intact on disk before clearing PENDING_RECOVERY, holds unresolved fail-closed otherwise, and
+    // records deterministic cooldown against the pre-activation rule-set signature.
+    const finalizePendingFailure = ({ candOk = true, rollbackOk = true, invalidateAll = false } = {}) => {
+      if (invalidateAll) {
+        for (const k of activeTxKeys) this.store.cache.delete(k);
+      }
+      const originalsOk = !recoveryManifest?.tx?.moves?.length
+        || this.store.verifyManifestOriginalsRestored(recoveryManifest.tx);
+      if (pendingTxWritten) {
+        if (candOk && rollbackOk && originalsOk) {
+          if (!this.store.clearPendingRecovery(session)) this.store.markUnresolvedPending(session, legacyKey);
+        } else {
+          this.store.markUnresolvedPending(session, legacyKey);
+        }
+      }
+      if (stackRecovery) {
+        const activeSig = this.store.unresolvedPending.has(session) ? (recoveryBaseSig ?? 'unresolved') : this.recoveryRuleSetSig(session, legacyKey);
+        state.failedRecovery = { refId, ruleSetSig: activeSig, at: Date.now() };
+      }
+    };
     let published;
     try {
       try {
@@ -4681,34 +4785,19 @@ export class Trigger {
         if (stackRecovery) {
           state.nextTryAt = Date.now() + this.retryMs;
         }
-        if (pendingTxWritten) {
-          // Retain PENDING_RECOVERY unless genuine ENOENT positively proves the newly created candidate is absent.
-          let candConfirmedAbsent = false;
-          if (!candidateExisted) {
-            try { fs.lstatSync(path.join(this.store.dir, session, candidateFile)); }
-            catch (se) { if (se.code === 'ENOENT') candConfirmedAbsent = true; }
-          }
-          if (!candConfirmedAbsent || !this.store.clearPendingRecovery(session)) {
-            this.store.markUnresolvedPending(session, legacyKey);
-          }
+        // Retain PENDING_RECOVERY unless genuine ENOENT positively proves the newly created candidate is absent
+        // AND all planned original victims remain verified on disk.
+        let candConfirmedAbsent = false;
+        if (pendingTxWritten && !candidateExisted) {
+          try { fs.lstatSync(path.join(this.store.dir, session, candidateFile)); }
+          catch (se) { if (se.code === 'ENOENT') candConfirmedAbsent = true; }
         }
-        if (stackRecovery) {
-          const activeSig = this.store.unresolvedPending.has(session) ? (recoveryBaseSig ?? 'unresolved') : this.recoveryRuleSetSig(session, legacyKey);
-          state.failedRecovery = { refId, ruleSetSig: activeSig, at: Date.now() };
-        }
+        finalizePendingFailure({ candOk: candConfirmedAbsent, invalidateAll: true });
         throw e;
       }
       if (!published) {
-        if (pendingTxWritten) {
-          const originalsOk = !recoveryManifest?.tx?.moves?.length
-            || this.store.verifyManifestOriginalsRestored(recoveryManifest.tx);
-          if (!originalsOk || !this.store.clearPendingRecovery(session)) this.store.markUnresolvedPending(session, legacyKey);
-        }
-        if (stackRecovery) {
-          const activeSig = this.store.unresolvedPending.has(session) ? (recoveryBaseSig ?? 'unresolved') : this.recoveryRuleSetSig(session, legacyKey);
-          state.failedRecovery = { refId, ruleSetSig: activeSig, at: Date.now() };
-          state.nextTryAt = Date.now() + this.retryMs;
-        }
+        finalizePendingFailure({ candOk: true, invalidateAll: true });
+        if (stackRecovery) state.nextTryAt = Date.now() + this.retryMs;
         this.log(`ALARM [compact] ${session}: rule publication returned no usable rule; keeping prior state`);
         return null;
       }
@@ -4716,10 +4805,8 @@ export class Trigger {
         const pubId = ruleId(published);
         // Do not retire the prior stack in favor of an unrelated pre-existing rule that shares the same prefix identity.
         if (published !== rule && published.made?.recoveredFrom !== refId) {
-          if (pendingTxWritten && !this.store.clearPendingRecovery(session)) this.store.markUnresolvedPending(session, legacyKey);
+          finalizePendingFailure({ candOk: true, invalidateAll: true });
           this.log(`ALARM [compact] ${session}: not activating hard-cap stack recovery: an unrelated rule already exists at prefixLen=${published.prefixLen} hash=${published.prefixHash.slice(0, 12)}; keeping prior stack`);
-          const activeSig = this.store.unresolvedPending.has(session) ? (recoveryBaseSig ?? 'unresolved') : this.recoveryRuleSetSig(session, legacyKey);
-          state.failedRecovery = { refId, ruleSetSig: activeSig, at: Date.now() };
           state.nextTryAt = Date.now() + this.retryMs;
           return null;
         }
@@ -4770,21 +4857,14 @@ export class Trigger {
               if (candRbFailed > 0) this.store.cache.delete(session);
             }
           }
-          if (invalidateCache) this.store.cache.delete(session);
           if (movedRecords.length) {
             ({ failed: restFailed } = this.store.restoreSuperseded(movedRecords));
           }
-          const originalsOk = !recoveryManifest?.tx?.moves?.length
-            || this.store.verifyManifestOriginalsRestored(recoveryManifest.tx);
-          if (pendingTxWritten) {
-            if (rollbackFailed === 0 && candRbFailed === 0 && restFailed === 0 && originalsOk) {
-              if (!this.store.clearPendingRecovery(session)) this.store.markUnresolvedPending(session, legacyKey);
-            } else {
-              this.store.markUnresolvedPending(session, legacyKey);
-            }
-          }
-          const activeSig = this.store.unresolvedPending.has(session) ? (recoveryBaseSig ?? 'unresolved') : this.recoveryRuleSetSig(session, legacyKey);
-          state.failedRecovery = { refId, ruleSetSig: activeSig, at: Date.now() };
+          finalizePendingFailure({
+            candOk: candRbFailed === 0,
+            rollbackOk: rollbackFailed === 0 && restFailed === 0,
+            invalidateAll: invalidateCache || activeTxKeys.some((k) => this.store.txIncomplete.has(k)),
+          });
           state.nextTryAt = Date.now() + this.retryMs;
           return null;
         };

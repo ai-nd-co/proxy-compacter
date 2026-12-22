@@ -15,7 +15,7 @@ import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { compact, dropSuperseded, renderStack, validateBlocks, OPEN_HEADING } from '../src/compactor.mjs';
-import { GEMINI_PROTOCOL, geminiSessionKey, geminiToCanonical } from '../src/gemini.mjs';
+import { GEMINI_PROTOCOL, geminiSessionKey, geminiToCanonical, legacyGeminiMessages } from '../src/gemini.mjs';
 import { prefixDigestsOf, resume2PrefixHash, resumeMediaDigests, RESUME2_CANON, sha } from '../src/substitute.mjs';
 import { CALIBRATION_FILE, RuleStore, STACK_RECOVERY_MISSES, Trigger, carriesStack, ruleIdOf, sessionKey } from '../src/trigger.mjs';
 
@@ -2785,25 +2785,25 @@ test('R11-H1/H2 & R11-M1: warm-cache alt same-ID file & replaced cached canonica
   assert.equal(h3.store.activePendingTx.size, 0, 'R11-M1: activePendingTx cleaned up in finally');
 });
 
-test('R12-H1 & R12-M1/M2: transactional EIO on competing Gemini fork refuses activation without hiding fork; late addSig after cache eviction redirects to superseded/.sigs; live rollback preserves replaced candidate bytes and holds unresolved', async () => {
-  // R12-H1: Unrelated unbackfilled Gemini fork B hits one-shot EIO during transactional reload after cache eviction -> MUST NOT publish/cache incomplete list or commit C!
+test('R12-H1 & R12-M1/M2: named Gemini competing-fork transactional EIO refuses activation without hiding fork; late addSig after cache eviction redirects to superseded/.sigs; live rollback preserves replaced candidate bytes and holds unresolved', async () => {
+  // R12-H1 + R13-L1: Named production-shaped Gemini competing fork B hits one-shot EIO during transactional reload after cache eviction!
   const dir1 = tmp();
   const h1 = makeHarness(dir1, { hardCap: 9000 });
-  const imgA = Buffer.from('r12h1-fork-a').toString('base64');
-  const imgB = Buffer.from('r12h1-fork-b').toString('base64');
-  const makeGem = (turns, imgData, extraEvict = new Set()) => {
-    const contents = [];
-    for (let i = 0; i < turns; i++) {
-      const parts = [{ text: `turn ${i} ${'w'.repeat(2400)}` }];
-      if (i === 4 && !extraEvict.has(i)) parts.push({ inlineData: { mimeType: 'image/png', data: imgData } });
-      contents.push({ role: i % 2 === 0 ? 'user' : 'model', parts });
+  const cid1 = 'r12h1-named-cascade';
+  const gA = geminiBody(geminiRaw(16, { cascadeId: cid1 }));
+  // Fork B shares the exact same named conversation key & opener, with different inline image bytes!
+  const rawB = geminiRaw(16, { cascadeId: cid1 });
+  for (const c of rawB.request.contents) {
+    for (const p of c.parts) {
+      if (p.functionResponse?.parts?.[0]?.inlineData) {
+        p.functionResponse.parts[0].inlineData.data = Buffer.from(`different-fork-B-png-${'B'.repeat(200)}`).toString('base64');
+      }
     }
-    const raw = { project: 'proj-r12h1', request: { contents } };
-    const conv = geminiToCanonical(raw);
-    return { body: { [GEMINI_PROTOCOL]: true, _geminiRaw: raw, tools: [{}], messages: conv.messages }, key: geminiSessionKey(raw, conv.messages) };
-  };
-  const gA = makeGem(18, imgA);
-  const gB = makeGem(18, imgB);
+  }
+  const gB = geminiBody(rawB);
+  assert.equal(gA.key, gB.key, 'R13-L1: competing forks share same named Gemini session key');
+  assert.ok(!gA.key.includes('anon_'), 'R13-L1: non-anonymous named Gemini session key');
+  assert.equal(gA.body._geminiRaw.requestType, 'agent', 'R13-L1: main-thread CCPA requestType=agent');
   const rA = await h1.t.run(gA.key, gA.body, 5e5, true);
   const rB = await h1.t.run(gB.key, gB.body, 5e5, true);
   // Strip mediaOmit from both rA and rB (simulating legacy unbackfilled Gemini forks) and mark rA applied.
@@ -2814,11 +2814,12 @@ test('R12-H1 & R12-M1/M2: transactional EIO on competing Gemini fork refuses act
   }
   h1.store.cache.delete(gA.key);
   h1.t.onUsage(gA.key, { input_tokens: 4000 }, gA.body, 4000, ruleIdOf(rA));
-  const gAEvict = makeGem(28, imgA, new Set([4]));
+  const gAEvict = geminiBody(geminiRaw(24, { cascadeId: cid1, evicted: new Set([1, 2, 3, 4]) }));
   assert.equal(await h1.t.ensureUnder(gA.key, gAEvict.body), null);
   const origWritePending1 = h1.store.writePendingRecovery.bind(h1.store);
   const origReadFile1 = fs.readFileSync;
   let failForkBOnce = false;
+  let forkBEioHits = 0;
   h1.store.writePendingRecovery = (s, tx) => {
     origWritePending1(s, tx);
     h1.store.cache.delete(gA.key);
@@ -2827,10 +2828,12 @@ test('R12-H1 & R12-M1/M2: transactional EIO on competing Gemini fork refuses act
   fs.readFileSync = (p, ...rest) => {
     if (failForkBOnce && p === rB._file) {
       failForkBOnce = false;
+      forkBEioHits++;
       throw Object.assign(new Error('one-shot fork-B EIO'), { code: 'EIO' });
     }
     return origReadFile1.call(fs, p, ...rest);
   };
+  h1.logs.length = 0;
   let res1;
   try {
     res1 = await h1.t.ensureUnder(gA.key, gAEvict.body);
@@ -2838,11 +2841,15 @@ test('R12-H1 & R12-M1/M2: transactional EIO on competing Gemini fork refuses act
     fs.readFileSync = origReadFile1;
     h1.store.writePendingRecovery = origWritePending1;
   }
+  assert.equal(forkBEioHits, 1, 'R13-L1: fork-B EIO fault actually fired');
   assert.equal(res1, null, 'R12-H1: incomplete transactional read on competing fork B refused publication/activation');
+  assert.ok(h1.logs.some((l) => l.includes('refusing publication after incomplete transactional read')), 'R13-L1: logged incomplete-transaction refusal');
   assert.ok(fs.existsSync(rA._file) && fs.existsSync(rB._file), 'R12-H1: both rA and competing fork rB preserved intact on disk');
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir1, 'store', CALIBRATION_FILE), 'utf8'))[gA.key]?.applied, ruleIdOf(rA), 'R12-H1: calibration retained rA');
   const fresh1 = new RuleStore(path.join(dir1, 'store'), () => {});
+  assert.equal(h1.store.rules(gA.key).length, 2, 'R13-L1: running store sees exact same 2 rules');
   assert.equal(fresh1.rules(gA.key).length, 2, 'R12-H1: fresh store sees exact same 2 intact rules with zero hidden candidate');
+  assert.equal(h1.store.matchAnyDetailed(gAEvict.body.messages, gA.key).ambiguous, fresh1.matchAnyDetailed(gAEvict.body.messages, gA.key).ambiguous, 'R13-L1: immediate and fresh-process matching agree');
 
   // R12-M1: Late addSig on an OLD stale rule object A1 after cache eviction & retirement redirects into superseded/.sigs!
   const dirM1 = tmp();
@@ -2902,4 +2909,212 @@ test('R12-H1 & R12-M1/M2: transactional EIO on competing Gemini fork refuses act
   assert.ok(fs.existsSync(hM2.store.pendingRecoveryFile(kM2)), 'R12-M2: PENDING_RECOVERY retained while candidate ownership is unresolved');
   assert.equal(hM2.store.unresolvedPending.has(kM2), true, 'R12-M2: session held unresolved fail-closed');
   assert.equal(hM2.store.matchAnyDetailed(cM2Mut.messages, kM2).ambiguous, true, 'R12-M2: immediate rematch fails closed');
+});
+
+test('R13-H1/H2/H3 & R13-M1/M2: thrown/unrelated publish verifies originals before clearing WAL; incomplete legacy retirement does not poison legacy cache; non-overwriting restore preserves conflicting generation; same-process replay clears sigRedirects; competitor sidecar drift caught on disk', async () => {
+  // R13-H1 (part 1 & part 2): Missing planned victim + (a) pre-install publish throw, and (b) unrelated existing rule rejection -> BOTH retain PENDING_RECOVERY, fail closed, and auto-heal once restored!
+  for (const mode of ['throw', 'unrelated']) {
+    const dir1 = tmp();
+    const h1 = makeHarness(dir1, { hardCap: 9000 });
+    const c1 = claudeConv(20);
+    const k1 = sessionKey(c1);
+    const r1 = await h1.t.run(k1, c1, 5e5, true);
+    h1.t.onUsage(k1, { input_tokens: 4000 }, c1, 4000, ruleIdOf(r1));
+    const c1Mut = claudeConv(35, { editAt: r1.keepHead + 3, editText: `r13h1 ${mode}` });
+    assert.equal(await h1.t.ensureUnder(k1, c1Mut), null);
+    let savedBytes = null;
+    const origWritePending = h1.store.writePendingRecovery.bind(h1.store);
+    const origPub = h1.store.publish.bind(h1.store);
+    h1.store.writePendingRecovery = (s, tx) => {
+      origWritePending(s, tx);
+      savedBytes = fs.readFileSync(r1._file);
+      fs.rmSync(r1._file);
+    };
+    h1.store.publish = (s, rule, opts) => {
+      if (mode === 'throw') throw new Error('pre-install publish fault');
+      // Return an unrelated pre-existing rule (recoveredFrom mismatch)
+      return { ...rule, made: { ...(rule.made || {}), recoveredFrom: sha('other-unrelated-ref') }, _file: path.join(dir1, 'store', k1, `000030-${ruleIdOf(rule).slice(0, 16)}.json`) };
+    };
+    try {
+      if (mode === 'throw') await assert.rejects(() => h1.t.ensureUnder(k1, c1Mut), /pre-install publish fault/);
+      else assert.equal(await h1.t.ensureUnder(k1, c1Mut), null);
+    } finally {
+      h1.store.writePendingRecovery = origWritePending;
+      h1.store.publish = origPub;
+    }
+    assert.ok(fs.existsSync(h1.store.pendingRecoveryFile(k1)), `R13-H1 (${mode}): PENDING_RECOVERY retained when planned victim missing`);
+    assert.equal(h1.store.unresolvedPending.has(k1), true, `R13-H1 (${mode}): session held unresolved`);
+    assert.equal(h1.store.matchAnyDetailed(c1.messages, k1).ambiguous, true, `R13-H1 (${mode}): matching blocked before restore`);
+    // Restore original victim -> heals automatically!
+    fs.writeFileSync(r1._file, savedBytes);
+    const healed = h1.store.matchAnyDetailed(c1.messages, k1);
+    assert.equal(healed.ambiguous, false, `R13-H1 (${mode}): healed automatically after victim restored`);
+    assert.equal(ruleIdOf(healed.hit?.rule), ruleIdOf(r1));
+  }
+
+  // R13-H2: Named CCPA conversation with distinct legacy Gemini key containing BOTH planned victim AND unrelated competitor -> EIO on competitor during retirement MUST NOT poison legacy cache!
+  const dir2 = tmp();
+  const h2 = makeHarness(dir2, { hardCap: 9000 });
+  const cid2 = 'r13h2-legacy-cascade';
+  const mkLegacyDivergent = (turns, evicted = new Set(), imgTag = null) => {
+    const raw = geminiRaw(turns, { cascadeId: cid2, evicted });
+    // Intro prose before <USER_REQUEST> makes legacyGeminiMessages(canon.messages)[0] differ from canon.messages[0],
+    // giving a genuine distinct legacyKey !== session!
+    raw.request.contents[0].parts[0].text = 'Intro prose <USER_REQUEST>\ncontext: synthetic gemini session\n</USER_REQUEST>';
+    if (imgTag) {
+      for (const c of raw.request.contents) {
+        for (const p of c.parts) {
+          if (p.functionResponse?.parts?.[0]?.inlineData) p.functionResponse.parts[0].inlineData.data = Buffer.from(`${imgTag}-${'Z'.repeat(200)}`).toString('base64');
+        }
+      }
+    }
+    return raw;
+  };
+  const raw2Leg = mkLegacyDivergent(16);
+  const g2Named = geminiBody(raw2Leg);
+  const legMsgs2 = legacyGeminiMessages(g2Named.body.messages);
+  assert.ok(legMsgs2 && JSON.stringify(legMsgs2[0]) !== JSON.stringify(g2Named.body.messages[0]), 'R13-H2: legacy unwrapping genuinely changes messages[0]');
+  const legacyKey2 = geminiSessionKey(raw2Leg, { messages: legMsgs2 }, 'cred-synthetic');
+  assert.notEqual(legacyKey2, g2Named.key, 'R13-H2: distinct legacyKey !== session');
+  // Compact planned victim A under legacyKey2 (with legacy messages) and unrelated competitor B under legacyKey2!
+  const legBodyA = { tools: g2Named.body.tools, messages: legMsgs2 };
+  const r2LegVic = await h2.t.run(legacyKey2, legBodyA, 5e5, true);
+  const g2Comp = geminiBody(mkLegacyDivergent(16, new Set(), 'r13h2-leg-comp'));
+  const legBodyComp = { tools: g2Comp.body.tools, messages: legacyGeminiMessages(g2Comp.body.messages) };
+  const r2LegComp = await h2.t.run(legacyKey2, legBodyComp, 5e5, true);
+  // Mark r2LegVic as applied on g2Named.key, then evict images so r2LegVic misses and recovery plans retirement of r2LegVic in legacyKey2!
+  h2.t.onUsage(g2Named.key, { input_tokens: 4000 }, g2Named.body, 4000, ruleIdOf(r2LegVic));
+  const g2Evict = geminiBody(mkLegacyDivergent(24, new Set([1, 2])));
+  assert.equal(await h2.t.ensureUnder(g2Named.key, g2Evict.body), null);
+  const origWritePending2 = h2.store.writePendingRecovery.bind(h2.store);
+  const origReadFile2 = fs.readFileSync;
+  let failLegCompOnce = false;
+  let legCompEioHits = 0;
+  h2.store.writePendingRecovery = (s, tx) => {
+    origWritePending2(s, tx);
+    // Evict legacy cache after manifest creation so supersedeRules must reload legacyKey2!
+    h2.store.cache.delete(legacyKey2);
+    failLegCompOnce = true;
+  };
+  fs.readFileSync = (p, ...rest) => {
+    if (failLegCompOnce && p === r2LegComp._file) {
+      failLegCompOnce = false;
+      legCompEioHits++;
+      throw Object.assign(new Error('one-shot legacy competitor EIO'), { code: 'EIO' });
+    }
+    return origReadFile2.call(fs, p, ...rest);
+  };
+  let res2;
+  try {
+    res2 = await h2.t.ensureUnder(g2Named.key, g2Evict.body);
+  } finally {
+    fs.readFileSync = origReadFile2;
+    h2.store.writePendingRecovery = origWritePending2;
+  }
+  assert.equal(legCompEioHits, 1, 'R13-H2: legacy competitor EIO actually fired during retirement');
+  assert.equal(res2, null, 'R13-H2: incomplete legacy retirement refused activation');
+  const fresh2 = new RuleStore(path.join(dir2, 'store'), () => {});
+  assert.equal(h2.store.rules(legacyKey2).length, 2, 'R13-H2: running store legacy cache NOT poisoned (still has both rules)');
+  assert.equal(fresh2.rules(legacyKey2).length, 2, 'R13-H2: fresh store has exact same 2 legacy rules');
+  assert.equal(ruleIdOf(h2.store.matchAnyDetailed(g2Comp.body.messages, g2Named.key).hit?.rule), ruleIdOf(r2LegComp), 'R13-H2: running store matches legacy competitor cleanly');
+
+  // R13-H3: Newly arrived generation occupying original victim path before rollback MUST NOT be overwritten!
+  const dir3 = tmp();
+  const h3 = makeHarness(dir3, { hardCap: 9000 });
+  const c3 = claudeConv(20);
+  const k3 = sessionKey(c3);
+  const r3a = await h3.t.run(k3, c3, 5e5, true);
+  h3.t.onUsage(k3, { input_tokens: 4000 }, c3, 4000, ruleIdOf(r3a));
+  const c3Mut = claudeConv(35, { editAt: r3a.keepHead + 3, editText: 'r13h3 conflict restore' });
+  assert.equal(await h3.t.ensureUnder(k3, c3Mut), null);
+  const arrivedObj = JSON.parse(fs.readFileSync(r3a._file, 'utf8'));
+  arrivedObj.summary = `${arrivedObj.header || ''}NEWLY-ARRIVED-GENERATION`;
+  const arrivedBytes = JSON.stringify(arrivedObj);
+  const origWriteCalib3 = h3.t.writeCalibration.bind(h3.t);
+  h3.t.writeCalibration = () => {
+    // At calibration time, r3a._file has been moved to superseded/; plant newly arrived generation at original path!
+    fs.writeFileSync(r3a._file, arrivedBytes);
+    h3.t.calibFailed = true;
+  };
+  const res3 = await h3.t.ensureUnder(k3, c3Mut);
+  h3.t.writeCalibration = origWriteCalib3;
+  assert.equal(res3, null);
+  assert.equal(fs.readFileSync(r3a._file, 'utf8'), arrivedBytes, 'R13-H3: newly arrived generation at original path NOT overwritten');
+  const supDir3 = path.join(dir3, 'store', k3, 'superseded');
+  assert.ok(fs.readdirSync(supDir3).some((x) => x === path.basename(r3a._file)), 'R13-H3: retired original preserved in superseded/');
+  assert.ok(fs.existsSync(h3.store.pendingRecoveryFile(k3)), 'R13-H3: PENDING_RECOVERY retained on restore conflict');
+  assert.equal(h3.store.reconcilePendingRecovery(k3), false, 'R13-H3: reconciliation stays blocked until conflict resolved');
+
+  // R13-M1: Failed live restore followed by same-process reconcilePendingRecovery MUST clear sigRedirects so later addSig writes to active .sigs!
+  const dirM1 = tmp();
+  const hM1 = makeHarness(dirM1, { hardCap: 9000 });
+  const cM1 = claudeConv(20);
+  const kM1 = sessionKey(cM1);
+  const rM1a = await hM1.t.run(kM1, cM1, 5e5, true);
+  hM1.store.addSig(rM1a, `${'1'.repeat(32)}:${'2'.repeat(16)}`);
+  const activeSigM1 = rM1a._sigFile;
+  hM1.t.onUsage(kM1, { input_tokens: 4000 }, cM1, 4000, ruleIdOf(rM1a));
+  const cM1Mut = claudeConv(35, { editAt: rM1a.keepHead + 3, editText: 'r13m1 redirect cleanup' });
+  assert.equal(await hM1.t.ensureUnder(kM1, cM1Mut), null);
+  const origWriteCalibM1 = hM1.t.writeCalibration.bind(hM1.t);
+  const origRestoreM1 = hM1.store.restoreSuperseded.bind(hM1.store);
+  hM1.t.writeCalibration = () => { hM1.t.calibFailed = true; };
+  hM1.store.restoreSuperseded = () => ({ restored: 0, failed: 1 });
+  assert.equal(await hM1.t.ensureUnder(kM1, cM1Mut), null);
+  hM1.t.writeCalibration = origWriteCalibM1;
+  hM1.store.restoreSuperseded = origRestoreM1;
+  assert.ok(hM1.store.sigRedirects.has(activeSigM1), 'R13-M1: redirect still present after failed live restore');
+  // Same-process replay restores A cleanly AND clears sigRedirects!
+  assert.equal(hM1.store.reconcilePendingRecovery(kM1), true, 'R13-M1: same-process replay succeeded');
+  assert.equal(hM1.store.sigRedirects.has(activeSigM1), false, 'R13-M1: stale sigRedirect cleared by rollback replay');
+  const reloadedM1 = hM1.store.rules(kM1).find((r) => ruleIdOf(r) === ruleIdOf(rM1a));
+  const postReplaySig = `${'7'.repeat(32)}:${'8'.repeat(16)}`;
+  assert.equal(hM1.store.addSig(reloadedM1, postReplaySig), true);
+  assert.ok(fs.readFileSync(activeSigM1, 'utf8').includes(postReplaySig), 'R13-M1: new signature appended directly into active .sigs');
+  const freshM1 = new RuleStore(path.join(dirM1, 'store'), () => {});
+  assert.ok(freshM1.rules(kM1).find((r) => ruleIdOf(r) === ruleIdOf(rM1a))?._sigs.has(postReplaySig), 'R13-M1: active rule keeps signature across restart');
+
+  // R13-M2: Competitor .media-omit sidecar removed/drifted on disk without invalidating cache -> disk verifier rejects activation!
+  const dirM2 = tmp();
+  const hM2 = makeHarness(dirM2, { hardCap: 9000 });
+  const cidM2 = 'r13m2-sidecar-drift';
+  const gM2A = geminiBody(geminiRaw(16, { cascadeId: cidM2 }));
+  const rawM2B = geminiRaw(16, { cascadeId: cidM2 });
+  for (const c of rawM2B.request.contents) {
+    for (const p of c.parts) {
+      if (p.functionResponse?.parts?.[0]?.inlineData) p.functionResponse.parts[0].inlineData.data = Buffer.from(`r13m2-comp-${'M'.repeat(200)}`).toString('base64');
+    }
+  }
+  const gM2B = geminiBody(rawM2B);
+  const rM2A = await hM2.t.run(gM2A.key, gM2A.body, 5e5, true);
+  const rM2B = await hM2.t.run(gM2B.key, gM2B.body, 5e5, true);
+  // Strip inline mediaOmit from rM2A (so eviction misses rM2A) and record rM2B's valid .media-omit sidecar!
+  const oM2A = JSON.parse(fs.readFileSync(rM2A._file, 'utf8'));
+  delete oM2A.mediaOmit;
+  fs.writeFileSync(rM2A._file, JSON.stringify(oM2A));
+  const oM2B = JSON.parse(fs.readFileSync(rM2B._file, 'utf8'));
+  delete oM2B.mediaOmit;
+  fs.writeFileSync(rM2B._file, JSON.stringify(oM2B));
+  hM2.store.cache.delete(gM2A.key);
+  const reloadedM2B = hM2.store.rules(gM2A.key).find((r) => r._file === rM2B._file);
+  assert.equal(hM2.store.recordMediaOmit(reloadedM2B, gM2B.body.messages, true, gM2A.key), true);
+  const bSidecarPath = `${rM2B._file}.media-omit`;
+  assert.ok(fs.existsSync(bSidecarPath), 'R13-M2: valid .media-omit sidecar written');
+  hM2.store.cache.delete(gM2A.key);
+  assert.ok(hM2.store.rules(gM2A.key).find((r) => r._file === rM2B._file)?.mediaOmit, 'R13-M2: warm cache loaded rM2B.mediaOmit from sidecar');
+  hM2.t.onUsage(gM2A.key, { input_tokens: 4000 }, gM2A.body, 4000, ruleIdOf(rM2A));
+  const gM2Evict = geminiBody(geminiRaw(24, { cascadeId: cidM2, evicted: new Set([1, 2, 3, 4]) }));
+  assert.equal(await hM2.t.ensureUnder(gM2A.key, gM2Evict.body), null);
+  // Remove rM2B's .media-omit sidecar on disk right before publish WITHOUT invalidating cache!
+  const origWritePendingM2 = hM2.store.writePendingRecovery.bind(hM2.store);
+  hM2.store.writePendingRecovery = (s, tx) => {
+    fs.rmSync(bSidecarPath);
+    return origWritePendingM2(s, tx);
+  };
+  hM2.logs.length = 0;
+  const resM2 = await hM2.t.ensureUnder(gM2A.key, gM2Evict.body);
+  hM2.store.writePendingRecovery = origWritePendingM2;
+  assert.equal(resM2, null, 'R13-M2: competitor sidecar drift on disk rejected activation despite warm cache');
+  assert.ok(hM2.logs.some((l) => l.includes('absent from or differs from post-match cache')), 'R13-M2: logged competitor metadata mismatch');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dirM2, 'store', CALIBRATION_FILE), 'utf8'))[gM2A.key]?.applied, ruleIdOf(rM2A));
 });
