@@ -690,7 +690,8 @@ function handle(req, res, kind) {
         main = isGemini ? isGeminiMainThread(rawParsed) : (!isCount && isMainThread(parsed));
         if (!geminiSide) {
           const betas = isGemini ? [] : String(req.headers['anthropic-beta'] || '').split(',').map((b) => b.trim());
-          const matched = () => store && Array.isArray(parsed.messages) ? store.matchAny(parsed.messages, session)?.rule || null : null;
+          const matchedDetailed = () => store && Array.isArray(parsed.messages) ? store.matchAnyDetailed(parsed.messages, session) : { hit: null, ambiguous: false };
+          const matched = () => matchedDetailed().hit?.rule || null;
           let prepared, preparedFor;
           const prepare = (candidate) => {
             if (prepared && candidate === preparedFor) return prepared;
@@ -721,7 +722,11 @@ function handle(req, res, kind) {
           if (!isCount && compact && Array.isArray(parsed.messages) && parsed.messages.length && (isGemini || (Array.isArray(parsed.tools) && parsed.tools.length))) {
             requestAt = trigger.onRequest(session, parsed, false);
           }
-          let next = prepare(matched());
+          const initialMatch = matchedDetailed();
+          if (main && compact && Array.isArray(parsed.messages) && parsed.messages.length) {
+            trigger.observeMatch(session, parsed.messages, initialMatch, { requestSeq: trigger.st(session).lastReqSeq });
+          }
+          let next = prepare(initialMatch.hit?.rule || null);
           // the hold applies to every main request of a conversation whose idle-wake compaction is running
           if (main && compact && trigger.idleMinTokens && (isGemini || usesHourCache(parsed) || trigger.st(session).idleWake)) {
             // Nothing goes upstream until an idle-wake compaction of this conversation has settled (owner: "Don't let

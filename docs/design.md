@@ -472,12 +472,19 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
 7. A compaction never drops the stack the conversation was last answered under (`<store>/calibration.json` keeps that
    rule's id and the estimate's usage calibration per conversation key across restarts; written at once when the rule
    changes, otherwise at most once a minute). When that rule matches no longer, or only an older rule of the stack does,
-   while the request still holds the messages just before that rule's cut (in their order), nothing is compacted and
-   `ALARM [compact] … not compacting …` is logged. An answer under a rule that does not carry that stack does not
-   replace it while the request still holds its history, nor does a late answer to an older request. When another
-   conversation's longer rule won the match, the compaction starts from this conversation's own rule that carries the
-   stack. The check runs again right before a new rule is published. A conversation rewound to before that cut
-   compacts as usual.
+   while the request still holds the messages just before that rule's cut (in their order), nothing is compacted below
+   the hard cap (neither on the background trigger nor on idle-wake) and `ALARM [compact] … not compacting …` is logged.
+   An answer under a rule that does not carry that stack does not replace it while the request still holds its history,
+   nor does a late answer to an older request. When another conversation's longer rule won the match, the compaction
+   starts from this conversation's own rule that carries the stack. The check runs again right before a new rule is
+   published. A conversation rewound to before that cut compacts as usual. Only on the hard-cap blocking path
+   (`ensureUnder`), when the match is unambiguous and at least `STACK_RECOVERY_MISSES` (2) consecutive main-thread
+   requests have missed the applied stack while the request still holds the full uncompacted history, the proxy
+   recovers by re-compacting fresh from the longest verified matching ancestor (or turn 0), recording
+   `made.recoveredFrom`, and—only after the new rule is atomically published—moving the conversation's own uncarried
+   mismatched lineage into `<store>/<session>/superseded/` (never deleting files, never touching borrowed rules of
+   other conversations or shared anonymous directories, and keeping superseded `.sigs` journals readable by
+   `summaryThinkingKeys`) while advancing `calibration.json` to the new rule.
 
 ## Safety
 
