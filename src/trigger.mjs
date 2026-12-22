@@ -9,7 +9,7 @@ import path from 'node:path';
 import { appendPrivate, readArchiveFile, writeFileAtomic } from './safefs.mjs';
 import { agedOutNote, agedOutOf, renderAgedSection, renderArchive } from './archive.mjs';
 import { applyGeminiRule, compactAttachmentForRule, GEMINI_PROTOCOL, geminiToCanonical, isAnonymousGeminiSession, legacyGeminiMessages } from './gemini.mjs';
-import { applyRule, canon, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isIntactResume2, isToolChange, matchesPrefixDigests, matchRule, mediaCompatible, mediaDigests, mediaOmitConflict, mediaOmitEntries, mediaOmitFingerprint, mediaOmitPrefixHash, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking, validMediaOmit } from './substitute.mjs';
+import { applyRule, canon, chooseCut, headControlsOf, isControlMessage, validHeadControls, estTokens, estTokensOf, hasThinking, isIntactResume2, isToolChange, matchesPrefixDigests, matchRule, mediaCompatible, mediaDigests, mediaOmitConflict, mediaOmitEntries, mediaOmitFingerprint, mediaOmitPrefixHash, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking, validMediaOmit } from './substitute.mjs';
 
 // Conversation key: Claude Code's session id plus a hash of the client's first message. Subagents share the
 // parent's session id but start from a different first message, so each conversation gets its own state/rules.
@@ -1175,35 +1175,102 @@ export function holdsHistoryOf(messages, ref, n = 3) {
   for (let at = have.indexOf(want, 8); at >= 0; at = have.indexOf(want, at + 1)) if (at % 8 === 0) return true;
   return false;
 }
+function alignForHistoryCheck(messages, ref) {
+  if (!Array.isArray(messages) || !ref || !Number.isInteger(ref.keepHead)) return null;
+  const a = messages.findIndex((m) => m?.role === 'assistant');
+  if (a < 1 || a === ref.keepHead) return null;
+  const d = a - ref.keepHead;
+  const head = messages.slice(1, a);
+  if (d > 0) {
+    if (head.filter(isControlMessage).length !== d) return null;
+    return [messages[0], ...head.filter((m) => !isControlMessage(m)), ...messages.slice(a)];
+  }
+  const slots = ref.keepHead - 1;
+  const build = (controls) => {
+    if (controls.length !== -d) return null;
+    const out = [messages[0]];
+    let j = 0;
+    for (let p = 1; p <= slots; p++) {
+      const c = controls.find((x) => x.at === p);
+      out.push(c ? c.message : head[j++]);
+    }
+    return j === head.length ? [...out, ...messages.slice(a)] : null;
+  };
+  if (Array.isArray(ref.headControls)) return build(ref.headControls);
+  const digests = typeof ref.prefixDigests === 'string' ? ref.prefixDigests : ref.resume2?.digests;
+  if (d !== -1 || typeof digests !== 'string' || digests.length < ref.keepHead * 8) return null;
+  for (let p = 1; p <= slots; p++) {
+    for (const e of ['low', 'medium', 'high', 'xhigh', 'max']) {
+      const m = { role: 'system', content: [], output_config: { effort: e } };
+      if (sha(canon(m)).slice(0, 8) !== digests.slice(p * 8, p * 8 + 8)) continue;
+      const v = build([{ at: p, message: m }]);
+      if (v) return v;
+    }
+  }
+  return null;
+}
+function holdsHistoryByMajority(messages, ref) {
+  const digests = typeof ref?.prefixDigests === 'string' ? ref.prefixDigests : ref?.resume2?.digests;
+  if (!Array.isArray(messages) || typeof digests !== 'string' || digests.length !== ref.prefixLen * 8) return false;
+  if (messages.length <= ref.prefixLen || ref.prefixLen <= ref.keepHead) return false;
+  const have = prefixDigestsOf(messages, ref.prefixLen, ref.keepHead);
+  if (have.slice(0, 8) !== digests.slice(0, 8)) return false;
+  const spanLen = ref.prefixLen - ref.keepHead;
+  let same = 0;
+  for (let i = ref.keepHead; i < ref.prefixLen; i++) {
+    if (have.slice(i * 8, i * 8 + 8) === digests.slice(i * 8, i * 8 + 8)) same++;
+  }
+  return same >= Math.max(3, Math.ceil(spanLen * 0.5));
+}
 function holdsHistoryOfCompat(messages, ref, n = 3) {
   if (holdsHistoryOf(messages, ref, n)) return true;
+  if (holdsHistoryByMajority(messages, ref)) return true;
+  const aligned = alignForHistoryCheck(messages, ref);
+  if (aligned && (holdsHistoryOf(aligned, ref, n) || holdsHistoryByMajority(aligned, ref))) return true;
   if (!ref?.geminiCanon) {
     const legacy = legacyGeminiMessages(messages);
-    if (legacy && holdsHistoryOf(legacy, ref, n)) return true;
+    if (legacy && (holdsHistoryOf(legacy, ref, n) || holdsHistoryByMajority(legacy, ref))) return true;
   }
   return false;
 }
 // Positive evidence required to authorize hard-cap stack recovery (stricter than the conservative `holdsHistoryOf`
-// stack-drop guard): `ref` must have stored per-message digests, `messages` must retain the same opener and at least
-// `ref.prefixLen + 1` messages, the last `min(n, span)` prefix digests must sit at exact position (shift 0, proving
-// earlier turns were not truncated), and at least half of `[keepHead, prefixLen)` must still match in place.
+// stack-drop guard): `ref` must have stored per-message digests, `messages` (or its head-control-aligned view) must
+// retain the same opener and at least `ref.prefixLen + 1` messages, at least half of `[keepHead, prefixLen)` must
+// match in place at shift 0, AND either the last `min(n, span)` prefix digests sit at exact shift 0 OR (for a
+// media-bearing Gemini rule whose eviction landed in the last 3 prefix messages) at least 75% of `[keepHead, prefixLen)`
+// and at least one of the last 10 prefix messages match in place at shift 0.
 function canRebuildHistoryOf(messages, ref, n = 3) {
+  const hasGeminiMedia = ref?.geminiCanon === 2 && (
+    (Array.isArray(ref.media) && ref.media.length > 0)
+    || (Array.isArray(ref.attachments) && ref.attachments.length > 0)
+    || Number(ref._attachmentCount) > 0
+  );
   const check = (msgs) => {
     const digests = typeof ref?.prefixDigests === 'string' ? ref.prefixDigests : ref?.resume2?.digests;
     if (!Array.isArray(msgs) || typeof digests !== 'string' || digests.length !== ref.prefixLen * 8) return false;
     if (msgs.length <= ref.prefixLen || ref.prefixLen <= ref.keepHead) return false;
     const have = prefixDigestsOf(msgs, ref.prefixLen, ref.keepHead);
     if (have.slice(0, 8) !== digests.slice(0, 8)) return false;
-    const tailStart = Math.max(ref.keepHead, ref.prefixLen - n);
-    if (have.slice(tailStart * 8, ref.prefixLen * 8) !== digests.slice(tailStart * 8, ref.prefixLen * 8)) return false;
     const spanLen = ref.prefixLen - ref.keepHead;
     let same = 0;
     for (let i = ref.keepHead; i < ref.prefixLen; i++) {
       if (have.slice(i * 8, i * 8 + 8) === digests.slice(i * 8, i * 8 + 8)) same++;
     }
-    return same >= Math.max(1, Math.ceil(spanLen * 0.5));
+    const tailStart = Math.max(ref.keepHead, ref.prefixLen - n);
+    if (have.slice(tailStart * 8, ref.prefixLen * 8) === digests.slice(tailStart * 8, ref.prefixLen * 8)) {
+      return same >= Math.max(1, Math.ceil(spanLen * 0.5));
+    }
+    if (hasGeminiMedia && same >= Math.max(3, Math.ceil(spanLen * 0.75))) {
+      const recentStart = Math.max(ref.keepHead, ref.prefixLen - 10);
+      for (let i = recentStart; i < ref.prefixLen; i++) {
+        if (have.slice(i * 8, i * 8 + 8) === digests.slice(i * 8, i * 8 + 8)) return true;
+      }
+    }
+    return false;
   };
   if (check(messages)) return true;
+  const aligned = alignForHistoryCheck(messages, ref);
+  if (aligned && check(aligned)) return true;
   if (!ref?.geminiCanon) {
     const legacy = legacyGeminiMessages(messages);
     if (legacy && check(legacy)) return true;
@@ -1402,6 +1469,7 @@ const validRule = (r) => Number.isInteger(r.keepHead) && r.keepHead >= 1 && Numb
   && (r.skills === undefined || (Array.isArray(r.skills) && r.skills.every(validSkill)))
   && (r.headControls === undefined || validHeadControls(r.headControls, r.keepHead))
   && (r.hubName === undefined || (typeof r.hubName === 'string' && VALID_HUB_NAME.test(r.hubName)))
+  && (r.hasGraftedHistory === undefined || r.hasGraftedHistory === true)
   && (r.geminiCanon === undefined || r.geminiCanon === 2)
   && (r.mediaOmit === undefined || validMediaOmit(r.mediaOmit, r.prefixLen, r.keepHead));
 
@@ -1569,8 +1637,40 @@ export class RuleStore {
         fs.writeFileSync(path.join(d, 'SUBSTITUTED'), '', { mode: 0o600 });
       }
       this.cache.set(session, list);
+      this.reconcileInterruptedRecovery(session);
     }
     return this.cache.get(session);
+  }
+  // Finish an interrupted hard-cap recovery on store load: if a published recovery rule (`made.recoveredFrom`) and the
+  // exact rule it recovered from are both still active in `session`, complete retirement of that uncarried `made.from`
+  // lineage so a crash between publish and retirement cannot leave a permanent Gemini ambiguity across restarts.
+  reconcileInterruptedRecovery(session) {
+    const isAnon = /^gemini-/i.test(session) ? isAnonymousGeminiSession(session) : session.startsWith('default-');
+    if (isAnon) return;
+    const list = this.cache.get(session);
+    if (!Array.isArray(list) || list.length < 2) return;
+    const byId = new Map(list.map((r) => [ruleId(r), r]));
+    const lookup = (id) => byId.get(id) || null;
+    const toRetire = new Set();
+    for (const rec of list) {
+      const refId = rec.made?.recoveredFrom;
+      if (typeof refId !== 'string' || !/^[0-9a-f]{64}$/.test(refId)) continue;
+      const oldRef = byId.get(refId);
+      if (!oldRef) continue;
+      const recId = ruleId(rec);
+      const prevId = typeof rec.made?.from === 'string' ? rec.made.from : null;
+      const prevRule = prevId ? byId.get(prevId) : null;
+      for (const r of list) {
+        const id = ruleId(r);
+        if (id === recId) continue;
+        if (!(id === refId || isFromAncestor(oldRef, r, lookup) || isFromAncestor(r, oldRef, lookup))) continue;
+        if (prevRule && (id === prevId || isFromAncestor(prevRule, r, lookup))) continue;
+        toRetire.add(id);
+      }
+    }
+    if (!toRetire.size) return;
+    const { retired, failed } = this.supersedeRules(new Map([[session, toRetire]]));
+    if (retired > 0) this.log(`[compact] rule store: ${session}: finished interrupted hard-cap recovery retirement (${retired} rule(s) moved to superseded/${failed ? `, ${failed} failed` : ''})`);
   }
   // Publish a new rule. Rules are identified by prefix length AND hash; a published rule is immutable, so an
   // existing rule with the same identity wins.
@@ -1908,58 +2008,63 @@ export class RuleStore {
     (this.marked ??= new Set()).add(session);
   }
   // Verify that every target directory for retirement is a real directory and that `<dir>/superseded` is a writable
-  // real directory (creating it if absent). Runs before archive/rule writes so a blocked destination aborts cleanly
-  // without leaving an unusable recovery rule behind.
+  // real directory. Runs in two passes (validate ALL targets first with zero writes, then create any missing
+  // `superseded/` dirs) so a blocked target aborts without creating stray directories elsewhere.
   preflightSupersede(byKey) {
     if (!(byKey instanceof Map) || !byKey.size) return { ok: true };
+    const toCreate = [];
     for (const [k, ruleIds] of byKey) {
       if (typeof k !== 'string' || !k || !(ruleIds instanceof Set) || !ruleIds.size) continue;
       const d = path.join(this.dir, k);
       const list = this.rules(k);
       const victims = list.filter((r) => typeof r._file === 'string' && path.dirname(r._file) === d && ruleIds.has(ruleId(r)));
       if (!victims.length) continue;
-      let dstSt;
       try {
         if (!fs.lstatSync(d).isDirectory()) return { ok: false, error: `${d} is not a real directory` };
+        fs.accessSync(d, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
       } catch (e) {
-        return { ok: false, error: `cannot stat ${d} (${e.code || e.message})` };
+        return { ok: false, error: `cannot access ${d} (${e.code || e.message})` };
       }
       const supDir = path.join(d, 'superseded');
       try {
-        dstSt = fs.lstatSync(supDir);
+        const dstSt = fs.lstatSync(supDir);
         if (!dstSt.isDirectory()) return { ok: false, error: `${supDir} exists and is not a real directory` };
-      } catch (e) {
-        if (e.code !== 'ENOENT') return { ok: false, error: `cannot stat ${supDir} (${e.code || e.message})` };
-        try {
-          fs.mkdirSync(supDir, { mode: 0o700 });
-          if (!fs.lstatSync(supDir).isDirectory()) return { ok: false, error: `${supDir} is not a real directory` };
-        } catch (me) {
-          return { ok: false, error: `cannot create ${supDir} (${me.code || me.message})` };
-        }
-      }
-      try {
         fs.accessSync(supDir, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
       } catch (e) {
-        return { ok: false, error: `${supDir} is not writable (${e.code || e.message})` };
+        if (e.code !== 'ENOENT') return { ok: false, error: `cannot access ${supDir} (${e.code || e.message})` };
+        toCreate.push(supDir);
+      }
+    }
+    for (const supDir of toCreate) {
+      try {
+        fs.mkdirSync(supDir, { mode: 0o700 });
+        if (!fs.lstatSync(supDir).isDirectory()) return { ok: false, error: `${supDir} is not a real directory` };
+        fs.accessSync(supDir, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+      } catch (e) {
+        return { ok: false, error: `cannot create ${supDir} (${e.code || e.message})` };
       }
     }
     return { ok: true };
   }
   // Move superseded rule files (and their sidecars / signature journals) out of active matching into `<dir>/superseded/`
-  // without deleting or overwriting anything. `byKey` maps each owned session key to the Set of ruleIds to retire in
-  // that key's own directory; never touches rules owned by other sessions. Redirects in-flight `r._sigFile` references
-  // into `superseded/` so late `addSig` appends stay visible to `summaryThinkingKeys`. Returns `{ retired, failed }`.
+  // without deleting or overwriting anything. Preserves `.json` and `.sigs` extensions on collision renames. Rolls back
+  // any partial file moves for a victim on error, redirects in-flight `r._sigFile` references into `superseded/`, and
+  // returns `{ retired, failed, movedRecords }` so callers can restore the full prior active set if activation fails.
   supersedeRules(byKey) {
-    if (!(byKey instanceof Map) || !byKey.size) return { retired: 0, failed: 0 };
+    if (!(byKey instanceof Map) || !byKey.size) return { retired: 0, failed: 0, movedRecords: [] };
     let retired = 0, failed = 0;
+    const movedRecords = [];
+    const pickDstName = (name, attempt) => {
+      if (attempt === 0) return name;
+      const stamp = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+      if (name.endsWith('.sigs')) return `${name.slice(0, -5)}.${stamp}.sigs`;
+      if (name.endsWith('.json')) return `${name.slice(0, -5)}.${stamp}.json`;
+      return `${name}.${stamp}`;
+    };
     const moveExclusive = (src, supDir, name) => {
       if (!fs.lstatSync(src).isFile()) throw Object.assign(new Error('not a regular file'), { code: 'EINVAL' });
       for (let attempt = 0; attempt < 8; attempt++) {
-        const dstName = attempt === 0 ? name
-          : (name.endsWith('.sigs')
-            ? `${name.slice(0, -5)}.${Date.now()}-${crypto.randomBytes(4).toString('hex')}.sigs`
-            : `${name}.${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
-        const dst = path.join(supDir, dstName);
+        const dst = path.join(supDir, pickDstName(name, attempt));
         try {
           fs.linkSync(src, dst);
           fs.unlinkSync(src);
@@ -1977,6 +2082,19 @@ export class RuleStore {
         }
       }
       throw Object.assign(new Error(`could not pick a unique destination for ${name}`), { code: 'EEXIST' });
+    };
+    const reserveUniqueSigPath = (supDir, baseName) => {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const cand = path.join(supDir, pickDstName(baseName, attempt));
+        try { fs.lstatSync(cand); } catch (e) { if (e.code === 'ENOENT') return cand; }
+      }
+      return path.join(supDir, pickDstName(baseName, 1));
+    };
+    const rollbackMoves = (moves) => {
+      for (let i = moves.length - 1; i >= 0; i--) {
+        const { src, dst } = moves[i];
+        try { fs.renameSync(dst, src); } catch {}
+      }
     };
     for (const [k, ruleIds] of byKey) {
       if (typeof k !== 'string' || !k || !(ruleIds instanceof Set) || !ruleIds.size) continue;
@@ -2010,46 +2128,65 @@ export class RuleStore {
           continue;
         }
         const sigEntries = entries.filter((x) => x.startsWith(`${f}.`) && x.endsWith('.sigs'));
-        let sigFailed = false;
+        const sidecars = entries.filter((x) => x === `${f}.resume` || x === `${f}.resume2` || x === `${f}.media-omit`);
+        const fileMoves = [];
         let movedSigDst = null;
-        for (const x of sigEntries) {
-          const src = path.join(d, x);
-          try {
-            const dst = moveExclusive(src, supDir, x);
-            if (src === origSigFile) movedSigDst = dst;
-          } catch (e) {
-            sigFailed = true;
-            r._journalBroken = true;
-            this.log(`ALARM rule store: failed to move signature journal ${src} into superseded (${e.code || e.message}); journal frozen`);
-          }
-        }
-        if (sigFailed) {
-          failed++;
-          continue;
-        }
         try {
-          moveExclusive(path.join(d, f), supDir, f);
-          // Redirect in-flight addSig(r, ...) calls to the superseded journal path (even if no .sigs existed yet).
-          setHidden(r, '_sigFile', movedSigDst || path.join(supDir, path.basename(origSigFile)));
+          for (const x of sigEntries) {
+            const src = path.join(d, x);
+            const dst = moveExclusive(src, supDir, x);
+            fileMoves.push({ src, dst });
+            if (src === origSigFile) movedSigDst = dst;
+          }
+          const jsonSrc = path.join(d, f);
+          const jsonDst = moveExclusive(jsonSrc, supDir, f);
+          fileMoves.push({ src: jsonSrc, dst: jsonDst });
+          for (const x of sidecars) {
+            const src = path.join(d, x);
+            const dst = moveExclusive(src, supDir, x);
+            fileMoves.push({ src, dst });
+          }
+          setHidden(r, '_sigFile', movedSigDst || reserveUniqueSigPath(supDir, path.basename(origSigFile)));
           moved.add(r);
+          movedRecords.push({ key: k, rule: r, origSigFile, fileMoves });
           retired++;
         } catch (e) {
-          if (movedSigDst) setHidden(r, '_sigFile', movedSigDst);
-          this.log(`ALARM rule store: failed to supersede ${r._file} (${e.code || e.message}); kept active`);
+          rollbackMoves(fileMoves);
+          setHidden(r, '_sigFile', origSigFile);
+          if (sigEntries.length) r._journalBroken = true;
+          this.log(`ALARM rule store: failed to supersede ${r._file} (${e.code || e.message}); rolled back and kept active`);
           failed++;
-          continue;
-        }
-        for (const x of entries) {
-          if (x === `${f}.resume` || x === `${f}.resume2` || x === `${f}.media-omit`) {
-            try { moveExclusive(path.join(d, x), supDir, x); } catch (e) {
-              this.log(`ALARM rule store: failed to move sidecar ${path.join(d, x)} into superseded (${e.code || e.message})`);
-            }
-          }
         }
       }
       if (moved.size) this.cache.set(k, list.filter((r) => !moved.has(r)));
     }
-    return { retired, failed };
+    return { retired, failed, movedRecords };
+  }
+  // Restore rules retired by `supersedeRules` back to their exact original paths and active cache (used when recovery
+  // activation fails after partial or complete retirement).
+  restoreSuperseded(movedRecords) {
+    if (!Array.isArray(movedRecords) || !movedRecords.length) return { restored: 0, failed: 0 };
+    let restored = 0, failed = 0;
+    for (let i = movedRecords.length - 1; i >= 0; i--) {
+      const { key, rule, origSigFile, fileMoves } = movedRecords[i];
+      let ok = true;
+      for (let j = fileMoves.length - 1; j >= 0; j--) {
+        const { src, dst } = fileMoves[j];
+        try { fs.renameSync(dst, src); } catch (e) {
+          ok = false;
+          this.log(`ALARM rule store: failed to restore ${dst} -> ${src} (${e.code || e.message})`);
+        }
+      }
+      if (ok) {
+        setHidden(rule, '_sigFile', origSigFile);
+        const list = this.cache.get(key);
+        if (Array.isArray(list) && !list.includes(rule)) this.cache.set(key, [...list, rule]);
+        restored++;
+      } else {
+        failed++;
+      }
+    }
+    return { restored, failed };
   }
   // Read-only lookup of a superseded rule by id (never added to active cache or matching). Used only for reference
   // bookkeeping so a borrower whose parent retired a shared rule keeps its stack-drop guard intact.
@@ -2563,15 +2700,32 @@ export class Trigger {
     const isGeminiSess = typeof session === 'string' && /^gemini-/i.test(session);
     const legacyMsgs = isGeminiSess ? legacyGeminiMessages(messages) : null;
     for (const { rule: anc, key } of ancestors) {
-      const candMsgs = isGeminiSess && !anc.geminiCanon ? legacyMsgs : messages;
-      if (!candMsgs || candMsgs.length <= anc.prefixLen) continue;
-      let ambig = false;
-      const hit = matchRule(candMsgs, [anc], { exactMedia: isAnon, align: !isAnon, onAmbiguous: () => { ambig = true; } });
-      if (ambig || !hit) continue;
+      // Try ordinary canonical messages first (covers Claude, Gemini v2, and direct Gemini legacy rules), then fall
+      // back to CCPA legacy unwrapper messages for legacy CCPA rules when available.
+      const views = [messages];
+      if (isGeminiSess && !anc.geminiCanon && legacyMsgs) views.push(legacyMsgs);
+      let hit = null;
+      for (const candMsgs of views) {
+        if (!candMsgs || candMsgs.length <= anc.prefixLen) continue;
+        let ambig = false;
+        const m = matchRule(candMsgs, [anc], { exactMedia: isAnon, align: !isAnon, onAmbiguous: () => { ambig = true; } });
+        if (!ambig && m) { hit = m; break; }
+      }
+      if (!hit) continue;
       const hydrated = this.store.hydrate(hit, key);
       if (hydrated) return hydrated;
     }
     return null;
+  }
+
+  // Whether this Claude session has a completed graft recorded in graft-done.json (belt-and-suspenders guard for
+  // stacks whose `grafted="1"` block markers were merged away before `hasGraftedHistory` existed).
+  hasRecordedGraft(session) {
+    if (!this.store?.dir || typeof session !== 'string' || /^gemini-/i.test(session)) return false;
+    const sid = session.replace(/-[0-9a-f]{10}$/, '');
+    if (sid === session || sid === 'default') return false;
+    const done = this.graftDone ?? this.readGraftDone();
+    return done?.[sid]?.status === 'grafted';
   }
 
   // Owned rules strictly in `ref`'s `made.from` lineage (ref itself, ancestors, or unanswered descendants — never
@@ -2830,13 +2984,18 @@ export class Trigger {
   // (a resumed huge session, a lost store, a retained tail that outgrew the cap). Returns the last new rule or null.
   // `deadline` (performance.now() time, optional): a hold already under way for this request (an idle wake) shares its
   // budget, so an expired hold does not start another full wait.
-  async ensureUnder(session, body, estimate = (rule) => this.forwardedEstimate(body.messages, rule) + overheadEstimate(body), deadline = performance.now() + this.blockingMs, { requestSeq = null } = {}) {
+  async ensureUnder(session, body, estimate = (rule) => this.forwardedEstimate(body.messages, rule) + overheadEstimate(body), deadline = performance.now() + this.blockingMs, { requestSeq = null, observeGen = null, observed = false } = {}) {
     if (!this.compact) return null;
+    // Immutable per-call request sequence. Standalone callers (observed=false) run observeMatch BEFORE the size early
+    // return so matches, rewinds, and ambiguities always update the consecutive miss streak cleanly.
+    const reqSeq = Number.isInteger(requestSeq) && requestSeq > 0 ? requestSeq : ++this._reqSeq;
+    let gen = Number.isInteger(observeGen) ? observeGen : null;
+    if (!observed && Array.isArray(body?.messages)) {
+      this.observeMatch(session, body.messages, this.store.matchAnyDetailed(body.messages, session), { requestSeq: reqSeq });
+      gen = this.st(session).refGen;
+    }
     const size = () => estimate(this.store.matchAny(body.messages, session)?.rule || null) * this.st(session).scale;
     if (size() <= this.hardCap) return null;
-    // Immutable per-call request sequence so concurrent non-main requests or retries inside this blocking hold never
-    // double-count a single request.
-    const reqSeq = Number.isInteger(requestSeq) && requestSeq > 0 ? requestSeq : ++this._reqSeq;
     const work = this.locked(session, async () => {
       let last = null;
       let prevRaw = Infinity;
@@ -2852,7 +3011,7 @@ export class Trigger {
         }
         prevRaw = raw;
         this.log(`[compact] ${session}: blocking compaction, forwarded estimate over hard cap ${this.hardCap}`);
-        const r = await this.run(session, body, total, true, deadline, { allowStackRecovery: true, requestSeq: reqSeq });
+        const r = await this.run(session, body, total, true, deadline, { allowStackRecovery: true, requestSeq: reqSeq, observeGen: i === 0 ? gen : null, observed: true });
         if (!r) break;
         last = r;
       }
@@ -3011,14 +3170,14 @@ export class Trigger {
     return { held, outcome: r.outcome };
   }
 
-  async run(session, body, total, blocking = false, deadline = Infinity, { allowStackRecovery = false, requestSeq = null } = {}) {
+  async run(session, body, total, blocking = false, deadline = Infinity, { allowStackRecovery = false, requestSeq = null, observeGen = null, observed = false } = {}) {
     // a graft claimed by this compaction is released however it ends (published or not, it stays pending unless marked)
     const claim = { sid: null };
-    try { return await this.runOnce(session, body, total, blocking, deadline, claim, { allowStackRecovery, requestSeq }); }
+    try { return await this.runOnce(session, body, total, blocking, deadline, claim, { allowStackRecovery, requestSeq, observeGen, observed }); }
     finally { if (claim.sid) this.grafting.delete(claim.sid); }
   }
 
-  async runOnce(session, body, total, blocking, deadline, claim, { allowStackRecovery = false, requestSeq = null } = {}) {
+  async runOnce(session, body, total, blocking, deadline, claim, { allowStackRecovery = false, requestSeq = null, observeGen = null, observed = false } = {}) {
     const M = body.messages;
     const matchRes = this.store.matchAnyDetailed(M, session);
     if (matchRes.ambiguous) {
@@ -3054,16 +3213,13 @@ export class Trigger {
         }
       }
     }
-    // Standalone callers (direct ensureUnder without observeMatch): reset miss streak on carrying match or rewind.
-    if (ref && (carriesStack(prev, ref, byId) || !holdsHistoryOfCompat(M, ref)) && stNow.refMisses > 0) {
-      stNow.refMisses = 0;
-      stNow.refGen++;
-    }
     let stackRecovery = false;
     let recoveryGen = 0;
     const refOwned = !isAnon && this.isOwnedRule(session, ref, legacyKey);
     if (ref && !carriesStack(prev, ref, byId) && holdsHistoryOfCompat(M, ref)) {
-      if (allowStackRecovery) {
+      // Reject stale queued recovery if an intervening heal, ambiguity, or applied change occurred before lock acquisition.
+      const staleQueued = allowStackRecovery && Number.isInteger(observeGen) && stNow.refGen !== observeGen;
+      if (allowStackRecovery && !observed && !staleQueued) {
         if (stNow.refMissFor !== refId) {
           stNow.refGen++;
           stNow.refMisses = 0; stNow.refMissFor = refId; stNow.refMissReqSeq = null; stNow.lastMissSeq = 0;
@@ -3076,7 +3232,7 @@ export class Trigger {
           stNow.lastMissAt = Date.now();
         }
       }
-      if (allowStackRecovery && stNow.refMisses >= this.stackRecoveryMisses) {
+      if (allowStackRecovery && !staleQueued && stNow.refMissFor === refId && stNow.refMisses >= this.stackRecoveryMisses) {
         if (!canRebuildHistoryOf(M, ref)) {
           this.log(`ALARM [compact] ${session}: not compacting: hard-cap stack recovery refused because full uncompacted history of stack (prefixLen=${ref.prefixLen} hash=${ref.prefixHash.slice(0, 12)}) cannot be positively verified; ${historyDiff(M, ref)}`);
           stNow.nextTryAt = Date.now() + this.retryMs;
@@ -3084,7 +3240,9 @@ export class Trigger {
         }
         // Select recovery predecessor strictly from verified exact `made.from` ancestors (never tolerantMatch or unrelated forks).
         const recoveryPrev = this.selectRecoveryPredecessor(session, M, ref, { isAnon, legacyKey });
-        if (ref.blocks?.some(isGrafted) && !recoveryPrev?.blocks?.some(isGrafted)) {
+        const refHasGrafted = Boolean(ref.hasGraftedHistory || ref.blocks?.some(isGrafted) || this.hasRecordedGraft(session));
+        const prevHasGrafted = Boolean(recoveryPrev?.hasGraftedHistory || recoveryPrev?.blocks?.some(isGrafted));
+        if (refHasGrafted && !prevHasGrafted) {
           this.log(`ALARM [compact] ${session}: not compacting: hard-cap stack recovery refused because rebuilding from ${recoveryPrev ? `prefixLen=${recoveryPrev.prefixLen}` : 'turn 0'} would drop grafted history absent from the request`);
           stNow.nextTryAt = Date.now() + this.retryMs;
           return null;
@@ -3402,6 +3560,7 @@ export class Trigger {
       ...(pinned.length ? { pinned } : {}),
       ...(skills.length ? { skills } : {}),
       ...(trustedHub ? { hubName: trustedHub } : {}),
+      ...(graft || prev?.hasGraftedHistory || prev?.blocks?.some(isGrafted) || blocks.some(isGrafted) ? { hasGraftedHistory: true } : {}),
       ...(body?.[GEMINI_PROTOCOL] ? { geminiCanon: 2 } : {}),
       made: { at, atTokens: total, messages: M.length, base: c.base, ...(prev ? { from: ruleId(prev) } : {}), ...(stackRecovery ? { recoveredFrom: ruleId(ref) } : {}), spanTokensEst: c.spanTokens, boundary: c.boundary, ms: Date.now() - t0 },
     };
@@ -3437,6 +3596,7 @@ export class Trigger {
       ({ blocks, ageOut } = preGraft);
       await shape();
       Object.assign(rule, { summary: full, header: headerNow(), blocks });
+      if (!prev?.hasGraftedHistory && !prev?.blocks?.some(isGrafted) && !blocks.some(isGrafted)) delete rule.hasGraftedHistory;
       // the skills the graft brought go with it (unless the stack has them too), and the replayed files are captured
       // again for the skills that stay: a file of theirs may have been skipped as a copy of, or for room taken by, the
       // graft's
@@ -3472,9 +3632,13 @@ export class Trigger {
     const state = this.st(session);
     // the stack to carry may have moved on while the summariser ran (an answer under a newer rule came in): checked again
     const refNow = state.applied ? this.ruleById(session, state.applied, { hydrate: false, includeSuperseded: true }) : null;
-    if (refNow && refNow !== ref && !carriesStack(prev, refNow, (id) => this.ruleById(session, id, { hydrate: false, includeSuperseded: true })) && holdsHistoryOfCompat(M, refNow)) {
+    if (refNow && ruleId(refNow) !== refId && !carriesStack(prev, refNow, (id) => this.ruleById(session, id, { hydrate: false, includeSuperseded: true })) && holdsHistoryOfCompat(M, refNow)) {
       this.log(`ALARM [compact] ${session}: not publishing: the stack this conversation was forwarded under moved on during the compaction (prefixLen=${refNow.prefixLen} hash=${refNow.prefixHash.slice(0, 12)}) and this rule would drop it`);
       state.nextTryAt = Date.now() + this.retryMs;
+      return null;
+    }
+    if (state.latestPrefix && !matchesPrefixDigests(M, c.cut, state.latestPrefix)) {
+      this.log(`[compact] ${session}: prefix superseded during compaction prefixLen=${rule.prefixLen} hash=${rule.prefixHash.slice(0, 12)}`);
       return null;
     }
     let recoveryByKey = null;
@@ -3494,15 +3658,11 @@ export class Trigger {
         recoveryByKey = this.uncarriedStackByKey(session, ref, prev, ruleId(rule), extraKeys);
         const pre = this.store.preflightSupersede(recoveryByKey);
         if (!pre.ok) {
-          this.log(`ALARM [compact] ${session}: not publishing hard-cap stack recovery: retirement preflight failed (${pre.error}); disk untouched`);
+          this.log(`ALARM [compact] ${session}: not publishing hard-cap stack recovery: retirement preflight failed (${pre.error}); rule not saved`);
           state.nextTryAt = Date.now() + this.retryMs;
           return null;
         }
       }
-    }
-    if (state.latestPrefix && !matchesPrefixDigests(M, c.cut, state.latestPrefix)) {
-      this.log(`[compact] ${session}: prefix superseded during compaction prefixLen=${rule.prefixLen} hash=${rule.prefixHash.slice(0, 12)}`);
-      return null;
     }
     // the list with every item, still within the size the rule may have
     const keepAgedChecked = (why) => { keepAged(why); refuseGrowth(); };
@@ -3554,22 +3714,24 @@ export class Trigger {
     }
     if (stackRecovery) {
       const pubId = ruleId(published);
-      let retired = 0, failed = 0;
+      // Do not retire the prior stack in favor of an unrelated pre-existing rule that shares the same prefix identity.
+      if (published !== rule && published.made?.recoveredFrom !== refId) {
+        this.log(`ALARM [compact] ${session}: not activating hard-cap stack recovery: an unrelated rule already exists at prefixLen=${published.prefixLen} hash=${published.prefixHash.slice(0, 12)}; keeping prior stack`);
+        state.nextTryAt = Date.now() + this.retryMs;
+        return null;
+      }
+      let retired = 0, failed = 0, movedRecords = [];
       if (!isAnon && recoveryByKey?.size) {
-        ({ retired, failed } = this.store.supersedeRules(recoveryByKey));
+        ({ retired, failed, movedRecords } = this.store.supersedeRules(recoveryByKey));
       }
       const postMatch = this.store.matchAnyDetailed(M, session);
       const usable = failed === 0 && !postMatch.ambiguous && ruleIdOf(postMatch.hit?.rule) === pubId;
       if (!usable) {
-        this.log(`ALARM [compact] ${session}: hard-cap stack recovery could not activate cleanly (failed=${failed}, ambiguous=${postMatch.ambiguous}, matched=${postMatch.hit?.rule ? ruleId(postMatch.hit.rule).slice(0, 12) : 'none'}); keeping prior applied state`);
+        this.log(`ALARM [compact] ${session}: hard-cap stack recovery could not activate cleanly (failed=${failed}, ambiguous=${postMatch.ambiguous}, matched=${postMatch.hit?.rule ? ruleId(postMatch.hit.rule).slice(0, 12) : 'none'}); restoring prior active stack`);
         if (published === rule && !isAnon) {
-          const rb = this.store.supersedeRules(new Map([[session, new Set([pubId])]]));
-          if (rb.failed > 0 || rb.retired === 0) {
-            try { fs.rmSync(published._file, { force: true }); } catch {}
-            const curList = this.store.cache.get(session);
-            if (Array.isArray(curList)) this.store.cache.set(session, curList.filter((r) => r !== published));
-          }
+          this.store.supersedeRules(new Map([[session, new Set([pubId])]]));
         }
+        if (movedRecords.length) this.store.restoreSuperseded(movedRecords);
         state.nextTryAt = Date.now() + this.retryMs;
         return null;
       }
@@ -3585,6 +3747,7 @@ export class Trigger {
       const u = state.usageSample;
       const usage = this.idleMinTokens > 0 && u && (u.appliedHash === null || typeof u.appliedHash === 'string') ? u : null;
       this.saveCalibration(session, { scale: state.scale, applied: state.applied, usage });
+      if (this.calibFailed) this.log(`ALARM [compact] ${session}: hard-cap stack recovery published but calibration write failed; will retry on next answer/flush`);
       this.log(`[compact] ${session}: hard-cap stack recovery published prefixLen=${published.prefixLen} hash=${published.prefixHash.slice(0, 12)} (recovered from prefixLen=${ref.prefixLen} hash=${ref.prefixHash.slice(0, 12)}; retired ${retired} rule(s))`);
     }
     if (published !== rule) { this.log(`[compact] ${session}: an identical rule already exists; keeping it`); return published; }

@@ -431,9 +431,8 @@ test('recovery aborts without retiring ref if ref matches again during compactio
   t.compact = async (a) => { await gate; return origCompact(a); };
   const pending = t.ensureUnder(key, b2);
   await sleep(20);
-  // Another request matches r1 cleanly while recovery is in flight -> resets refMisses to 0!
-  t.onRequest(key, b1, false);
-  t.observeMatch(key, b1.messages, store.matchAnyDetailed(b1.messages, key), { requestSeq: t.st(key).lastReqSeq });
+  // Another request matches r1 cleanly while recovery is in flight -> resets refMisses to 0 and bumps refGen!
+  t.observeMatch(key, b1.messages, store.matchAnyDetailed(b1.messages, key), { requestSeq: ++t._reqSeq });
   assert.equal(t.st(key).refMisses, 0);
   release();
   assert.equal(await pending, null);
@@ -541,7 +540,10 @@ test('proxy e2e: 1st hard-cap miss stays blocked; 2nd consecutive miss recovers,
   assert.ok(activeJson.length >= 1 && supJson.length >= 1);
   assert.ok(supJson.every((f) => !activeJson.includes(f)), 'superseded rules are no longer active');
   const calib = JSON.parse(fs.readFileSync(path.join(storeDir, CALIBRATION_FILE), 'utf8'));
-  assert.ok(typeof calib[key]?.applied === 'string' && calib[key].applied.length === 64, 'calibration updated on disk');
+  const freshE2eStore = new RuleStore(storeDir, () => {});
+  const appliedActive = freshE2eStore.rules(key).find((r) => r.prefixHash.startsWith(h2));
+  assert.ok(appliedActive, 'active rule matching applied hash h2 exists on disk');
+  assert.equal(calib[key]?.applied, ruleIdOf(appliedActive), 'calibration.json names exact active recovered rule ID');
 });
 
 test('unrelated fork rules stay untouched, direct ensureUnder enforces miss threshold, and late onUsage cannot reset refMisses', async () => {
@@ -553,38 +555,48 @@ test('unrelated fork rules stay untouched, direct ensureUnder enforces miss thre
   const r1Seq = ++t._reqSeq;
   const tBefore = Date.now() - 10_000;
   t.onUsage(key, { input_tokens: 4000 }, b1, 4000, ruleIdOf(r1), { requestAt: tBefore, requestSeq: r1Seq });
+  // Advance to a 2-round stack r1 -> r1b so r1b.compactedAt has length 2 while unrelated rule has strictly shorter [t0] (R2-L1 / M6!).
+  const b1b = claudeConv(26);
+  const r1b = await t.run(key, b1b, 5e5, true);
+  const r1bSeq = ++t._reqSeq;
+  t.onUsage(key, { input_tokens: 4200 }, b1b, 4200, ruleIdOf(r1b), { requestAt: tBefore + 500, requestSeq: r1bSeq });
+  assert.equal(r1b.compactedAt.length, 2);
 
-  // Place an unrelated non-lineage rule (EVEN WITH IDENTICAL compactedAt timestamp — M6!) in the same session dir.
+  // Place an unrelated non-lineage rule whose compactedAt is a STRICT PREFIX of r1b.compactedAt (would fool old timestamp heuristic!).
   const unrelated = {
-    keepHead: r1.keepHead,
+    keepHead: r1b.keepHead,
     prefixLen: r1.prefixLen - 2,
     prefixCanon: RESUME2_CANON,
     prefixHash: sha('unrelated-branch-prefix'),
     media: [],
     summary: 'unrelated branch summary',
-    compactedAt: [...r1.compactedAt],
-    made: { at: r1.made.at },
+    compactedAt: [r1b.compactedAt[0]],
+    made: { at: r1b.compactedAt[0] },
   };
   const unrelatedFile = path.join(dir, 'store', key, `${String(unrelated.prefixLen).padStart(6, '0')}-${sha('unrelated').slice(0, 16)}.json`);
   fs.writeFileSync(unrelatedFile, JSON.stringify(unrelated));
   store.cache.delete(key);
-  assert.equal(store.rules(key).length, 2);
+  assert.equal(store.rules(key).length, 3);
 
   // Direct ensureUnder without calling onRequest/observeMatch: 1st call stays blocked, increments refMisses to 1.
-  const b2 = claudeConv(35, { editAt: r1.keepHead + 3, editText: 'direct hard-cap edit' });
+  const b2 = claudeConv(40, { editAt: r1.keepHead + 3, editText: 'direct hard-cap edit' });
   assert.equal(await t.ensureUnder(key, b2), null);
   assert.equal(t.st(key).refMisses, 1);
 
-  // Same-millisecond late onUsage under r1 with an older requestSeq MUST NOT reset refMisses (M1)!
-  t.onUsage(key, { input_tokens: 4100 }, b1, 4100, ruleIdOf(r1), { requestAt: Date.now(), requestSeq: r1Seq });
+  // Same-millisecond late onUsage under r1b with an older requestSeq MUST NOT reset refMisses (M1)!
+  t.onUsage(key, { input_tokens: 4300 }, b1b, 4300, ruleIdOf(r1b), { requestAt: Date.now(), requestSeq: r1bSeq });
   assert.equal(t.st(key).refMisses, 1, 'older requestSeq response must not clear newer miss even in same ms');
 
-  // 2nd direct ensureUnder call hits threshold and recovers, retiring r1 while leaving the unrelated rule untouched!
+  // Late background compaction under matching b1b MUST NOT clear newer refMisses either (R2-M1)!
+  await t.run(key, b1b, 5e5, false);
+  assert.equal(t.st(key).refMisses, 1, 'late background compaction must not reset newer miss streak');
+
+  // 2nd direct ensureUnder call hits threshold and recovers, retiring r1 + r1b while leaving the unrelated rule untouched!
   const r2 = await t.ensureUnder(key, b2);
   assert.ok(r2, logs.join('\n'));
-  assert.equal(r2.made.recoveredFrom, ruleIdOf(r1));
-  assert.ok(fs.existsSync(unrelatedFile), 'unrelated non-lineage rule (even with same timestamp) MUST NOT be superseded');
-  assert.ok(fs.existsSync(path.join(dir, 'store', key, 'superseded', path.basename(r1._file))), 'r1 moved to superseded/');
+  assert.equal(r2.made.recoveredFrom, ruleIdOf(r1b));
+  assert.ok(fs.existsSync(unrelatedFile), 'unrelated non-lineage rule (even with strict prefix compactedAt) MUST NOT be superseded');
+  assert.ok(fs.existsSync(path.join(dir, 'store', key, 'superseded', path.basename(r1b._file))), 'r1b moved to superseded/');
 });
 
 test('H1/H2/H3/H4: real Claude ambiguity blocks recovery; tolerantMatch skipped; digest-free/truncated/grafted refuse; anonymous imports no metadata', async () => {
@@ -731,20 +743,22 @@ test('H5/H6/H7/M2/M5: queued non-main request cannot double-count; refGen blocks
   // Intervening non-main request increments lastReqSeq without observeMatch!
   h5.t.onRequest(key, bMut, false);
   assert.equal(h5.t.st(key).lastReqSeq, reqSeqA + 1);
-  // Request A runs ensureUnder with its captured immutable reqSeqA -> MUST still see 1 miss and block!
-  assert.equal(await h5.t.ensureUnder(key, bMut, undefined, undefined, { requestSeq: reqSeqA }), null);
+  // Request A runs ensureUnder with its captured immutable reqSeqA + observeGenA -> MUST still see 1 miss and block!
+  const observeGenA = h5.t.st(key).refGen;
+  assert.equal(await h5.t.ensureUnder(key, bMut, undefined, undefined, { requestSeq: reqSeqA, observeGen: observeGenA, observed: true }), null);
   assert.equal(h5.t.st(key).refMisses, 1, 'immutable requestSeq prevented double-counting');
 
   // H6: Intervening heal + 2 renewed misses during in-flight compaction aborts publication via refGen!
   h5.t.onRequest(key, bMut, false);
   const reqSeqB = h5.t.st(key).lastReqSeq;
   h5.t.observeMatch(key, bMut.messages, h5.store.matchAnyDetailed(bMut.messages, key), { requestSeq: reqSeqB });
+  const observeGenB = h5.t.st(key).refGen;
   assert.equal(h5.t.st(key).refMisses, 2);
   let release;
   const gate = new Promise((r) => { release = r; });
   const origCompact = h5.t.compact;
   h5.t.compact = async (a) => { await gate; return origCompact(a); };
-  const inflight = h5.t.ensureUnder(key, bMut, undefined, undefined, { requestSeq: reqSeqB });
+  const inflight = h5.t.ensureUnder(key, bMut, undefined, undefined, { requestSeq: reqSeqB, observeGen: observeGenB, observed: true });
   await sleep(20);
   // Intervening match heals (bumps refGen!), then 2 new misses bring refMisses back to 2!
   h5.t.onRequest(key, b1, false);
@@ -759,17 +773,21 @@ test('H5/H6/H7/M2/M5: queued non-main request cannot double-count; refGen blocks
   assert.equal(h5.store.rules(key).length, 1);
   h5.t.compact = origCompact;
 
-  // H7: Non-directory file blocking `<dir>/superseded` triggers preflight abort before writing anything!
+  // H7: Non-directory file blocking `<dir>/superseded` triggers preflight abort before writing archive, rule, or calibration!
   const supBlocker = path.join(dir5, 'store', key, 'superseded');
   fs.writeFileSync(supBlocker, 'not a directory');
   const beforeFiles = fs.readdirSync(path.join(dir5, 'store', key)).sort();
+  const beforeArchives = fs.readdirSync(path.join(dir5, 'archive', key)).sort();
+  const beforeCalib = fs.readFileSync(path.join(dir5, 'store', CALIBRATION_FILE), 'utf8');
   h5.logs.length = 0;
   assert.equal(await h5.t.ensureUnder(key, bMut), null);
   assert.ok(h5.logs.some((l) => l.includes('retirement preflight failed')));
-  assert.deepEqual(fs.readdirSync(path.join(dir5, 'store', key)).sort(), beforeFiles, 'disk untouched on preflight failure');
+  assert.deepEqual(fs.readdirSync(path.join(dir5, 'store', key)).sort(), beforeFiles, 'store dir untouched on preflight failure');
+  assert.deepEqual(fs.readdirSync(path.join(dir5, 'archive', key)).sort(), beforeArchives, 'archive dir untouched on preflight failure');
+  assert.equal(fs.readFileSync(path.join(dir5, 'store', CALIBRATION_FILE), 'utf8'), beforeCalib, 'calibration untouched on preflight failure');
   fs.rmSync(supBlocker);
 
-  // M2 + M5: In-flight addSig on superseded rule writes to superseded/*.sigs AND borrower B still resolves parent ref!
+  // M2 + M5 + R2-H2: In-flight addSig on superseded rule writes to superseded/*.sigs AND borrower B keeps guard AND can later recover!
   const bFork = claudeConv(22, { sid: FORK_SID });
   const forkKey = sessionKey(bFork);
   assert.equal(ruleIdOf(h5.store.matchAny(bFork.messages, forkKey)?.rule), ruleIdOf(r1));
@@ -783,9 +801,213 @@ test('H5/H6/H7/M2/M5: queued non-main request cannot double-count; refGen blocks
   assert.equal(fs.readdirSync(path.join(dir5, 'store', key)).filter((f) => f.endsWith('.sigs')).length, 0, 'no orphan .sigs in active dir');
   const freshStore = new RuleStore(path.join(dir5, 'store'), () => {});
   assert.ok(freshStore.summaryThinkingKeys(key).has(lateSig), 'late in-flight signature landed in superseded/ and is discovered');
-  // Borrower B still resolves r1 via includeSuperseded so its background/idle-wake stack guard stays active!
-  const bForkMut = claudeConv(30, { sid: FORK_SID, editAt: r1.keepHead + 3, editText: 'fork mut' });
+  // Borrower B still resolves r1 via includeSuperseded so its background/idle-wake stack guard stays active...
+  const bForkMut = claudeConv(35, { sid: FORK_SID, editAt: r1.keepHead + 3, editText: 'fork mut' });
   h5.logs.length = 0;
   assert.equal(await h5.t.run(forkKey, bForkMut, 5e5, false), null, 'borrower still protected by stack-drop guard after parent retired r1');
   assert.ok(h5.logs.some((l) => l.startsWith('ALARM [compact]') && l.includes('not compacting:')));
+  // ...AND borrower B can successfully complete hard-cap recovery after 2 misses (R2-H2) and survive restart!
+  assert.equal(await h5.t.ensureUnder(forkKey, bForkMut), null);
+  const rForkRec = await h5.t.ensureUnder(forkKey, bForkMut);
+  assert.ok(rForkRec, h5.logs.join('\n'));
+  assert.equal(rForkRec.made.recoveredFrom, ruleIdOf(r1));
+  assert.equal(h5.t.st(forkKey).applied, ruleIdOf(rForkRec));
+  const h5Reload = makeHarness(dir5, { hardCap: 9000 });
+  assert.equal(h5Reload.t.st(forkKey).applied, ruleIdOf(rForkRec));
+  assert.equal(ruleIdOf(h5Reload.store.matchAny(bForkMut.messages, forkKey)?.rule), ruleIdOf(rForkRec));
+});
+
+test('R2-H1/H3/H4/H5/H6 & R2-M2/M5/M6: failed activation restores A; queued miss->heal->miss rejected; Gemini tail eviction heals; merged graft refused; unrelated publish rejected; aligned Claude & direct Gemini ancestor & crash reconciliation work', async () => {
+  // R2-H1: Post-publish ambiguity against an unrelated unbackfilled Gemini fork restores prior active rule A cleanly!
+  const dir1 = tmp();
+  const h1 = makeHarness(dir1, { hardCap: 25000 });
+  const rawA = geminiRaw(34);
+  const gA = geminiBody(rawA);
+  const rA = await h1.t.run(gA.key, gA.body, 5e5, true);
+  h1.t.onUsage(gA.key, { input_tokens: 5000 }, gA.body, 5000, ruleIdOf(rA));
+  // Strip mediaOmit from rA (pre-fix) and plant an unrelated unbackfilled media-bearing superset fork B in the same dir.
+  const rADisk = JSON.parse(fs.readFileSync(rA._file, 'utf8'));
+  delete rADisk.mediaOmit;
+  fs.writeFileSync(rA._file, JSON.stringify(rADisk));
+  const forkB = {
+    ...rADisk,
+    prefixHash: sha('unrelated-unbackfilled-gemini-fork'),
+    compactedAt: ['2026-09-01T00:00:00.000Z'],
+    made: { at: '2026-09-01T00:00:00.000Z' },
+  };
+  const forkBFile = path.join(dir1, 'store', gA.key, `${String(forkB.prefixLen).padStart(6, '0')}-${sha('forkB').slice(0, 16)}.json`);
+  fs.writeFileSync(forkBFile, JSON.stringify(forkB));
+  h1.store.cache.delete(gA.key);
+  const gEv = geminiBody(geminiRaw(45, { evicted: new Set([0, 1, 2, 3]) }));
+  assert.equal(await h1.t.ensureUnder(gA.key, gEv.body), null);
+  h1.logs.length = 0;
+  assert.equal(await h1.t.ensureUnder(gA.key, gEv.body), null, 'post-publish ambiguity against unrelated fork B aborts activation');
+  assert.ok(h1.logs.some((l) => l.includes('restoring prior active stack')));
+  assert.ok(fs.existsSync(rA._file), 'prior applied rule A restored active on disk');
+  assert.ok(fs.existsSync(forkBFile), 'unrelated fork B untouched');
+  assert.equal(h1.t.st(gA.key).applied, ruleIdOf(rA), 'applied state stays on A');
+  assert.ok(h1.store.rules(gA.key).some((r) => ruleIdOf(r) === ruleIdOf(rA)), 'A restored in active cache');
+
+  // R2-H3: Queued miss A -> intervening heal B -> single renewed miss C -> stale queued A rejected by observeGen!
+  const dir3 = tmp();
+  const h3 = makeHarness(dir3, { hardCap: 9000 });
+  const c1 = claudeConv(20);
+  const k3 = sessionKey(c1);
+  const r3 = await h3.t.run(k3, c1, 5e5, true);
+  h3.t.onUsage(k3, { input_tokens: 4000 }, c1, 4000, ruleIdOf(r3));
+  const cMut = claudeConv(35, { editAt: r3.keepHead + 3, editText: 'queued miss' });
+  // Hold lock to simulate request A queued behind an active operation.
+  let unlock;
+  const blocker = new Promise((r) => { unlock = r; });
+  h3.t.locked(k3, () => blocker);
+  h3.t.onRequest(k3, cMut, false);
+  const seqA = h3.t.st(k3).lastReqSeq;
+  h3.t.observeMatch(k3, cMut.messages, h3.store.matchAnyDetailed(cMut.messages, k3), { requestSeq: seqA });
+  const genA = h3.t.st(k3).refGen;
+  assert.equal(h3.t.st(k3).refMisses, 1);
+  const queuedA = h3.t.ensureUnder(k3, cMut, undefined, undefined, { requestSeq: seqA, observeGen: genA, observed: true });
+  // Intervening request B heals (resets misses -> 0, bumps refGen!), then request C misses once (misses -> 1).
+  h3.t.onRequest(k3, c1, false);
+  h3.t.observeMatch(k3, c1.messages, h3.store.matchAnyDetailed(c1.messages, k3), { requestSeq: h3.t.st(k3).lastReqSeq });
+  assert.equal(h3.t.st(k3).refMisses, 0);
+  h3.t.onRequest(k3, cMut, false);
+  h3.t.observeMatch(k3, cMut.messages, h3.store.matchAnyDetailed(cMut.messages, k3), { requestSeq: h3.t.st(k3).lastReqSeq });
+  assert.equal(h3.t.st(k3).refMisses, 1);
+  unlock();
+  assert.equal(await queuedA, null, 'stale queued A rejected after intervening heal + single renewed miss');
+  assert.equal(h3.t.st(k3).refMisses, 1, 'queued A did not recount and authorize recovery');
+  assert.equal(h3.store.rules(k3).length, 1);
+
+  // R2-H4: Pre-fix Gemini rule with image evicted inside the LAST 3 prefix messages is NOT misclassified as a rewind and heals cleanly!
+  const dir4 = tmp();
+  const h4 = makeHarness(dir4, { hardCap: 25000 });
+  // Put an image on turn 15 (which lands right near r4.prefixLen!) by building a custom raw with image at turn 14.
+  const rawTail = geminiRaw(34);
+  const targetTurn = 14;
+  const targetContentIdx = 3 + targetTurn * 2 + 1;
+  rawTail.request.contents[targetContentIdx].parts[0].functionResponse.parts = [
+    { inlineData: { mimeType: 'image/png', data: Buffer.from(`tail-img-${'T'.repeat(200)}`).toString('base64') } },
+  ];
+  const gTail1 = geminiBody(rawTail);
+  const rTail1 = await h4.t.run(gTail1.key, gTail1.body, 5e5, true);
+  h4.t.onUsage(gTail1.key, { input_tokens: 5000 }, gTail1.body, 5000, ruleIdOf(rTail1));
+  // Strip mediaOmit from rTail1 to simulate pre-fix rule.
+  const rtDisk = JSON.parse(fs.readFileSync(rTail1._file, 'utf8'));
+  delete rtDisk.mediaOmit;
+  fs.writeFileSync(rTail1._file, JSON.stringify(rtDisk));
+  h4.store.cache.delete(gTail1.key);
+  // Evict the image sitting right inside the last 3 messages of rTail1's prefix (find which turn is at prefixLen - 1).
+  const tailMsgIdx = rTail1.prefixLen - 1;
+  const rawTailEv = geminiRaw(45);
+  // Put the exact same image in rawTail1 at tailMsgIdx and evict it in rawTailEv!
+  const dir4b = tmp();
+  const h4b = makeHarness(dir4b, { hardCap: 25000 });
+  const rawT1 = geminiRaw(34, { evicted: new Set([0, 1, 2, 3, 4, 5]) });
+  const rProbe = await h4b.t.run(geminiBody(rawT1).key, geminiBody(rawT1).body, 5e5, true);
+  const pLen = rProbe.prefixLen;
+  // Clean dir4b and place an image at the exact user message right at pLen - 1 (inside last 3 prefix messages!).
+  const dir4c = tmp();
+  const h4c = makeHarness(dir4c, { hardCap: 25000 });
+  const rawPre = geminiRaw(34, { evicted: new Set([0, 1, 2, 3, 4, 5]) });
+  const imgUserPos = pLen - 1;
+  assert.equal(rawPre.request.contents[imgUserPos].role, 'user');
+  rawPre.request.contents[imgUserPos].parts[0].functionResponse.parts = [
+    { inlineData: { mimeType: 'image/png', data: Buffer.from(`tail-evict-${'Z'.repeat(200)}`).toString('base64') } },
+  ];
+  const gPre = geminiBody(rawPre);
+  const rPre = await h4c.t.run(gPre.key, gPre.body, 5e5, true);
+  assert.ok(rPre.prefixLen >= imgUserPos + 1 && rPre.prefixLen <= imgUserPos + 3, `image at ${imgUserPos} is inside last 3 messages of prefixLen=${rPre.prefixLen}`);
+  h4c.t.onUsage(gPre.key, { input_tokens: 5000 }, gPre.body, 5000, ruleIdOf(rPre));
+  const preDisk = JSON.parse(fs.readFileSync(rPre._file, 'utf8'));
+  delete preDisk.mediaOmit;
+  fs.writeFileSync(rPre._file, JSON.stringify(preDisk));
+  h4c.store.cache.delete(gPre.key);
+  // Evict that tail image and grow past hardCap:
+  const gAfterEv = geminiBody(geminiRaw(45, { evicted: new Set([0, 1, 2, 3, 4, 5]) }));
+  // Background compaction MUST refuse (NOT misclassify as rewind!).
+  assert.equal(await h4c.t.run(gPre.key, gAfterEv.body, 5e5, false), null, 'tail eviction is NOT misclassified as rewind');
+  // 1st hard-cap miss blocked, 2nd recovers cleanly and retires rPre!
+  assert.equal(await h4c.t.ensureUnder(gPre.key, gAfterEv.body), null);
+  const rTailRec = await h4c.t.ensureUnder(gPre.key, gAfterEv.body);
+  assert.ok(rTailRec && rTailRec.made.recoveredFrom === ruleIdOf(rPre), h4c.logs.join('\n'));
+  const mAfter = h4c.store.matchAnyDetailed(gAfterEv.body.messages, gPre.key);
+  assert.equal(mAfter.ambiguous, false);
+  assert.equal(ruleIdOf(mAfter.hit?.rule), ruleIdOf(rTailRec));
+
+  // R2-H5: Merged grafted history (`hasGraftedHistory: true` even with NO `grafted="1"` block attrs) refuses recovery!
+  const dir5 = tmp();
+  const h5 = makeHarness(dir5, { hardCap: 9000 });
+  const c5 = claudeConv(20);
+  const k5 = sessionKey(c5);
+  const r5 = await h5.t.run(k5, c5, 5e5, true);
+  r5.hasGraftedHistory = true;
+  h5.t.onUsage(k5, { input_tokens: 4000 }, c5, 4000, ruleIdOf(r5));
+  const c5Mut = claudeConv(35, { editAt: r5.keepHead + 3, editText: 'merged graft edit' });
+  assert.equal(await h5.t.ensureUnder(k5, c5Mut), null);
+  h5.logs.length = 0;
+  assert.equal(await h5.t.ensureUnder(k5, c5Mut), null);
+  assert.ok(h5.logs.some((l) => l.includes('would drop grafted history')), 'merged grafted stack without grafted="1" attr still refused');
+
+  // R2-H6: Existing unrelated rule at same prefix identity returned by publish (`published !== rule`) does NOT retire ref!
+  const dir6 = tmp();
+  const h6 = makeHarness(dir6, { hardCap: 9000 });
+  const c6 = claudeConv(20);
+  const k6 = sessionKey(c6);
+  const r6 = await h6.t.run(k6, c6, 5e5, true);
+  h6.t.onUsage(k6, { input_tokens: 4000 }, c6, 4000, ruleIdOf(r6));
+  const c6Mut = claudeConv(35, { editAt: r6.keepHead + 3, editText: 'collision edit' });
+  const origPub = h6.store.publish.bind(h6.store);
+  h6.store.publish = (sess, rule) => {
+    // Simulate an unrelated pre-existing rule returned by publish (no recoveredFrom === ruleId(r6)).
+    const existing = { ...rule, summary: 'pre-existing unrelated summary', made: { at: '2026-10-01T00:00:00Z' } };
+    return existing;
+  };
+  assert.equal(await h6.t.ensureUnder(k6, c6Mut), null);
+  h6.logs.length = 0;
+  assert.equal(await h6.t.ensureUnder(k6, c6Mut), null);
+  h6.store.publish = origPub;
+  assert.ok(h6.logs.some((l) => l.includes('unrelated rule already exists')));
+  assert.ok(fs.existsSync(r6._file), 'ref not retired when publish returned unrelated existing rule');
+  assert.equal(h6.t.st(k6).applied, ruleIdOf(r6));
+
+  // R2-M2: Shifted Claude effort-control fallback + early user edit passes canRebuildHistoryOf and recovers!
+  const dirM2 = tmp();
+  const hM2 = makeHarness(dirM2, { hardCap: 9000 });
+  const effortMsg = { role: 'system', content: [], output_config: { effort: 'medium' } };
+  const baseWithEffort = claudeConv(22);
+  baseWithEffort.messages.splice(1, 0, effortMsg);
+  const kM2 = sessionKey(baseWithEffort);
+  const rM2 = await hM2.t.run(kM2, baseWithEffort, 5e5, true);
+  assert.equal(rM2.keepHead, 2);
+  hM2.t.onUsage(kM2, { input_tokens: 4000 }, baseWithEffort, 4000, ruleIdOf(rM2));
+  // Drop effort message (shift by -1) AND edit an early user turn inside rM2's prefix!
+  const shiftedEdit = claudeConv(35, { editAt: 4, editText: 'edited after effort drop' });
+  assert.equal(await hM2.t.ensureUnder(kM2, shiftedEdit), null);
+  const rM2Rec = await hM2.t.ensureUnder(kM2, shiftedEdit);
+  assert.ok(rM2Rec && rM2Rec.made.recoveredFrom === ruleIdOf(rM2), hM2.logs.join('\n'));
+
+  // R2-M6: Interrupted recovery (both new rule with made.recoveredFrom and old ref active on disk) auto-reconciles on reload!
+  const dirM6 = tmp();
+  const hM6 = makeHarness(dirM6, { hardCap: 25000 });
+  const gM6a = geminiBody(geminiRaw(34));
+  const rM6a = await hM6.t.run(gM6a.key, gM6a.body, 5e5, true);
+  hM6.t.onUsage(gM6a.key, { input_tokens: 5000 }, gM6a.body, 5000, ruleIdOf(rM6a));
+  const m6Disk = JSON.parse(fs.readFileSync(rM6a._file, 'utf8'));
+  delete m6Disk.mediaOmit;
+  fs.writeFileSync(rM6a._file, JSON.stringify(m6Disk));
+  hM6.store.cache.delete(gM6a.key);
+  const gM6b = geminiBody(geminiRaw(45, { evicted: new Set([0, 1, 2, 3]) }));
+  assert.equal(await hM6.t.ensureUnder(gM6a.key, gM6b.body), null);
+  const rM6b = await hM6.t.ensureUnder(gM6a.key, gM6b.body);
+  assert.ok(rM6b);
+  // Simulate crash right after publish(rM6b) before supersedeRules(rM6a) by copying rM6a back into active dir!
+  const supM6a = path.join(dirM6, 'store', gM6a.key, 'superseded', path.basename(rM6a._file));
+  fs.renameSync(supM6a, rM6a._file);
+  const reloadLogs = [];
+  const reloaded = new RuleStore(path.join(dirM6, 'store'), (m) => reloadLogs.push(m));
+  const postM6 = reloaded.matchAnyDetailed(gM6b.body.messages, gM6a.key);
+  assert.equal(postM6.ambiguous, false, 'reconciled interrupted recovery leaves zero ambiguity');
+  assert.equal(ruleIdOf(postM6.hit?.rule), ruleIdOf(rM6b));
+  assert.ok(reloadLogs.some((l) => l.includes('finished interrupted hard-cap recovery retirement')));
+  assert.ok(!fs.existsSync(rM6a._file) && fs.existsSync(supM6a), 'interrupted old rule moved to superseded/ on load');
 });

@@ -666,7 +666,7 @@ function handle(req, res, kind) {
     chunks.length = 0;
     let body = received;
     let applied = null, session = null, main = false, rule = null, substitutionFailed = false, env = null, binding = false, parsed = null;
-    let fwdEst = 0, requestAt, requestSeq = null, idleTracked = false, holdDeadline;
+    let fwdEst = 0, requestAt, requestSeq = null, observeGen = null, observed = false, idleTracked = false, holdDeadline;
     // Over the model's real context window the API rejects the request anyway. While a compaction for this conversation
     // is still running, a retryable 529 lets it publish its rule for the retry. With none running a retry could never
     // shrink, so the request is forwarded and the API answers it (no retry loop while GLM is down). Side requests get
@@ -726,6 +726,8 @@ function handle(req, res, kind) {
           const initialMatch = matchedDetailed();
           if (main && compact && Array.isArray(parsed.messages) && parsed.messages.length) {
             trigger.observeMatch(session, parsed.messages, initialMatch, { requestSeq });
+            observeGen = trigger.st(session).refGen;
+            observed = true;
           }
           let next = prepare(initialMatch.hit?.rule || null);
           // the hold applies to every main request of a conversation whose idle-wake compaction is running
@@ -751,7 +753,7 @@ function handle(req, res, kind) {
             idleTracked = true;
           }
           if (main && compact && next.estimate * trigger.st(session).scale > trigger.hardCap) {
-            await trigger.ensureUnder(session, parsed, (candidate) => prepare(candidate).estimate, holdDeadline, { requestSeq })
+            await trigger.ensureUnder(session, parsed, (candidate) => prepare(candidate).estimate, holdDeadline, { requestSeq, observeGen, observed })
               .catch((e) => console.error(`#${n} blocking compaction failed: ${e.message}`));
             // The caller may have given up (timeout) while this request waited on a blocking compaction. Forwarding it
             // now would be a full-size call whose answer nobody receives; its retry gets the new rule instead.
