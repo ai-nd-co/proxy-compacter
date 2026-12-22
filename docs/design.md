@@ -510,14 +510,18 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    `summaryThinkingKeys` (failing closed / marking frozen whenever a session directory has unresolved pending recovery)
    and superseded rules (including moved `.resume`/`.resume2`/`.media-omit` sidecars) resolvable by `ruleById` for
    borrowers. Calibration persistence (`calibration.json`, guarded against overwriting corrupt files, coercing or
-   overwriting repaired per-session invalid entries even before first session initialization, or pruning dormant pending
-   sessions, and rehydrating provisional live state after whole-file or per-session repair) runs before committing live
-   `applied` state; if preflight, manifest planning, publication (including thrown publication after candidate write),
-   retirement, post-publish matching, or calibration persistence fails, any newly created candidate (including on
-   anonymous recovery) is moved into `superseded/`, previously retired files are restored (retaining `PENDING_RECOVERY`
-   and holding the session fail-closed with cache invalidation if rollback, post-write publish cleanup, or journal
-   removal fails), and repeated attempts for an unchanged active rule set across the session and any legacy Gemini key
-   are bounded by `retryMs`. Once calibration commits, `PENDING_RECOVERY` is cleared (or if removal fails, the session
+   overwriting repaired per-session invalid entries even before first session initialization or during transient refresh
+   read errors while retaining dirty updates for retry, or pruning dormant pending sessions, and holding provisional
+   applied-rule transitions and compaction until whole-file or per-session repair rehydrates authoritative state) runs
+   before committing live `applied` state; if preflight, manifest planning, publication (retaining `PENDING_RECOVERY`
+   and marking the session unresolved after a thrown journaled publication unless genuine `ENOENT` proves the newly
+   created candidate is absent), retirement (propagating any failed hard-link cleanup as incomplete rollback with cache
+   invalidation), post-publish matching, or calibration persistence fails, only the exact newly created candidate file
+   (including on anonymous recovery, never touching pre-existing rules under alternative filenames) is moved into
+   `superseded/`, previously retired files are restored (retaining `PENDING_RECOVERY` and holding the session
+   fail-closed with cache invalidation if rollback, post-write publish cleanup, or journal removal fails), and repeated
+   attempts for an unchanged active rule set (preserving the pre-activation rule-set signature across unresolved
+   reconciliation) across the session and any legacy Gemini key are bounded by `retryMs`. Once calibration commits, `PENDING_RECOVERY` is cleared (or if removal fails, the session
    stays unresolved with invalidated cache — blocking matching, publication, calibration writes, and late `onUsage`
    applied-rule regressions — until cleanup succeeds). Across process interruptions (temp-file atomic replace without
    explicit fsync; power-loss durability is not claimed), the next store load replays the manifest file-by-file and
