@@ -496,29 +496,33 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    or publishing, it checks `latestPrefix`, `refGen`, unresolved pending-recovery state, and two-pass
    `<store>/<session>/superseded/` preflight, then writes a generation-specific file-manifest journal
    (`<store>/<session>/PENDING_RECOVERY`, `v: 2`, no `.json` suffix so older binaries ignore it) recording the planned
-   candidate SHA-256 and every planned JSON, sidecar, and `.sigs` move (with exact byte length + prefix SHA-256 for
-   append-only `.sigs` journals) before atomic rule publication. Only after publication succeeds (rejecting any
-   unrelated pre-existing rule at the same prefix identity) does it strictly execute the planned moves for the
-   conversation's own uncarried `made.from` lineage into `<store>/<session>/superseded/` without deleting files, never
-   touching unrelated branches, borrowed rules of other conversations, or shared anonymous directories, keeping JSON
-   and sidecars on one collision-free stem, redirecting in-flight `.sigs` writes into `superseded/`, and keeping
-   `superseded/*.sigs` readable by `summaryThinkingKeys` and superseded rules (including moved
-   `.resume`/`.resume2`/`.media-omit` sidecars) resolvable by `ruleById` for borrowers. Calibration persistence
-   (`calibration.json`, guarded against overwriting corrupt calibration files on bootstrap) runs before committing live
-   `applied` state; if retirement, post-publish matching, or calibration persistence fails (or throws), the newly
-   created candidate is moved into `superseded/`, previously retired files are restored (holding the session fail-closed
-   if rollback or journal removal fails), and repeated attempts for an unchanged active rule set across the session and
-   any legacy Gemini key are bounded by `retryMs`. Once calibration commits, `PENDING_RECOVERY` is cleared (or if
-   removal fails, the session stays unresolved until cleanup succeeds so no dependent successor can advance calibration
-   first). Across process interruptions (temp-file atomic replace without explicit fsync; power-loss durability is not
-   claimed), the next store load replays the manifest file-by-file and idempotently — verifying the committed candidate
-   digest before finishing victim retirement when `calibration.json` committed `candidateId`, or rolling back the
-   uncommitted candidate and restoring SHA-256-verified victims (prefix-verified + append-validated for `.sigs`) otherwise,
-   and holding the session fail-closed (no matching, cold publication, or calibration overwrite) if the journal,
-   calibration, candidate, or files cannot be verified cleanly. Note on rollback: older binaries (`711a7c0`, `5af6763`)
-   read recovered active rules cleanly and ignore `superseded/` and `PENDING_RECOVERY`, so they do not reconcile pending
-   recoveries or scan `superseded/*.sigs` on Claude (existing `SUBSTITUTED` thinking-stripping safety nets remain
-   active).
+   candidate SHA-256 (or exact persisted digest when reusing a verified same-provenance candidate) and every planned
+   JSON, sidecar, and `.sigs` move (with exact byte length + prefix SHA-256 for append-only `.sigs` journals, strictly
+   disjoint from the candidate path) before atomic rule publication. Only after publication succeeds (rejecting any
+   unrelated pre-existing rule at the same prefix identity) does it strictly execute the planned moves after verifying
+   each planned file's presence and generation for the conversation's own uncarried `made.from` lineage into
+   `<store>/<session>/superseded/` without deleting files, never touching unrelated branches, borrowed rules of other
+   conversations, or pre-existing rules in shared anonymous directories, keeping JSON and sidecars on one collision-free
+   stem, redirecting in-flight `.sigs` writes into `superseded/`, and keeping `superseded/*.sigs` readable by
+   `summaryThinkingKeys` and superseded rules (including moved `.resume`/`.resume2`/`.media-omit` sidecars) resolvable
+   by `ruleById` for borrowers. Calibration persistence (`calibration.json`, guarded against overwriting corrupt files,
+   coercing invalid entries of other sessions, or pruning dormant pending sessions, and rehydrating provisional live
+   state after repair) runs before committing live `applied` state; if retirement, post-publish matching, or calibration
+   persistence fails (or throws), the newly created candidate (including on anonymous recovery) is moved into
+   `superseded/`, previously retired files are restored (holding the session fail-closed with cache invalidation if
+   rollback or journal removal fails), and repeated attempts for an unchanged active rule set across the session and any
+   legacy Gemini key are bounded by `retryMs`. Once calibration commits, `PENDING_RECOVERY` is cleared (or if removal
+   fails, the session stays unresolved with invalidated cache until cleanup succeeds so no dependent successor can
+   advance calibration first). Across process interruptions (temp-file atomic replace without explicit fsync; power-loss
+   durability is not claimed), the next store load replays the manifest file-by-file and idempotently — verifying the
+   committed candidate digest before finishing victim retirement when `calibration.json` committed `candidateId`, or
+   rolling back a verified uncommitted candidate (treating only genuine `ENOENT` as absent and holding unreadable or
+   non-regular candidates fail-closed) and restoring SHA-256-verified victims (prefix-verified + append-validated for
+   `.sigs`) otherwise, and holding the session fail-closed (no matching, cold publication, or calibration overwrite) if
+   the journal, calibration, candidate, or files cannot be verified cleanly. Note on rollback: older binaries (`711a7c0`,
+   `5af6763`) read recovered active rules cleanly and ignore `superseded/` and `PENDING_RECOVERY`, so they do not
+   reconcile pending recoveries or scan `superseded/*.sigs` on Claude (existing `SUBSTITUTED` thinking-stripping safety
+   nets remain active).
 
 ## Safety
 

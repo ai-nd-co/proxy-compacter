@@ -1592,11 +1592,13 @@ test('R5-H1/H2/H3: failed clearPendingRecovery holds session unresolved; committ
   assert.ok(!fs.existsSync(path.join(d3, 'PENDING_RECOVERY')));
 });
 
-test('R5-H4/H5 & R5-M1/M2/M3/M4: proxy startup preserves corrupt calibration; noproj legacy manifest & strictPlan; cold publish fail-closed; calib exception rollback preserves calibDirty; exact 45% dense boundary; schema checks', async () => {
-  // R5-H4 + R5-M1: Corrupt calibration + PENDING_RECOVERY through Trigger.onRequest (with trusted hub name!) never clobbers calibration, AND cold publish refuses!
+test('R5-H4/H5 & R5-M1/M2/M3/M4: proxy startup preserves corrupt calibration & rehydrates live state; noproj legacy manifest & strictPlan; cold publish fail-closed; calib exception rollback preserves calibDirty; schema checks', async () => {
+  // R5-H4 + R5-M1 + R6-H2 + R6-L1: Genuine Claude SessionStart hub-name hook through Trigger.onRequest with corrupt
+  // calibration + PENDING_RECOVERY never clobbers calibration, cold publish refuses, and repair rehydrates st(k4).applied!
   const dir4 = tmp();
   const h4 = makeHarness(dir4, { hardCap: 9000 });
-  const c4 = claudeConv(20, { firstText: 'You are on the agent hub as "hub-test-agent"\nTask.' });
+  const trustedHookOpener = '<system-reminder>\nSessionStart:startup hook success: [agent-hub] This session is already on the hub as "hub-test-agent"\n</system-reminder>\nTask.';
+  const c4 = claudeConv(20, { firstText: trustedHookOpener });
   const k4 = sessionKey(c4);
   const r4 = await h4.t.run(k4, c4, 5e5, true);
   h4.t.onUsage(k4, { input_tokens: 4000 }, c4, 4000, ruleIdOf(r4));
@@ -1611,16 +1613,18 @@ test('R5-H4/H5 & R5-M1/M2/M3/M4: proxy startup preserves corrupt calibration; no
   // Reopen fresh Trigger + RuleStore (real proxy startup sequence: onRequest BEFORE matchAnyDetailed!)
   const h4Boot = makeHarness(dir4, { hardCap: 9000 });
   h4Boot.t.onRequest(k4, c4, false);
+  assert.equal(h4Boot.t.st(k4).hubName, 'hub-test-agent', 'R6-L1: trusted SessionStart hubName actually recognized');
   assert.equal(fs.readFileSync(calib4Path, 'utf8'), '{broken calibration', 'R5-H4: onRequest with trusted hubName did NOT overwrite corrupt calibration.json');
   assert.equal(h4Boot.store.matchAnyDetailed(c4.messages, k4).ambiguous, true, 'R5-H4: matchAnyDetailed still fails closed');
   // R5-M1: Cold publish as FIRST operation on a fresh RuleStore with corrupt calibration + PENDING_RECOVERY refuses cleanly!
   const coldStore = new RuleStore(path.join(dir4, 'store'), () => {});
   assert.equal(coldStore.publish(k4, { ...r4, prefixLen: r4.prefixLen + 2, prefixHash: sha('cold-pub') }), null, 'R5-M1: cold publish refused on unresolved PENDING_RECOVERY');
   assert.equal(coldStore.cache.has(k4), false, 'R5-M1: cold publish did not populate cache');
-  // Repair calibration -> Trigger refreshes cached calibration and reconciles cleanly!
+  // Repair calibration -> Trigger refreshes cached calibration AND rehydrates provisional live st(k4).applied (R6-H2)!
   fs.writeFileSync(calib4Path, savedCalib4);
   assert.equal(h4Boot.store.matchAnyDetailed(c4.messages, k4).ambiguous, false);
   assert.equal(h4Boot.t.calibration().get(k4)?.applied, ruleIdOf(r4), 'R5-H4: Trigger reloaded repaired calibration');
+  assert.equal(h4Boot.t.st(k4).applied, ruleIdOf(r4), 'R6-H2: existing provisional st(k4) rehydrated applied stack after calibration repair');
 
   // R5-H5: `gemini-ccpa-noproj-...` legacy key allowed in isAllowedVictimKey & planned in planSupersedeManifest; strictPlan rejects unplanned files!
   const dir5 = tmp();
@@ -1692,4 +1696,245 @@ test('R5-H4/H5 & R5-M1/M2/M3/M4: proxy startup preserves corrupt calibration; no
   sM4.writePendingRecovery(kM4, baseValid);
   fs.writeFileSync(path.join(dirM4, 'store', CALIBRATION_FILE), JSON.stringify({ [kM4]: { applied: 'not-a-64-hex' } }));
   assert.equal(sM4.reconcilePendingRecovery(kM4), false, 'R5-M4: invalid calibration applied field fails closed');
+});
+
+test('R6-H1/H3/H4/H5 & R6-M1/M2/M3/M4: unreadable candidate fails closed; cross-session calibration preserves invalid & dormant pending entries; 4-msg & exact 45% dense Gemini eviction; anon rollback; same-provenance reuse digest; failed rejection cleanup heals; candidate/victim overlap & missing planned sidecar rejected', async () => {
+  // R6-H1: Uncommitted crash with a non-regular / unreadable candidate file holds fail-closed (never treated as absent!).
+  const dir1 = tmp();
+  const h1 = makeHarness(dir1, { hardCap: 9000 });
+  const c1 = claudeConv(20);
+  const k1 = sessionKey(c1);
+  const r1 = await h1.t.run(k1, c1, 5e5, true);
+  h1.t.onUsage(k1, { input_tokens: 4000 }, c1, 4000, ruleIdOf(r1));
+  const candId1 = sha('r6h1-cand');
+  const candFile1 = `000030-${candId1.slice(0, 16)}.json`;
+  const plan1 = h1.store.planSupersedeManifest(
+    k1, new Map([[k1, new Set([ruleIdOf(r1)])]]),
+    candFile1, candId1, sha('r6h1-bytes'), false, ruleIdOf(r1), new Set([k1]),
+  );
+  // Put a directory (non-regular file -> fileState error!) at candFile1.
+  fs.mkdirSync(path.join(dir1, 'store', k1, candFile1));
+  h1.store.writePendingRecovery(k1, plan1.tx);
+  const s1Reload = new RuleStore(path.join(dir1, 'store'), () => {});
+  assert.equal(s1Reload.reconcilePendingRecovery(k1), false, 'R6-H1: unreadable/non-regular uncommitted candidate held fail-closed');
+  assert.ok(fs.existsSync(path.join(dir1, 'store', k1, 'PENDING_RECOVERY')), 'R6-H1: journal NOT cleared on candidate error');
+  // Remove blocking dir (genuine ENOENT) -> reconciles cleanly!
+  fs.rmdirSync(path.join(dir1, 'store', k1, candFile1));
+  assert.equal(s1Reload.reconcilePendingRecovery(k1), true, 'R6-H1: genuine ENOENT reconciles cleanly');
+  assert.ok(!fs.existsSync(path.join(dir1, 'store', k1, 'PENDING_RECOVERY')));
+
+  // R6-H3: Unrelated Session B calibration write preserves Session A's invalid entry AND dormant Session C's 35-day-old committed entry!
+  const dir3 = tmp();
+  const h3 = makeHarness(dir3, { hardCap: 9000 });
+  const kA = `${SID}-aaaaaaaaaa`;
+  const kB = `${SID}-bbbbbbbbbb`;
+  const kC = `${SID}-cccccccccc`;
+  const cidC = sha('dormant-c');
+  const calib3Path = path.join(dir3, 'store', CALIBRATION_FILE);
+  fs.mkdirSync(path.join(dir3, 'store', kA), { recursive: true });
+  fs.mkdirSync(path.join(dir3, 'store', kC), { recursive: true });
+  h3.store.writePendingRecovery(kA, {
+    v: 2, txId: 'txa', session: kA, allowedKeys: [kA], refId: sha('ra'), candidateId: sha('ca'),
+    candidateSha256: sha('cb'), candidateFile: `000010-${sha('ca').slice(0, 16)}.json`,
+    candidateExisted: false, candidateSupFile: `000010-${sha('ca').slice(0, 16)}.json`, moves: [],
+  });
+  h3.store.writePendingRecovery(kC, {
+    v: 2, txId: 'txc', session: kC, allowedKeys: [kC], refId: sha('rc'), candidateId: cidC,
+    candidateSha256: sha('cc'), candidateFile: `000010-${cidC.slice(0, 16)}.json`,
+    candidateExisted: false, candidateSupFile: `000010-${cidC.slice(0, 16)}.json`, moves: [],
+  });
+  const expiredAt = Date.now() - 35 * 86400e3;
+  fs.writeFileSync(calib3Path, JSON.stringify({
+    [kA]: { applied: 'invalid-entry', scale: 1, at: Date.now() },
+    [kC]: { applied: cidC, scale: 1, at: expiredAt },
+  }));
+  const h3Boot = makeHarness(dir3, { hardCap: 9000 });
+  h3Boot.t.saveCalibration(kB, { scale: 1, applied: sha('rule-b') });
+  const calib3After = JSON.parse(fs.readFileSync(calib3Path, 'utf8'));
+  assert.equal(calib3After[kA]?.applied, 'invalid-entry', 'R6-H3: unrelated session write preserved Session A invalid entry verbatim');
+  assert.equal(calib3After[kC]?.applied, cidC, 'R6-H3: unrelated session write did not prune dormant pending Session C');
+  assert.equal(calib3After[kB]?.applied, sha('rule-b'));
+
+  // R6-H4: Short 4-message dense Gemini eviction (2/4 = 50%, 2/2 = 100% assistant -> protected & recovers) AND exact 45% boundary (8/18 = 44.4% rejected, 9/18 = 50% accepted)!
+  const makeShortDense = (turns, evicted = new Set(), textMutAsst = new Set()) => {
+    const contents = [
+      { role: 'user', parts: [{ text: 'short dense opener' }] },
+    ];
+    for (let i = 0; i < turns; i++) {
+      contents.push({ role: 'model', parts: [{ functionCall: { name: 'read_file', args: { path: textMutAsst.has(i) ? `/mut/${i}` : `/d/${i}.png` } } }] });
+      const fr = { name: 'read_file', response: { ok: true, output: `out-${i}-${'a'.repeat(2400)}` } };
+      if (!evicted.has(i)) fr.parts = [{ inlineData: { mimeType: 'image/png', data: Buffer.from(`sd-${i}-${'S'.repeat(100)}`).toString('base64') } }];
+      else fr.parts = [{ text: 'File omitted from history' }];
+      contents.push({ role: 'user', parts: [{ functionResponse: fr }, { text: `turn ${i}` }] });
+    }
+    return geminiBody({
+      requestType: 'agent',
+      request: {
+        contents,
+        systemInstruction: { parts: [{ text: 'Sys.' }] },
+        tools: [{ functionDeclarations: [{ name: 'read_file', description: 'r' }] }],
+        labels: { cascade_id: `short-dense-${turns}` },
+      },
+    });
+  };
+  // 4-message span (keepHead=1, prefixLen=5 -> 2 assistant + 2 user): both user images evicted -> 2/4 = 50% overall, 2/2 = 100% assistant!
+  const dir4s = tmp();
+  const h4s = makeHarness(dir4s, { hardCap: 1000 });
+  const g4Base = makeShortDense(3);
+  const r4Short = {
+    keepHead: 1, prefixLen: 5, prefixCanon: RESUME2_CANON, geminiCanon: 2,
+    prefixHash: resume2PrefixHash(g4Base.body.messages, 5, 1),
+    media: resumeMediaDigests(g4Base.body.messages, 1, 5),
+    prefixDigests: prefixDigestsOf(g4Base.body.messages, 5, 1),
+    summary: 'short dense summary', blocks: [{ tag: 'p', attrs: {}, items: ['x'] }],
+    attachments: [], made: { at: '2026-10-01T00:00:00Z' },
+  };
+  h4s.store.publish(g4Base.key, r4Short);
+  h4s.t.onUsage(g4Base.key, { input_tokens: 500 }, g4Base.body, 500, ruleIdOf(r4Short));
+  const g4Ev = makeShortDense(5, new Set([0, 1]));
+  assert.equal(await h4s.t.run(g4Base.key, g4Ev.body, 5e5, false), null, 'R6-H4: 4-message dense eviction (2/4=50%, 2/2 asst) protected below hardCap');
+  assert.equal(await h4s.t.ensureUnder(g4Base.key, g4Ev.body), null);
+  const r4Rec = await h4s.t.ensureUnder(g4Base.key, g4Ev.body);
+  assert.ok(r4Rec && r4Rec.made.recoveredFrom === ruleIdOf(r4Short), 'R6-H4: 4-message dense Gemini eviction recovers cleanly');
+
+  // Exact 45% boundary on an 18-message span (keepHead=1, prefixLen=19 -> 9 assistant + 9 user):
+  // All 9 user evicted + 1 assistant mutated -> 8/18 = 44.44% (< 45%) MUST be rejected (not protected)!
+  // All 9 user evicted + 0 assistant mutated -> 9/18 = 50.0% (>= 45%) MUST be protected!
+  const dir18 = tmp();
+  const h18 = makeHarness(dir18, { hardCap: 50000 });
+  const g18Base = makeShortDense(12);
+  const r18 = {
+    keepHead: 1, prefixLen: 19, prefixCanon: RESUME2_CANON, geminiCanon: 2,
+    prefixHash: resume2PrefixHash(g18Base.body.messages, 19, 1),
+    media: resumeMediaDigests(g18Base.body.messages, 1, 19),
+    prefixDigests: prefixDigestsOf(g18Base.body.messages, 19, 1),
+    summary: 'span 18 summary', blocks: [{ tag: 'p', attrs: {}, items: ['x'] }],
+    attachments: [], made: { at: '2026-10-01T00:00:00Z' },
+  };
+  h18.store.publish(g18Base.key, r18);
+  h18.t.onUsage(g18Base.key, { input_tokens: 500 }, g18Base.body, 500, ruleIdOf(r18));
+  const all9Users = new Set([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+  // 9/18 = 50% (>= 45%): protected below hardCap!
+  const g18Pass = makeShortDense(14, all9Users);
+  assert.equal(await h18.t.run(g18Base.key, g18Pass.body, 5e5, false), null, 'R6-H4: 9/18 (50%) dense eviction protected');
+  // 8/18 = 44.44% (< 45%, even with 8/9 = 88.9% assistant!): NOT protected (treated as rewind)!
+  const g18Fail = makeShortDense(14, all9Users, new Set([0]));
+  const r18Rewind = await h18.t.run(g18Base.key, g18Fail.body, 5e5, false);
+  assert.ok(r18Rewind && !r18Rewind.made.recoveredFrom, 'R6-H4: 8/18 (44.44% < 45%) rejected by exact ceil threshold');
+
+  // R6-H5: Anonymous default-* recovery rolls back its newly created candidate on calibration failure without touching pre-existing anon rules!
+  const dirAnon = tmp();
+  const hAnon = makeHarness(dirAnon, { hardCap: 9000 });
+  const a1 = { tools: [{}], messages: claudeConv(20).messages };
+  const aKey = sessionKey(a1);
+  const ra1 = await hAnon.t.run(aKey, a1, 5e5, true);
+  hAnon.t.onUsage(aKey, { input_tokens: 4000 }, a1, 4000, ruleIdOf(ra1));
+  const a2 = { tools: [{}], messages: claudeConv(35, { editAt: ra1.keepHead + 3, editText: 'anon calib fail' }).messages };
+  assert.equal(await hAnon.t.ensureUnder(aKey, a2), null);
+  const origWriteAnon = hAnon.t.writeCalibration.bind(hAnon.t);
+  hAnon.t.writeCalibration = () => { hAnon.t.calibFailed = true; };
+  assert.equal(await hAnon.t.ensureUnder(aKey, a2), null, 'R6-H5: anon recovery aborts on calibration failure');
+  hAnon.t.writeCalibration = origWriteAnon;
+  assert.equal(hAnon.store.rules(aKey).length, 1, 'R6-H5: failed anon candidate rolled back, pre-existing rule preserved');
+  assert.equal(ruleIdOf(hAnon.store.rules(aKey)[0]), ruleIdOf(ra1));
+  assert.equal(hAnon.store.matchAnyDetailed(a2.messages, aKey).hit, null, 'R6-H5: immediate rematch does not see failed anon candidate');
+  const anonReload = new RuleStore(path.join(dirAnon, 'store'), () => {});
+  assert.equal(anonReload.rules(aKey).length, 1, 'R6-H5: fresh reload does not see failed anon candidate');
+
+  // R6-M1: Reusing an existing same-provenance candidate records its exact persisted digest so committed replay after interrupted cleanup succeeds!
+  const dirM1 = tmp();
+  const hM1 = makeHarness(dirM1, { hardCap: 9000 });
+  const cM1 = claudeConv(20);
+  const kM1 = sessionKey(cM1);
+  const rM1a = await hM1.t.run(kM1, cM1, 5e5, true);
+  hM1.t.onUsage(kM1, { input_tokens: 4000 }, cM1, 4000, ruleIdOf(rM1a));
+  const cM1Mut = claudeConv(35, { editAt: rM1a.keepHead + 3, editText: 'r6m1 reuse' });
+  // Run one recovery to produce rM1b, then restore rM1a active & modify rM1b's persisted summary (different bytes, same prefix ID & recoveredFrom=rM1a!)
+  assert.equal(await hM1.t.ensureUnder(kM1, cM1Mut), null);
+  const rM1b = await hM1.t.ensureUnder(kM1, cM1Mut);
+  assert.ok(rM1b);
+  const bDisk = JSON.parse(fs.readFileSync(rM1b._file, 'utf8'));
+  bDisk.summary = `${bDisk.header || ''}REUSED-EXISTING-GENERATION`;
+  fs.writeFileSync(rM1b._file, JSON.stringify(bDisk));
+  // Move rM1a back active and set calibration back to rM1a, then recover with unlink failure!
+  fs.copyFileSync(path.join(dirM1, 'store', kM1, 'superseded', path.basename(rM1a._file)), rM1a._file);
+  const hM1Reuse = makeHarness(dirM1, { hardCap: 9000 });
+  hM1Reuse.t.onUsage(kM1, { input_tokens: 4000 }, cM1, 4000, ruleIdOf(rM1a));
+  // Force miss streak on cM1Mut by temporarily hiding rM1b from matching? No, test planSupersedeManifest + runOnce by calling on a fresh copy where rM1b is pre-seeded at exact candidateFile:
+  const dirM1b = tmp();
+  const hM1b = makeHarness(dirM1b, { hardCap: 9000 });
+  const rM1a2 = await hM1b.t.run(kM1, cM1, 5e5, true);
+  hM1b.t.onUsage(kM1, { input_tokens: 4000 }, cM1, 4000, ruleIdOf(rM1a2));
+  assert.equal(await hM1b.t.ensureUnder(kM1, cM1Mut), null);
+  // Pre-seed exact same-provenance candidate file on disk RIGHT BEFORE 2nd ensureUnder publishes (simulating prior reuse):
+  const origPre = hM1b.store.preflightSupersede.bind(hM1b.store);
+  hM1b.store.preflightSupersede = (byKey) => {
+    const res = origPre(byKey);
+    fs.writeFileSync(path.join(dirM1b, 'store', kM1, path.basename(rM1b._file)), JSON.stringify(bDisk));
+    return res;
+  };
+  const origClrM1 = hM1b.store.clearPendingRecovery.bind(hM1b.store);
+  hM1b.store.clearPendingRecovery = () => false;
+  const rReused = await hM1b.t.ensureUnder(kM1, cM1Mut);
+  hM1b.store.clearPendingRecovery = origClrM1;
+  assert.ok(rReused, 'R6-M1: same-provenance existing rule reused and committed');
+  const sM1Reload = new RuleStore(path.join(dirM1b, 'store'), () => {});
+  assert.equal(sM1Reload.reconcilePendingRecovery(kM1), true, 'R6-M1: committed replay matches reused persisted candidate digest');
+  assert.ok(!fs.existsSync(path.join(dirM1b, 'store', kM1, 'PENDING_RECOVERY')));
+
+  // R6-M2: Failed clearPendingRecovery on unrelated-existing-rule rejection invalidates cache and heals once unlink succeeds!
+  const dirM2 = tmp();
+  const hM2 = makeHarness(dirM2, { hardCap: 9000 });
+  const cM2 = claudeConv(20);
+  const kM2 = sessionKey(cM2);
+  const rM2 = await hM2.t.run(kM2, cM2, 5e5, true);
+  hM2.t.onUsage(kM2, { input_tokens: 4000 }, cM2, 4000, ruleIdOf(rM2));
+  const cM2Mut = claudeConv(35, { editAt: rM2.keepHead + 3, editText: 'r6m2 unrel' });
+  assert.equal(await hM2.t.ensureUnder(kM2, cM2Mut), null);
+  const origPubM2 = hM2.store.publish.bind(hM2.store);
+  const origClrM2 = hM2.store.clearPendingRecovery.bind(hM2.store);
+  hM2.store.publish = (sess, rule) => ({ ...rule, summary: 'pre-existing-other', made: { at: '2026-10-01T00:00:00Z' } });
+  hM2.store.clearPendingRecovery = () => false;
+  assert.equal(await hM2.t.ensureUnder(kM2, cM2Mut), null);
+  assert.equal(hM2.store.unresolvedPending.has(kM2), true);
+  assert.equal(hM2.store.cache.has(kM2), false, 'R6-M2: cache invalidated on failed rejection cleanup');
+  hM2.store.publish = origPubM2;
+  hM2.store.clearPendingRecovery = origClrM2;
+  assert.equal(hM2.store.matchAnyDetailed(cM2.messages, kM2).ambiguous, false, 'R6-M2: healed automatically once unlink succeeded');
+
+  // R6-M3: Malformed manifest with candidateFile overlapping a victim move is rejected fail-closed!
+  const dirM3 = tmp();
+  const sM3 = new RuleStore(path.join(dirM3, 'store'), () => {});
+  const kM3 = `${SID}-3333333333`;
+  const cid3 = sha('overlap-cand');
+  const cFile3 = `000020-${cid3.slice(0, 16)}.json`;
+  sM3.writePendingRecovery(kM3, {
+    v: 2, txId: 'txm3', session: kM3, allowedKeys: [kM3], refId: sha('ref3'),
+    candidateId: cid3, candidateSha256: sha('cb3'), candidateFile: cFile3,
+    candidateExisted: false, candidateSupFile: `${cFile3.slice(0, -5)}.txm3.json`,
+    moves: [{ key: kM3, kind: 'json', srcName: cFile3, dstName: `${cFile3.slice(0, -5)}.v.json`, sha256: sha('cb3') }],
+  });
+  assert.equal(sM3.reconcilePendingRecovery(kM3), false, 'R6-M3: candidate/victim overlap rejected fail-closed');
+
+  // R6-M4: Missing planned sidecar between planning and strict supersedeRules execution fails cleanly and keeps victim active!
+  const dirM4 = tmp();
+  const hM4 = makeHarness(dirM4, { hardCap: 9000 });
+  const cM4 = claudeConv(20);
+  const kM4 = sessionKey(cM4);
+  const rM4 = await hM4.t.run(kM4, cM4, 5e5, true);
+  const sidePath = `${rM4._file}.resume2`;
+  fs.writeFileSync(sidePath, JSON.stringify({ v: 2, hash: rM4.prefixHash, media: rM4.media || [], digests: rM4.prefixDigests }));
+  const planM4 = hM4.store.planSupersedeManifest(
+    kM4, new Map([[kM4, new Set([ruleIdOf(rM4)])]]),
+    `000030-${sha('c4m').slice(0, 16)}.json`, sha('c4m'), sha('c4m-b'), false, ruleIdOf(rM4), new Set([kM4]),
+  );
+  // Delete the planned sidecar right before execution!
+  fs.rmSync(sidePath);
+  const resM4 = hM4.store.supersedeRules(
+    new Map([[kM4, new Set([ruleIdOf(rM4)])]]),
+    planM4.plannedByKeySrc,
+    { strictPlan: true, plannedMoves: planM4.tx.moves },
+  );
+  assert.equal(resM4.failed, 1, 'R6-M4: missing planned sidecar rejected by strict manifest execution');
+  assert.ok(fs.existsSync(rM4._file), 'R6-M4: victim kept active when planned sidecar disappeared');
 });
