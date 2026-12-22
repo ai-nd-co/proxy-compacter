@@ -1734,10 +1734,40 @@ export class RuleStore {
         if (!sc.ok) return { ok: false, reason: `unreadable media-omit sidecar for ${path.basename(fp)}` };
         if (sc.data && validMediaOmit(sc.data, diskR.prefixLen, diskR.keepHead, ruleId(diskR))) mediaOmit = sc.data;
       }
-      return { ok: true, id: ruleId(diskR), resume, resume2, mediaOmit };
+      const prefixDigests = typeof diskR.prefixDigests === 'string' && validDigests(diskR.prefixDigests, diskR.prefixLen)
+        ? diskR.prefixDigests : null;
+      const attCount = Array.isArray(diskR.attachments) ? diskR.attachments.length : 0;
+      return {
+        ok: true,
+        id: ruleId(diskR),
+        prefixLen: diskR.prefixLen,
+        keepHead: diskR.keepHead,
+        prefixHash: diskR.prefixHash,
+        prefixCanon: diskR.prefixCanon ?? null,
+        geminiCanon: diskR.geminiCanon ?? null,
+        madeFrom: diskR.made?.from ?? null,
+        prefixDigests,
+        headControls: diskR.headControls ?? null,
+        media: diskR.media ?? null,
+        attCount,
+        resume,
+        resume2,
+        mediaOmit,
+      };
     };
+    const cachedAttCount = (r) => (Number.isInteger(r?._attachmentCount) ? r._attachmentCount : (Array.isArray(r?.attachments) ? r.attachments.length : 0));
     const matchesCachedCompetitor = (cachedR, diskMeta) => Boolean(cachedR)
       && ruleId(cachedR) === diskMeta.id
+      && cachedR.prefixLen === diskMeta.prefixLen
+      && cachedR.keepHead === diskMeta.keepHead
+      && cachedR.prefixHash === diskMeta.prefixHash
+      && (cachedR.prefixCanon ?? null) === diskMeta.prefixCanon
+      && (cachedR.geminiCanon ?? null) === diskMeta.geminiCanon
+      && (cachedR.made?.from ?? null) === diskMeta.madeFrom
+      && (typeof cachedR.prefixDigests === 'string' && validDigests(cachedR.prefixDigests, cachedR.prefixLen) ? cachedR.prefixDigests : null) === diskMeta.prefixDigests
+      && JSON.stringify(cachedR.headControls ?? null) === JSON.stringify(diskMeta.headControls)
+      && JSON.stringify(cachedR.media ?? null) === JSON.stringify(diskMeta.media)
+      && cachedAttCount(cachedR) === diskMeta.attCount
       && JSON.stringify(cachedR.resume ?? null) === JSON.stringify(diskMeta.resume ?? null)
       && JSON.stringify(cachedR.resume2 ?? null) === JSON.stringify(diskMeta.resume2 ?? null)
       && JSON.stringify(cachedR.mediaOmit ?? null) === JSON.stringify(diskMeta.mediaOmit ?? null);
@@ -1750,12 +1780,10 @@ export class RuleStore {
         const r = JSON.parse(fs.readFileSync(fp, 'utf8'));
         if (validRule(r)) {
           if (ruleId(r) === pubId) return { ok: false, reason: `conflicting same-ID file ${f} on disk` };
-          if (this.cache.has(session)) {
-            const meta = loadDiskMatchMeta(r, fp);
-            if (!meta.ok) return { ok: false, reason: meta.reason };
-            if (!matchesCachedCompetitor(cachedByFile.get(fp), meta)) {
-              return { ok: false, reason: `active rule file ${f} on disk absent from or differs from post-match cache` };
-            }
+          const meta = loadDiskMatchMeta(r, fp);
+          if (!meta.ok) return { ok: false, reason: meta.reason };
+          if (!this.cache.has(session) || !matchesCachedCompetitor(cachedByFile.get(fp), meta)) {
+            return { ok: false, reason: `active rule file ${f} on disk absent from or differs from post-match cache` };
           }
         }
       } catch (e) {
@@ -1767,9 +1795,9 @@ export class RuleStore {
       const kd = path.join(this.dir, k);
       let kEntries;
       try {
-        if (!fs.existsSync(kd)) continue;
         kEntries = fs.readdirSync(kd).filter((x) => x.endsWith('.json'));
       } catch (e) {
+        if (e.code === 'ENOENT') continue;
         return { ok: false, reason: `cannot list legacy dir ${k} (${e.code || e.message})` };
       }
       const kCachedByFile = new Map((this.cache.get(k) || []).map((r) => [r._file, r]));
@@ -1778,10 +1806,10 @@ export class RuleStore {
         try {
           if (!fs.lstatSync(fp).isFile()) return { ok: false, reason: `non-regular legacy rule file ${k}/${f}` };
           const r = JSON.parse(fs.readFileSync(fp, 'utf8'));
-          if (validRule(r) && this.cache.has(k)) {
+          if (validRule(r)) {
             const meta = loadDiskMatchMeta(r, fp);
             if (!meta.ok) return { ok: false, reason: meta.reason };
-            if (!matchesCachedCompetitor(kCachedByFile.get(fp), meta)) {
+            if (!this.cache.has(k) || !matchesCachedCompetitor(kCachedByFile.get(fp), meta)) {
               return { ok: false, reason: `legacy rule file ${k}/${f} on disk absent from or differs from post-match cache` };
             }
           }
@@ -1871,10 +1899,30 @@ export class RuleStore {
       fs.linkSync(src, dst);
     } catch (e) {
       if (['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'].includes(e.code)) {
-        let exists = true;
-        try { fs.lstatSync(dst); } catch (se) { if (se.code === 'ENOENT') exists = false; else throw se; }
-        if (exists) throw Object.assign(new Error(`destination exists: ${dst}`), { code: 'EEXIST' });
-        fs.renameSync(src, dst);
+        // Kernel-atomic exclusive creation (`O_CREAT|O_EXCL` / `CREATE_NEW`) so unsupported-hard-link filesystems
+        // have zero TOCTOU overwrite window against a concurrently arriving destination file.
+        const data = fs.readFileSync(src);
+        const fd = fs.openSync(dst, 'wx', 0o600);
+        try {
+          fs.writeFileSync(fd, data);
+        } catch (we) {
+          try { fs.closeSync(fd); } catch {}
+          try { fs.unlinkSync(dst); } catch (ce) {
+            we.cleanupFailed = true;
+            this.log(`ALARM rule store: failed to clean up partial exclusive copy ${dst} (${ce.code || ce.message})`);
+          }
+          throw we;
+        }
+        fs.closeSync(fd);
+        try {
+          fs.unlinkSync(src);
+        } catch (ue) {
+          try { fs.unlinkSync(dst); } catch (ce) {
+            ue.cleanupFailed = true;
+            this.log(`ALARM rule store: failed to clean up exclusive copy ${dst} after unlink failure (${ce.code || ce.message})`);
+          }
+          throw ue;
+        }
         return dst;
       }
       throw e;
@@ -2292,13 +2340,20 @@ export class RuleStore {
       this.unresolvedPending.add(session);
       return false;
     }
-    for (const k of keysToCheck) {
-      this.cache.delete(k);
-      const prefix = `${path.join(this.dir, k)}${path.sep}`;
-      for (const origSig of [...this.sigRedirects.keys()]) {
-        if (origSig.startsWith(prefix)) this.sigRedirects.delete(origSig);
+    // Clear ONLY redirects belonging to the exact restored victim generations in `raw.moves`, preserving redirects
+    // for any earlier committed retirements in the same directory.
+    for (const m of raw.moves) {
+      const origPath = path.join(this.dir, m.key, m.srcName);
+      if (m.kind === 'sig') {
+        this.sigRedirects.delete(origPath);
+      } else if (m.kind === 'json') {
+        const sigPrefix = `${origPath}.`;
+        for (const origSig of [...this.sigRedirects.keys()]) {
+          if (origSig.startsWith(sigPrefix) && origSig.endsWith('.sigs')) this.sigRedirects.delete(origSig);
+        }
       }
     }
+    for (const k of keysToCheck) this.cache.delete(k);
     this.unresolvedPending.delete(session);
     this.log(`[compact] rule store: ${session}: rolled back uncommitted PENDING_RECOVERY on load`);
     return true;
@@ -2840,7 +2895,8 @@ export class RuleStore {
             fileMoves.push({ src, dst });
           }
           const nextSigFile = movedSigDst || reserveUniqueSigPath(supDir, path.basename(origSigFile));
-          setHidden(r, '_sigFile', nextSigFile);
+          // Keep `r._sigFile` at its canonical active path and route all in-flight and reloaded handles via
+          // `sigRedirects`, so clearing the redirect on live restore or same-process replay repairs every handle.
           this.sigRedirects.set(origSigFile, nextSigFile);
           moved.add(r);
           for (const fm of fileMoves) executedPlanned.add(`${k}\0${path.basename(fm.src)}`);
@@ -2850,7 +2906,6 @@ export class RuleStore {
           const rbFailed = rollbackMoves(fileMoves) + (e?.cleanupFailed ? 1 : 0);
           if (rbFailed > 0) { cacheDirty = true; rollbackFailed += rbFailed; }
           this.sigRedirects.delete(origSigFile);
-          setHidden(r, '_sigFile', origSigFile);
           if (sigEntries.length) r._journalBroken = true;
           this.log(`ALARM rule store: failed to supersede ${r._file} (${e.code || e.message}); ${rbFailed ? 'partial rollback — invalidating cache' : 'rolled back and kept active'}`);
           failed++;
@@ -2890,7 +2945,6 @@ export class RuleStore {
       }
       if (ok) {
         this.sigRedirects.delete(origSigFile);
-        setHidden(rule, '_sigFile', origSigFile);
         if (this.txIncomplete.has(key)) {
           this.cache.delete(key);
         } else {
