@@ -484,13 +484,15 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    conversation's own rule that carries the stack. The check runs again right before a new rule is published. A
    conversation rewound to before that cut compacts as usual. Only on the hard-cap blocking path (`ensureUnder`), when
    the match is unambiguous and at least `STACK_RECOVERY_MISSES` (2) consecutive unambiguous main-thread requests
-   (counted once at observation via immutable request sequence and generation `refGen`; reset on any match, rewind, or
-   ambiguity) have missed the applied stack while stored per-message digests verify in-place continuity (same opener,
+   (counted once at observation via immutable request sequence and generation `refGen`; reset on any match, rewind,
+   ambiguity, or indeterminate authoritative/ancestry lookup so misses cannot accumulate across an unobserved rewind
+   during an I/O or unresolved-parent outage) have missed the applied stack while stored per-message digests verify in-place continuity (same opener,
    head-control-aligned shift 0, and either ≥50% in-place with exact last-3 tail, ≥75% in-place with at least one match
    in the last 10 prefix messages, or — for pre-`mediaOmit` media-bearing Gemini rules subject to dense user-turn image
    eviction — ≥45% overall with ≥2 assistant turns, ≥85% assistant-turn match, and a match in the last 10 messages) and
-   no grafted history (`hasGraftedHistory` / `grafted="1"` / `made.graft` ancestry / same-conversation `graft-done.json`
-   entry; checked symmetrically against predecessor rule ancestry) would be dropped, the proxy recovers by re-compacting
+   three-valued grafted-history provenance (`hasGraftedHistory` / `grafted="1"` / `made.graft` ancestry / same-conversation `graft-done.json`
+   entry; checked both pre- and post-summarisation symmetrically against predecessor rule ancestry, refusing whenever
+   ancestry or `graft-done.json` is unreadable/indeterminate as well as when grafted history would be dropped) is positively verified safe, the proxy recovers by re-compacting
    fresh from the longest exact non-tolerant `made.from` ancestor (or turn 0), recording `made.recoveredFrom` and
    carrying owned non-anonymous recovery skills/pins/hub identity strictly at lowest priority. Before invoking the
    summariser it runs read-only `<store>/<session>/superseded/` preflight (for both named lineage retirement and
@@ -522,10 +524,13 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    writes into `superseded/` across cache evictions via shared path redirection (`sigRedirects`, keeping each rule
    handle's `_sigFile` at its canonical active path, installing redirects immediately on each forward `.sigs` move,
    updating routing immediately when each `.sigs` file returns to active during per-victim rollback, live restoration,
-   or incremental replay — and validating & reconciling any late-created `reservedSigDstName` regular journal back to
-   active for signature-free victims so restored active rules never lose provenance — while centralizing
+   or incremental replay — and validating & hard-linking any late-created `reservedSigDstName` regular journal back to
+   active for signature-free victims while keeping the superseded hard link and redirect intact until `PENDING_RECOVERY`
+   clears so any interrupted restoration retains recorded BigInt inode proof across retries and any unverified active
+   occupant at the signature-free path is preserved untouched and frozen fail-closed — while centralizing
    generation-wide freezing via `freezeSigGeneration` in `brokenSigJournals` and keeping redirects intact whenever
-   signature restoration fails in per-victim rollback, full activation restoration, or replay so conflicting active
+   signature restoration fails (including on early replay source/destination stat or read errors) in per-victim
+   rollback, full activation restoration, or replay so conflicting active
    occupants are never modified, synchronizing `_sigs` and `_journalBroken`/`brokenSigJournals` across cached handles
    sharing the same generation on late `addSig` without bypassing a frozen journal boundary, and clearing only the
    exact restored victim generation's digest-verified derived `sigFileFor` / sig move on live restore or same-process
@@ -535,8 +540,10 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    directory has unresolved pending recovery, an incomplete I/O read, or any active/retired generation in that
    directory with a frozen signature journal in this process) and superseded rules (including moved
    `.resume`/`.resume2`/`.media-omit` sidecars) resolvable via `ruleByIdDetailed` / `findSupersededByIdDetailed` for
-   borrowers (propagating `incomplete: true` on superseded/root I/O errors so borrowers never bypass the stack-drop
-   guard when an authoritative retired reference is temporarily unreadable). Calibration persistence
+   borrowers (propagating accumulated `incomplete: true` across both active and superseded lookups whenever root
+   enumeration fails or any scanned parent/sibling directory has incomplete reads or unresolved `PENDING_RECOVERY`,
+   without discarding earlier incompleteness on a later match, so borrowers never bypass the stack-drop guard or
+   advance `applied` while an authoritative reference or parent transaction is unavailable). Calibration persistence
    (`calibration.json`, guarded against overwriting corrupt files, coercing or overwriting repaired per-session invalid
    entries even before first session initialization or during transient refresh read errors while retaining dirty
    updates for retry, overwriting authoritative calibration with provisional defaults when a transient read error
@@ -548,10 +555,13 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    `txIncomplete` across JSON and matching-sidecar reads so an incomplete transactional read can never publish, retire,
    cache, or activate a partial rule set and invalidates all affected transaction keys including legacy Gemini keys on
    failure; ordinary rule loading likewise never quarantines files on OS I/O errors, reuses its directory listing
-   without unguarded re-reads, and tracks `incompleteReads` across directory listing, rule JSON, and matching sidecar
-   OS I/O errors — while keeping genuinely malformed sidecars ignorable/self-healing — so matching, compaction,
-   `onUsage` applied-rule transitions and `held` caching, ordinary publication, and `summaryThinkingKeys` all fail
-   closed without caching a partial list until I/O recovers), strict retirement enforces complete planned-move
+   without unguarded re-reads including during corrupt-rule quarantine, retains legacy `SUBSTITUTED` substitution
+   evidence in memory and leaves the directory uncached for retry if marker creation fails — with `everSubstituted`
+   also failing closed conservatively to `true` on store-root enumeration errors — and tracks `incompleteReads` across
+   directory listing, rule JSON, and matching sidecar OS I/O errors — while keeping genuinely malformed sidecars
+   ignorable/self-healing — so matching, compaction, `onUsage` applied-rule transitions and `held` caching (rechecking
+   unresolved state after cold rule loading and propagating both `incompleteReads` and `unresolvedPending`), ordinary
+   publication, and `summaryThinkingKeys` all fail closed without caching a partial list until I/O recovers), strict retirement enforces complete planned-move
    accounting so a missing or transiently unreadable planned victim can never be silently skipped, and post-publish
    activation verifies directly against disk (independent of warm cache, treating only genuine `ENOENT` as
    legacy-directory absence) that BOTH the in-memory published object AND the post-match cached object for the canonical
