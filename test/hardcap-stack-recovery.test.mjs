@@ -2032,7 +2032,9 @@ test('R7-H1/H2/H3 & R7-M1/M2/M3/M4: per-session calibration repair rehydrates & 
   const origAnonComp = h3.t.compact;
   h3.t.compact = async (args) => { anonCompactCalls++; return origAnonComp(args); };
   assert.equal(await h3.t.ensureUnder(aKey, a2), null, 'R7-H3: anon blocked superseded refused pre-publish');
+  h3.logs.length = 0;
   assert.equal(await h3.t.ensureUnder(aKey, a2), null, 'R7-M3: cooldown blocks repeat attempt');
+  assert.ok(h3.logs.some((l) => l.includes('skipping repeated hard-cap stack recovery')), 'R8-L1: 2nd attempt hit explicit cooldown (not merely repeated preflight)');
   assert.equal(anonCompactCalls, 0, 'R7-H3/M3: pre-summarizer preflight + cooldown avoided calling summarizer');
   assert.equal(h3.store.rules(aKey).length, 1, 'R7-H3: only original anon rule active; B never published');
   assert.equal(h3.store.matchAnyDetailed(a2.messages, aKey).hit, null, 'R7-H3: immediate rematch cannot see B');
@@ -2058,9 +2060,10 @@ test('R7-H1/H2/H3 & R7-M1/M2/M3/M4: per-session calibration repair rehydrates & 
   assert.equal(sM1Miss.reconcilePendingRecovery(kM1), false, 'R7-M1: uncommitted missing reused candidate fails closed');
   assert.ok(fs.existsSync(path.join(dirM1, 'store', kM1, 'PENDING_RECOVERY')));
 
-  // R7-M2: Case-insensitive alias overlap between candidateFile and victim move is rejected fail-closed!
+  // R7-M2 + R8-L1: Case-insensitive alias overlap between candidateFile and victim move is rejected by malformed-manifest validation!
   const dirM2 = tmp();
-  const sM2 = new RuleStore(path.join(dirM2, 'store'), () => {});
+  const m2Logs = [];
+  const sM2 = new RuleStore(path.join(dirM2, 'store'), (m) => m2Logs.push(m));
   const kM2 = `${SID}-4444444444`;
   const cid2 = 'abcdef0123456789'.repeat(4);
   const cFileLower = `000020-${cid2.slice(0, 16)}.json`;
@@ -2072,6 +2075,7 @@ test('R7-H1/H2/H3 & R7-M1/M2/M3/M4: per-session calibration repair rehydrates & 
     moves: [{ key: kM2, kind: 'json', srcName: cFileUpper, dstName: `${cFileLower.slice(0, -5)}.v.json`, sha256: sha('cbm2') }],
   });
   assert.equal(sM2.reconcilePendingRecovery(kM2), false, 'R7-M2: case-insensitive candidate/victim alias rejected fail-closed');
+  assert.ok(m2Logs.some((l) => l.includes('malformed PENDING_RECOVERY')), 'R8-L1: rejected specifically by manifest schema validation');
 
   // R7-M4: summaryThinkingKeys returns null in strict mode and marks frozen in partial mode while directory is unresolved!
   const dirM4 = tmp();
@@ -2086,4 +2090,174 @@ test('R7-H1/H2/H3 & R7-M1/M2/M3/M4: per-session calibration repair rehydrates & 
   assert.equal(sM4Unres.summaryThinkingKeys(kM4), null, 'R7-M4: strict summaryThinkingKeys fails closed when dir unresolved');
   const partialKeys = sM4Unres.summaryThinkingKeys(kM4, { partial: true });
   assert.equal(partialKeys.frozen, true, 'R7-M4: partial summaryThinkingKeys marks result frozen when dir unresolved');
+});
+
+test('R8-H1/H2 & R8-M1/M2/M3/M4: anon candidate rollback failure stays durably fail-closed; B-first init + repaired A first trusted hook preserves A; thrown publish cooldown & post-write cleanup; missing applied rule late onUsage null-safe; hydration failure preserves Claude ambiguity; candidate sidecars swept on interruption', async () => {
+  // R8-H1: Anonymous recovery passes preflight, fails calibration, AND fails candidate retirement -> durable PENDING_RECOVERY holds fail-closed immediately AND across restart, then heals when fault clears!
+  const dir1 = tmp();
+  const h1 = makeHarness(dir1, { hardCap: 9000 });
+  const a1 = { tools: [{}], messages: claudeConv(20).messages };
+  const aKey = sessionKey(a1);
+  const ra1 = await h1.t.run(aKey, a1, 5e5, true);
+  h1.t.onUsage(aKey, { input_tokens: 4000 }, a1, 4000, ruleIdOf(ra1));
+  const a2 = { tools: [{}], messages: claudeConv(35, { editAt: ra1.keepHead + 3, editText: 'anon rb fail' }).messages };
+  assert.equal(await h1.t.ensureUnder(aKey, a2), null);
+  const origWrite1 = h1.t.writeCalibration.bind(h1.t);
+  const origSup1 = h1.store.supersedeRules.bind(h1.store);
+  h1.t.writeCalibration = () => { h1.t.calibFailed = true; };
+  h1.store.supersedeRules = () => ({ retired: 0, failed: 1, rollbackFailed: 0, movedRecords: [] });
+  assert.equal(await h1.t.ensureUnder(aKey, a2), null);
+  h1.t.writeCalibration = origWrite1;
+  h1.store.supersedeRules = origSup1;
+  assert.equal(h1.store.unresolvedPending.has(aKey), true, 'R8-H1: unresolvedPending retained after anon rollback failure');
+  assert.ok(fs.existsSync(path.join(dir1, 'store', aKey, 'PENDING_RECOVERY')), 'R8-H1: durable candidate-only PENDING_RECOVERY kept on disk');
+  // Simulate transient fault persisting via blocked moveExclusive -> immediate rematch AND fresh store MUST fail closed without exposing B!
+  const origMove1 = h1.store.moveExclusive.bind(h1.store);
+  h1.store.moveExclusive = () => { throw new Error('transient EIO'); };
+  const immMatch = h1.store.matchAnyDetailed(a2.messages, aKey);
+  assert.equal(immMatch.ambiguous, true, 'R8-H1: immediate rematch fails closed while rollback fault persists');
+  assert.equal(immMatch.hit, null);
+  assert.equal(h1.store.publish(aKey, { ...ra1, prefixLen: ra1.prefixLen + 4, prefixHash: sha('dep-anon') }), null, 'R8-H1: dependent publication refused while unresolved');
+  h1.store.moveExclusive = origMove1;
+  // Fresh process after transient fault clears rolls back uncommitted anon candidate B and leaves pre-existing ra1 active!
+  const s1Fresh = new RuleStore(path.join(dir1, 'store'), () => {});
+  const freshRules = s1Fresh.rules(aKey);
+  assert.equal(freshRules.length, 1, 'R8-H1: fresh reload rolled back uncommitted anon candidate B');
+  assert.equal(ruleIdOf(freshRules[0]), ruleIdOf(ra1), 'R8-H1: pre-existing anon rule untouched');
+  assert.equal(s1Fresh.matchAnyDetailed(a2.messages, aKey).hit, null, 'R8-H1: B absent from fresh-process matching');
+  assert.ok(!fs.existsSync(path.join(dir1, 'store', aKey, 'PENDING_RECOVERY')));
+
+  // R8-H2: Session B initializes calibration while A has invalid entry -> A is repaired BEFORE its first request -> A's first request carries genuine trusted SessionStart hook -> live state, map, disk, and fresh Trigger's 1st-miss guard ALL preserve A!
+  const dir2 = tmp();
+  const h2 = makeHarness(dir2, { hardCap: 9000 });
+  const hookOpener = '<system-reminder>\nSessionStart:startup hook success: [agent-hub] This session is already on the hub as "hub-r8-agent"\n</system-reminder>\nTask.';
+  const cA = claudeConv(20, { firstText: hookOpener });
+  const kA = sessionKey(cA);
+  const kB = `${SID}-bbbbbbbbbb`;
+  const rA = await h2.t.run(kA, cA, 5e5, true);
+  const calib2Path = path.join(dir2, 'store', CALIBRATION_FILE);
+  fs.writeFileSync(calib2Path, JSON.stringify({
+    [kA]: { applied: 'invalid-before-repair', scale: 1, at: Date.now() },
+    [kB]: { applied: sha('rule-b-init'), scale: 1, at: Date.now() },
+  }));
+  const h2Boot = makeHarness(dir2, { hardCap: 9000 });
+  // B initializes calibration map first (st(A) does NOT exist yet!).
+  assert.equal(h2Boot.t.st(kB).applied, sha('rule-b-init'));
+  assert.equal(h2Boot.t.state.has(kA), false);
+  // Repair A's calibration entry on disk BEFORE A's first request arrives!
+  fs.writeFileSync(calib2Path, JSON.stringify({
+    [kA]: { applied: ruleIdOf(rA), scale: 1, at: Date.now() },
+    [kB]: { applied: sha('rule-b-init'), scale: 1, at: Date.now() },
+  }));
+  // Send A's first request with trusted SessionStart hook!
+  h2Boot.t.onRequest(kA, cA, false);
+  assert.equal(h2Boot.t.st(kA).hubName, 'hub-r8-agent');
+  assert.equal(h2Boot.t.st(kA).applied, ruleIdOf(rA), 'R8-H2: st(A) initialized with repaired applied rule');
+  assert.equal(h2Boot.t.calibration().get(kA)?.applied, ruleIdOf(rA), 'R8-H2: calibration map preserved repaired applied rule');
+  const calib2Disk = JSON.parse(fs.readFileSync(calib2Path, 'utf8'));
+  assert.equal(calib2Disk[kA]?.applied, ruleIdOf(rA), 'R8-H2: disk calibration preserved repaired applied rule after hubName save');
+  const h2Fresh = makeHarness(dir2, { hardCap: 9000 });
+  const cAMut = claudeConv(35, { firstText: hookOpener, editAt: rA.keepHead + 3, editText: 'r8-h2 miss' });
+  assert.equal(await h2Fresh.t.ensureUnder(kA, cAMut), null, 'R8-H2: fresh Trigger 1st-miss guard holds');
+  assert.equal(h2Fresh.t.st(kA).refMisses, 1);
+
+  // R8-M1: Thrown publication sets cooldown (before write) AND keeps PENDING_RECOVERY fail-closed when fault happens after candidate write!
+  const dirM1 = tmp();
+  const hM1 = makeHarness(dirM1, { hardCap: 9000 });
+  hM1.t.retryMs = 60_000;
+  const cM1 = claudeConv(20);
+  const kM1 = sessionKey(cM1);
+  const rM1 = await hM1.t.run(kM1, cM1, 5e5, true);
+  hM1.t.onUsage(kM1, { input_tokens: 4000 }, cM1, 4000, ruleIdOf(rM1));
+  const cM1Mut = claudeConv(35, { editAt: rM1.keepHead + 3, editText: 'r8m1 throw' });
+  assert.equal(await hM1.t.ensureUnder(kM1, cM1Mut), null);
+  // Case A: throw BEFORE candidate installation (e.g. SUBSTITUTED dir blocker) -> sets cooldown!
+  const origPubM1 = hM1.store.publish.bind(hM1.store);
+  hM1.store.publish = () => { throw new Error('simulated EISDIR on SUBSTITUTED'); };
+  await assert.rejects(() => hM1.t.ensureUnder(kM1, cM1Mut), /EISDIR/);
+  hM1.store.publish = origPubM1;
+  let compCallsM1 = 0;
+  const origCompM1 = hM1.t.compact;
+  hM1.t.compact = async (args) => { compCallsM1++; return origCompM1(args); };
+  hM1.logs.length = 0;
+  assert.equal(await hM1.t.ensureUnder(kM1, cM1Mut), null);
+  assert.equal(compCallsM1, 0, 'R8-M1: cooldown skipped summarizer after thrown publish');
+  assert.ok(hM1.logs.some((l) => l.includes('skipping repeated hard-cap stack recovery')));
+  hM1.t.compact = origCompM1;
+  // Case B: throw AFTER candidate file was installed -> keeps PENDING_RECOVERY and rolls candidate back on next reload!
+  hM1.t.st(kM1).failedRecovery = null;
+  hM1.store.publish = (sess, rule, opts) => { origPubM1(sess, rule, opts); throw new Error('post-write cache error'); };
+  await assert.rejects(() => hM1.t.ensureUnder(kM1, cM1Mut), /post-write cache error/);
+  hM1.store.publish = origPubM1;
+  assert.ok(fs.existsSync(path.join(dirM1, 'store', kM1, 'PENDING_RECOVERY')), 'R8-M1: PENDING_RECOVERY preserved after post-write publish throw');
+  assert.equal(hM1.store.unresolvedPending.has(kM1), true);
+  const sM1After = new RuleStore(path.join(dirM1, 'store'), () => {});
+  assert.equal(sM1After.rules(kM1).length, 1, 'R8-M1: reload rolled back candidate from thrown post-write publish');
+  assert.equal(ruleIdOf(sM1After.rules(kM1)[0]), ruleIdOf(rM1));
+
+  // R8-M2: Older late onUsage with an unavailable applied rule does NOT throw TypeError and retains newer applied ID!
+  const dirM2 = tmp();
+  const hM2 = makeHarness(dirM2, { hardCap: 9000 });
+  const cM2 = claudeConv(20);
+  const kM2 = sessionKey(cM2);
+  const rM2a = await hM2.t.run(kM2, cM2, 5e5, true);
+  const missingNewerId = sha('missing-newer-rule');
+  hM2.t.st(kM2).applied = missingNewerId;
+  hM2.t.st(kM2).appliedSeq = 10;
+  hM2.t.st(kM2).appliedAt = Date.now();
+  assert.doesNotThrow(() => hM2.t.onUsage(kM2, { input_tokens: 4000 }, cM2, 4000, ruleIdOf(rM2a), { requestSeq: 2, start: false }));
+  assert.equal(hM2.t.st(kM2).applied, missingNewerId, 'R8-M2: late onUsage with missing old rule stayed null-safe and kept newer applied ID');
+
+  // R8-M3: Failed hydration of a cross-conversation fallback preserves accumulated Claude media-marker ambiguity!
+  const dirM3 = tmp();
+  const hM3 = makeHarness(dirM3, { hardCap: 500 });
+  const imgA = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'QUFB' } };
+  const imgB = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'QkJC' } };
+  const mkMedia = (imgBlock, sid = SID) => {
+    const b = claudeConv(20, { sid });
+    b.messages[4] = msg('user', [imgBlock, { type: 'text', text: 'inspect img' }]);
+    return b;
+  };
+  const bA3 = mkMedia(imgA);
+  const bB3 = mkMedia(imgB);
+  const k3 = sessionKey(bA3);
+  await hM3.t.run(k3, bA3, 5e5, true);
+  await hM3.t.run(k3, bB3, 5e5, true);
+  // Plant a shorter exact rule in another conversation directory whose dehydrated attachment file is broken on disk!
+  const bOther = claudeConv(10, { sid: FORK_SID });
+  const kOther = sessionKey(bOther);
+  const rOther = await hM3.t.run(kOther, bOther, 5e5, true);
+  // Dehydrate rOther and delete its file so hydrate() fails!
+  rOther._dehydrated = true;
+  fs.rmSync(rOther._file);
+  const MARK = '[media removed: request limit. You have already seen this, and what you concluded from it still stands. It made room for newer images and documents. Re-reading pushes out others and re-sends everything, so don\'t re-read them all.]';
+  const bMark = mkMedia({ type: 'text', text: MARK });
+  const m3 = hM3.store.matchAnyDetailed(bMark.messages, k3);
+  assert.equal(m3.hit, null);
+  assert.equal(m3.ambiguous, true, 'R8-M3: failed hydration preserved accumulated Claude ambiguity');
+
+  // R8-M4: Interrupted candidate rollback sweeps orphaned candidate sidecars/sigs even after candidate JSON is already absent!
+  const dirM4 = tmp();
+  const hM4 = makeHarness(dirM4, { hardCap: 9000 });
+  const cM4 = claudeConv(20);
+  const kM4 = sessionKey(cM4);
+  const rM4 = await hM4.t.run(kM4, cM4, 5e5, true);
+  const candId4 = sha('r8m4-cand');
+  const candFile4 = `000030-${candId4.slice(0, 16)}.json`;
+  const candSup4 = `${candFile4.slice(0, -5)}.txm4.json`;
+  const orphanSide = `${candFile4}.resume2`;
+  const orphanSig = `${candFile4}.abcdef0123456789.sigs`;
+  const kDir4 = path.join(dirM4, 'store', kM4);
+  fs.writeFileSync(path.join(kDir4, orphanSide), JSON.stringify({ v: 2, hash: sha('h'), media: [] }));
+  fs.writeFileSync(path.join(kDir4, orphanSig), `${'e'.repeat(32)}:${'5'.repeat(16)}\n`);
+  hM4.store.writePendingRecovery(kM4, {
+    v: 2, txId: 'txm4', session: kM4, allowedKeys: [kM4], refId: ruleIdOf(rM4),
+    candidateId: candId4, candidateSha256: sha('cb4'), candidateFile: candFile4,
+    candidateExisted: false, candidateSupFile: candSup4, moves: [],
+  });
+  const sM4Reload = new RuleStore(path.join(dirM4, 'store'), () => {});
+  assert.equal(sM4Reload.reconcilePendingRecovery(kM4), true, 'R8-M4: swept orphaned candidate sidecars cleanly');
+  assert.ok(!fs.existsSync(path.join(kDir4, orphanSide)) && !fs.existsSync(path.join(kDir4, orphanSig)), 'R8-M4: active dir has zero orphaned candidate sidecars/sigs');
+  assert.ok(fs.existsSync(path.join(kDir4, 'superseded', `${candSup4}.resume2`)), 'R8-M4: orphaned sidecar moved to superseded/ with matching stem');
+  assert.ok(fs.existsSync(path.join(kDir4, 'superseded', `${candSup4}.abcdef0123456789.sigs`)), 'R8-M4: orphaned sig moved to superseded/');
 });
