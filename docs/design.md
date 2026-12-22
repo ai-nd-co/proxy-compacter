@@ -476,36 +476,44 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    (`<store>/calibration.json` keeps that rule's id and the estimate's usage calibration per conversation key across
    restarts; written at once when the rule changes, otherwise at most once a minute). When that rule matches no longer,
    or only an older rule of the stack does, while the request still holds the messages just before that rule's cut (in
-   their order, or by stored-digest in-place continuity at shift 0), nothing is compacted on the background trigger or
-   on idle-wake and `ALARM [compact] … not compacting …` is logged. An answer under a rule that does not carry that
+   in their order, or by stored-digest in-place continuity at shift 0), nothing is compacted on the background trigger
+   or on idle-wake and `ALARM [compact] … not compacting …` is logged. An answer under a rule that does not carry that
    stack does not replace it while the request still holds its history, nor does a late answer to an older request
-   (ordered by monotonic request sequence when available, else request timestamp). When another conversation's longer
-   rule won the match, the compaction starts from this conversation's own rule that carries the stack. The check runs
-   again right before a new rule is published. A conversation rewound to before that cut compacts as usual. Only on the
-   hard-cap blocking path (`ensureUnder`), when the match is unambiguous and at least `STACK_RECOVERY_MISSES` (2)
-   consecutive unambiguous main-thread requests (counted once at observation via immutable request sequence and
-   generation `refGen`; reset on any match, rewind, or ambiguity) have missed the applied stack while stored
-   per-message digests verify in-place continuity (same opener, head-control-aligned shift 0, and either ≥50% in-place
-   with exact last-3 tail or ≥75% in-place with at least one match in the last 10 prefix messages) and no grafted
-   history (`hasGraftedHistory` / `grafted="1"` / `made.graft` ancestry / same-conversation `graft-done.json` entry)
-   would be dropped, the proxy recovers by re-compacting fresh from the longest exact non-tolerant `made.from` ancestor
-   (or turn 0), recording `made.recoveredFrom` and carrying owned non-anonymous recovery skills/pins/hub identity
-   strictly at lowest priority. Before writing archives or publishing, it checks `latestPrefix`, `refGen`, and two-pass
-   `<store>/<session>/superseded/` preflight, then writes a per-session `<store>/<session>/PENDING_RECOVERY` journal
-   (no `.json` suffix, ignored by older binaries) before atomic rule publication. Only after publication succeeds (and
-   rejects any unrelated pre-existing rule at the same prefix identity) does it move the conversation's own uncarried
-   `made.from` lineage into `<store>/<session>/superseded/` without deleting files, never touching unrelated branches,
-   borrowed rules of other conversations, or shared anonymous directories, redirecting in-flight `.sigs` writes into
-   `superseded/` and keeping `superseded/*.sigs` readable by `summaryThinkingKeys` and superseded rules (including moved
-   `.resume`/`.resume2`/`.media-omit` sidecars) resolvable by `ruleById` for borrowers. If retirement or post-publish
-   matching fails (or throws), the newly created candidate is moved into `superseded/`, previously retired rules are
-   restored (invalidating caches if any filesystem restore fails), and repeated attempts for the same unchanged active
-   rule set are bounded by `retryMs`. Once activated and persisted to `calibration.json`, `PENDING_RECOVERY` is cleared;
-   if a process crashes with `PENDING_RECOVERY` present, the next store load completes retirement when `calibration.json`
-   already committed `candidateId`, or rolls back the uncommitted candidate and restores victims otherwise. Note on
-   rollback: older binaries (`711a7c0`, `5af6763`) read recovered active rules cleanly and ignore `superseded/` and
-   `PENDING_RECOVERY`, so they do not reconcile pending recoveries or scan `superseded/*.sigs` on Claude (existing
-   `SUBSTITUTED` thinking-stripping safety nets remain active).
+   (ordered by monotonic request sequence for both applied-rule and usage-calibration updates when available, else
+   request timestamp). When another conversation's longer rule won the match, the compaction starts from this
+   conversation's own rule that carries the stack. The check runs again right before a new rule is published. A
+   conversation rewound to before that cut compacts as usual. Only on the hard-cap blocking path (`ensureUnder`), when
+   the match is unambiguous and at least `STACK_RECOVERY_MISSES` (2) consecutive unambiguous main-thread requests
+   (counted once at observation via immutable request sequence and generation `refGen`; reset on any match, rewind, or
+   ambiguity) have missed the applied stack while stored per-message digests verify in-place continuity (same opener,
+   head-control-aligned shift 0, and either ≥50% in-place with exact last-3 tail, ≥75% in-place with at least one match
+   in the last 10 prefix messages, or — for pre-`mediaOmit` media-bearing Gemini rules subject to dense user-turn image
+   eviction — ≥45% overall with ≥85% assistant-turn match and a match in the last 10 messages) and no grafted history
+   (`hasGraftedHistory` / `grafted="1"` / `made.graft` ancestry / same-conversation `graft-done.json` entry; checked
+   symmetrically against predecessor rule ancestry) would be dropped, the proxy recovers by re-compacting fresh from the
+   longest exact non-tolerant `made.from` ancestor (or turn 0), recording `made.recoveredFrom` and carrying owned
+   non-anonymous recovery skills/pins/hub identity strictly at lowest priority. Before writing archives or publishing,
+   it checks `latestPrefix`, `refGen`, unresolved pending-recovery state, and two-pass `<store>/<session>/superseded/`
+   preflight, then writes a generation-specific file-manifest journal (`<store>/<session>/PENDING_RECOVERY`, `v: 2`, no
+   `.json` suffix so older binaries ignore it) recording every planned JSON, sidecar, and `.sigs` move and SHA-256
+   digest before atomic rule publication. Only after publication succeeds (rejecting any unrelated pre-existing rule at
+   the same prefix identity) does it execute the planned moves for the conversation's own uncarried `made.from` lineage
+   into `<store>/<session>/superseded/` without deleting files, never touching unrelated branches, borrowed rules of
+   other conversations, or shared anonymous directories, keeping JSON and sidecars on one collision-free stem,
+   redirecting in-flight `.sigs` writes into `superseded/`, and keeping `superseded/*.sigs` readable by
+   `summaryThinkingKeys` and superseded rules (including moved `.resume`/`.resume2`/`.media-omit` sidecars) resolvable
+   by `ruleById` for borrowers. Calibration persistence (`calibration.json`) runs before committing live `applied` state;
+   if retirement, post-publish matching, or calibration persistence fails (or throws), the newly created candidate is
+   moved into `superseded/`, previously retired files are restored (invalidating caches and holding fail-closed if
+   restoration fails), and repeated attempts for an unchanged active rule set across the session and any legacy Gemini
+   key are bounded by `retryMs`. Once calibration commits, `PENDING_RECOVERY` is cleared; across process interruptions
+   (temp-file atomic replace without explicit fsync; power-loss durability is not claimed), the next store load replays
+   the manifest file-by-file and idempotently — finishing victim retirement when `calibration.json` committed
+   `candidateId`, or rolling back the uncommitted candidate and restoring exact SHA-256-verified victim files otherwise,
+   and holding the session fail-closed (no matching or publication) if the journal, calibration, or files cannot be
+   verified cleanly. Note on rollback: older binaries (`711a7c0`, `5af6763`) read recovered active rules cleanly and
+   ignore `superseded/` and `PENDING_RECOVERY`, so they do not reconcile pending recoveries or scan `superseded/*.sigs`
+   on Claude (existing `SUBSTITUTED` thinking-stripping safety nets remain active).
 
 ## Safety
 
