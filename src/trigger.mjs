@@ -1335,6 +1335,12 @@ export function usesHourCache(body) {
   return false;
 }
 export const isGrafted = (b) => b?.attrs?.grafted === '1';
+const ruleGraftMeta = (r) => ({
+  hasGraftedHistory: Boolean(r?.hasGraftedHistory),
+  madeGraft: r?.made?.graft ?? null,
+  blockGrafted: Array.isArray(r?.blocks) ? r.blocks.map((b) => Boolean(isGrafted(b))) : null,
+});
+const hasRuleDirectGraft = (r) => Boolean(r?.hasGraftedHistory || r?.made?.graft || (Array.isArray(r?.blocks) && r.blocks.some(isGrafted)));
 // `uuid=/abs/rule.json,...` -> Map(uuid -> path); null when unset or blank. Malformed entries are logged and skipped.
 export function parseGraftList(spec, log = () => {}) {
   if (!String(spec ?? '').trim()) return null;
@@ -1659,13 +1665,13 @@ export class RuleStore {
           }
           list.push(rule);
         } catch (e) {
-          // During an active recovery transaction, NEVER quarantine rules or their signature journals on read/parse
-          // errors (e.g. a transient EIO would destroy a planned victim and its .sigs provenance). Skip without mutating
-          // disk and avoid caching an incomplete transactional read so strict retirement fails closed cleanly.
-          if (this.activePendingTx.has(session)) {
-            this.log(`ALARM rule store: unreadable rule ${file} during active recovery transaction (${e.code || e.message}); not quarantining`);
+          // Never quarantine rules or their signature journals on transient OS/filesystem I/O errors (e.g. EIO,
+          // EACCES, EMFILE), and during an active recovery transaction never quarantine at all. Skip without caching
+          // the incomplete read so a later load sees the intact rule once the I/O error clears.
+          if (this.activePendingTx.has(session) || typeof e?.code === 'string') {
+            this.log(`ALARM rule store: unreadable rule ${file} (${e.code || e.message}); not quarantining`);
             txReadError = true;
-            this.txIncomplete.add(session);
+            if (this.activePendingTx.has(session)) this.txIncomplete.add(session);
             continue;
           }
           // A corrupt record is quarantined, not fatal for the other rules of this conversation. Falling back to an
@@ -1768,6 +1774,20 @@ export class RuleStore {
       && JSON.stringify(cachedR.resume ?? null) === JSON.stringify(diskMeta.resume ?? null)
       && JSON.stringify(cachedR.resume2 ?? null) === JSON.stringify(diskMeta.resume2 ?? null)
       && JSON.stringify(cachedR.mediaOmit ?? null) === JSON.stringify(diskMeta.mediaOmit ?? null);
+    const matchesCanonicalCandidate = (obj, diskR, meta) => Boolean(obj)
+      && !obj._dehydrated
+      && matchesCachedCompetitor(obj, meta)
+      && diskR.summary === obj.summary
+      && replacementDigest(diskR) === replacementDigest(obj)
+      && JSON.stringify(diskR.toolRefs ?? null) === JSON.stringify(obj.toolRefs ?? null)
+      && JSON.stringify(diskR.toolAdds ?? null) === JSON.stringify(obj.toolAdds ?? null)
+      && JSON.stringify(diskR.pinned ?? null) === JSON.stringify(obj.pinned ?? null)
+      && JSON.stringify(diskR.blocks ?? null) === JSON.stringify(obj.blocks ?? null)
+      && (diskR.legacy ?? null) === (obj.legacy ?? null)
+      && (diskR.header ?? null) === (obj.header ?? null)
+      && (diskR.hubName ?? null) === (obj.hubName ?? null)
+      && JSON.stringify(ruleGraftMeta(diskR)) === JSON.stringify(ruleGraftMeta(obj))
+      && (diskR.made?.recoveredFrom ?? null) === (obj.made?.recoveredFrom ?? null);
     const cachedByFile = new Map((this.cache.get(session) || []).map((r) => [r._file, r]));
     try {
       if (!fs.lstatSync(pubFile).isFile()) return { ok: false, reason: `candidate ${pubBase} is not a regular file` };
@@ -1782,18 +1802,8 @@ export class RuleStore {
       if (!candMeta.ok) return { ok: false, reason: candMeta.reason };
       const cachedPub = cachedByFile.get(pubFile);
       if (!this.cache.has(session) || !cachedPub
-        || !matchesCachedCompetitor(published, candMeta)
-        || !matchesCachedCompetitor(cachedPub, candMeta)
-        || diskRule.summary !== published.summary
-        || replacementDigest(diskRule) !== replacementDigest(published)
-        || JSON.stringify(diskRule.toolRefs || []) !== JSON.stringify(published.toolRefs || [])
-        || JSON.stringify(diskRule.pinned || []) !== JSON.stringify(published.pinned || [])
-        || JSON.stringify(diskRule.blocks ?? null) !== JSON.stringify(published.blocks ?? null)
-        || (diskRule.legacy ?? null) !== (published.legacy ?? null)
-        || (diskRule.header ?? null) !== (published.header ?? null)
-        || (diskRule.hubName ?? null) !== (published.hubName ?? null)
-        || (diskRule.hasGraftedHistory ?? false) !== (published.hasGraftedHistory ?? false)
-        || (diskRule.made?.recoveredFrom ?? null) !== (published.made?.recoveredFrom ?? null)) {
+        || !matchesCanonicalCandidate(published, diskRule, candMeta)
+        || !matchesCanonicalCandidate(cachedPub, diskRule, candMeta)) {
         return { ok: false, reason: `candidate ${pubBase} on disk differs from in-memory generation` };
       }
     } catch (e) {
@@ -1924,20 +1934,48 @@ export class RuleStore {
   // so recovery refuses cleanly rather than risking a non-atomic copy or overwrite.
   // Probe hard-link capability from `srcDir` into `dstDir` before writing PENDING_RECOVERY or publishing a recovery
   // candidate, so filesystems without hard links refuse recovery cleanly while leaving the active stack usable.
+  // Tracks ownership (`createdSrc`, `linkedDst`, BigInt dev/ino) so pre-existing files on `EEXIST` are never deleted
+  // and any cleanup failure fails preflight explicitly.
   probeHardLink(srcDir, dstDir) {
     const tag = `.hl-probe-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
     const src = path.join(srcDir, tag);
     const dst = path.join(dstDir, tag);
+    let createdSrc = false;
+    let linkedDst = false;
+    let srcId = null;
+    let probeErr = null;
     try {
       fs.writeFileSync(src, '', { mode: 0o600, flag: 'wx' });
+      createdSrc = true;
+      const st = fs.lstatSync(src, { bigint: true });
+      srcId = { dev: st.dev, ino: st.ino };
       fs.linkSync(src, dst);
-      return { ok: true };
+      linkedDst = true;
     } catch (e) {
-      return { ok: false, error: `hard-link probe failed ${srcDir} -> ${dstDir} (${e.code || e.message})` };
-    } finally {
-      try { fs.unlinkSync(dst); } catch {}
-      try { fs.unlinkSync(src); } catch {}
+      probeErr = `hard-link probe failed ${srcDir} -> ${dstDir} (${e.code || e.message})`;
     }
+    let cleanupErr = null;
+    const unlinkOwned = (p, label) => {
+      try {
+        if (srcId) {
+          const st = fs.lstatSync(p, { bigint: true });
+          if (!st.isFile() || st.dev !== srcId.dev || st.ino !== srcId.ino) {
+            throw Object.assign(new Error(`${label} identity changed before probe cleanup`), { code: 'EPERM' });
+          }
+        }
+        fs.unlinkSync(p);
+      } catch (ce) {
+        if (ce.code !== 'ENOENT') {
+          this.log(`ALARM rule store: hard-link probe cleanup failed for ${p} (${ce.code || ce.message})`);
+          if (!cleanupErr) cleanupErr = `hard-link probe cleanup failed for ${p} (${ce.code || ce.message})`;
+        }
+      }
+    };
+    if (linkedDst) unlinkOwned(dst, 'dst');
+    if (createdSrc) unlinkOwned(src, 'src');
+    if (probeErr) return { ok: false, error: probeErr };
+    if (cleanupErr) return { ok: false, error: cleanupErr };
+    return { ok: true };
   }
   moveExclusive(src, dstDir, dstName) {
     if (!fs.lstatSync(src).isFile()) throw Object.assign(new Error('not a regular file'), { code: 'EINVAL' });
@@ -1955,7 +1993,7 @@ export class RuleStore {
     }
     return dst;
   }
-  planSupersedeManifest(session, byKey, candidateFile, candidateId, candidateSha256, candidateExisted, refId, allowedKeys) {
+  planSupersedeManifest(session, byKey, candidateFile, candidateId, candidateSha256, candidateExisted, refId, allowedKeys, { forbidGraft = false } = {}) {
     const txId = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
     const sessSupDir = path.join(this.dir, session, 'superseded');
     const pathExists = (p) => { try { fs.lstatSync(p); return true; } catch (e) { return e.code !== 'ENOENT'; } };
@@ -2023,9 +2061,13 @@ export class RuleStore {
               || (diskVictim.geminiCanon ?? null) !== (r.geminiCanon ?? null)
               || (diskVictim.made?.from ?? null) !== (r.made?.from ?? null)
               || JSON.stringify(lineage(diskVictim)) !== JSON.stringify(lineage(r))
+              || JSON.stringify(ruleGraftMeta(diskVictim)) !== JSON.stringify(ruleGraftMeta(r))
               || !origSigPath
               || sigFileFor(jsonPath, diskVictim) !== origSigPath) {
               throw new Error(`victim ${k}/${f} on disk differs from cached generation`);
+            }
+            if (forbidGraft && hasRuleDirectGraft(diskVictim)) {
+              throw new Error(`victim ${k}/${f} on disk carries grafted history; refusing retirement`);
             }
           } catch (ve) {
             for (const ak of allowedKeys) this.cache.delete(ak);
@@ -2201,7 +2243,7 @@ export class RuleStore {
     }
     const fileState = (p) => {
       try {
-        const st = fs.lstatSync(p);
+        const st = fs.lstatSync(p, { bigint: true });
         if (!st.isFile()) return { error: 'not a regular file' };
         const buf = fs.readFileSync(p);
         const sha = crypto.createHash('sha256').update(buf).digest('hex');
@@ -2367,6 +2409,7 @@ export class RuleStore {
       if (candCheck.status === 'verified') moveCandFile(raw.candidateFile, raw.candidateSupFile);
     }
     const derivedSigPathsToClear = [];
+    const movedSigPaths = new Set(raw.moves.filter((mv) => mv.kind === 'sig').map((mv) => path.join(this.dir, mv.key, mv.srcName)));
     for (const m of raw.moves) {
       const kd = path.join(this.dir, m.key);
       const supDir = path.join(kd, 'superseded');
@@ -2381,6 +2424,7 @@ export class RuleStore {
       const srcMatches = fileMatchesMove(sSt, src, m);
       const dstMatches = fileMatchesMove(dSt, dst, m);
       const verifiedBuf = sSt.exists && srcMatches ? sSt.buf : (!sSt.exists && dstMatches ? dSt.buf : null);
+      let derivedSigPath = null;
       if (m.kind === 'json' && verifiedBuf) {
         let derivedSigName = null;
         try {
@@ -2395,17 +2439,19 @@ export class RuleStore {
           this.log(`ALARM rule store: ${session}: PENDING_RECOVERY origSigName mismatch for ${m.srcName} (manifest=${m.origSigName}, derived=${derivedSigName})`);
           ok = false; continue;
         }
-        derivedSigPathsToClear.push(path.join(kd, derivedSigName));
+        derivedSigPath = path.join(kd, derivedSigName);
+        derivedSigPathsToClear.push(derivedSigPath);
       } else if (m.kind === 'sig') {
         derivedSigPathsToClear.push(src);
       }
+      let moveRestored = false;
       if (sSt.exists) {
         if (!srcMatches) {
           this.log(`ALARM rule store: ${session}: PENDING_RECOVERY active file digest mismatch at ${src}`);
           ok = false;
         } else if (dSt.exists) {
           if (sSt.dev === dSt.dev && sSt.ino === dSt.ino) {
-            try { fs.unlinkSync(dst); } catch (e) {
+            try { fs.unlinkSync(dst); moveRestored = true; } catch (e) {
               this.log(`ALARM rule store: ${session}: PENDING_RECOVERY duplicate link cleanup failed ${dst} (${e.code || e.message})`);
               ok = false;
             }
@@ -2413,15 +2459,23 @@ export class RuleStore {
             this.log(`ALARM rule store: ${session}: PENDING_RECOVERY unexpected destination file at ${dst} with different inode than active source`);
             ok = false;
           }
+        } else {
+          moveRestored = true;
         }
       } else if (dstMatches) {
-        try { this.moveExclusive(dst, kd, m.srcName); } catch (e) {
+        try { this.moveExclusive(dst, kd, m.srcName); moveRestored = true; } catch (e) {
           this.log(`ALARM rule store: ${session}: PENDING_RECOVERY restore failed ${dst} -> ${src} (${e.code || e.message})`);
           ok = false;
         }
       } else {
         this.log(`ALARM rule store: ${session}: PENDING_RECOVERY victim missing or generation mismatch at ${dst}`);
         ok = false;
+      }
+      // Update signature routing immediately when a signature file (or a sig-less victim's JSON) returns to active,
+      // even if a later file fails, so a late addSig cannot recreate a colliding file in superseded/.
+      if (moveRestored) {
+        if (m.kind === 'sig') this.sigRedirects.delete(src);
+        else if (m.kind === 'json' && derivedSigPath && !movedSigPaths.has(derivedSigPath)) this.sigRedirects.delete(derivedSigPath);
       }
     }
     if (!ok) {
@@ -2795,17 +2849,27 @@ export class RuleStore {
     const peers = Array.isArray(cachedList)
       ? cachedList.filter((r) => r !== rule && (r._sigFile || (r._file && !r._dehydrated ? sigFileFor(r._file, r) : null)) === baseSig)
       : [];
-    if (rule._sigs.has(key)) {
-      for (const p of peers) p._sigs.add(key);
-      return true;
-    }
-    if (rule._journalBroken || this.brokenSigJournals.has(baseSig) || peers.some((p) => p._journalBroken)) {
+    const frozen = Boolean(rule._journalBroken || this.brokenSigJournals.has(baseSig) || peers.some((p) => p._journalBroken));
+    if (frozen) {
       this.brokenSigJournals.add(baseSig);
       rule._journalBroken = true;
       for (const p of peers) p._journalBroken = true;
-      return false;
     }
-    const targetSig = this.sigRedirects.get(baseSig) || baseSig;
+    if (rule._sigs.has(key)) {
+      if (!frozen) for (const p of peers) p._sigs.add(key);
+      return true;
+    }
+    if (frozen) return false;
+    let targetSig = this.sigRedirects.get(baseSig) || baseSig;
+    if (targetSig !== baseSig) {
+      // Never recreate a colliding superseded journal via a stale redirect if the exact active journal is already on disk.
+      let activePresent = false;
+      try { activePresent = fs.lstatSync(baseSig).isFile(); } catch {}
+      if (activePresent) {
+        this.sigRedirects.delete(baseSig);
+        targetSig = baseSig;
+      }
+    }
     try { appendPrivate(targetSig, `${key}\n`); }
     catch (e) {
       this.brokenSigJournals.add(baseSig);
@@ -3043,9 +3107,16 @@ export class RuleStore {
     for (let i = movedRecords.length - 1; i >= 0; i--) {
       const { key, rule, origSigFile, fileMoves } = movedRecords[i];
       let ok = true;
+      const hadMovedSig = fileMoves.some((fm) => fm.src.endsWith('.sigs'));
       for (let j = fileMoves.length - 1; j >= 0; j--) {
         const { src, dst } = fileMoves[j];
-        try { this.moveExclusive(dst, path.dirname(src), path.basename(src)); } catch (e) {
+        try {
+          this.moveExclusive(dst, path.dirname(src), path.basename(src));
+          // Update signature routing as soon as the exact signature file (or sig-less JSON) returns to active,
+          // independently of other files so a partial rollback cannot cause a late addSig collision in superseded/.
+          if (src === origSigFile || src.endsWith('.sigs')) this.sigRedirects.delete(src);
+          else if (!hadMovedSig && src === rule._file) this.sigRedirects.delete(origSigFile);
+        } catch (e) {
           ok = false;
           this.log(`ALARM rule store: non-overwriting restore failed ${dst} -> ${src} (${e.code || e.message})`);
         }
@@ -3121,8 +3192,14 @@ export class RuleStore {
     const keys = new Set();
     for (const d of dirs) {
       const activeRules = this.rules(d);
-      // If pending recovery for this directory is unresolved, active journals are unavailable: fail closed / mark frozen.
-      if (this.unresolvedPending.has(d)) {
+      // If pending recovery for this directory is unresolved or any active/retired generation in this directory had a
+      // frozen signature journal in this process, fail closed / mark frozen.
+      const dirPrefix = `${path.join(this.dir, d)}${path.sep}`;
+      let anyBrokenInDir = false;
+      for (const bs of this.brokenSigJournals) {
+        if (bs.startsWith(dirPrefix)) { anyBrokenInDir = true; break; }
+      }
+      if (this.unresolvedPending.has(d) || anyBrokenInDir) {
         if (!partial) return null;
         keys.frozen = true;
       }
@@ -4883,7 +4960,7 @@ export class Trigger {
         }
         if (!existingParsed) {
           this.log(`ALARM [compact] ${session}: not activating hard-cap stack recovery: an unrelated or unreadable rule already exists at ${candidateFile}; keeping prior stack`);
-          state.failedRecovery = { refId, ruleSetSig: this.recoveryRuleSetSig(session, legacyKey), at: Date.now() };
+          state.failedRecovery = { refId, ruleSetSig: recoveryBaseSig ?? 'candidate-check-failed', at: Date.now() };
           state.nextTryAt = Date.now() + this.retryMs;
           return null;
         }
@@ -4911,13 +4988,14 @@ export class Trigger {
           this.store.writePendingRecovery(session, tx);
         } else {
           const allowedKeys = new Set([session, ...(legacyKey && legacyKey !== session ? [legacyKey] : [])]);
-          recoveryManifest = this.store.planSupersedeManifest(session, recoveryByKey, candidateFile, candidateId, candidateSha256, candidateExisted, refId, allowedKeys);
+          const forbidGraft = !this.hasRuleGraftAncestry(session, prev);
+          recoveryManifest = this.store.planSupersedeManifest(session, recoveryByKey, candidateFile, candidateId, candidateSha256, candidateExisted, refId, allowedKeys, { forbidGraft });
           this.store.writePendingRecovery(session, recoveryManifest.tx);
         }
         pendingTxWritten = true;
       } catch (e) {
         this.log(`ALARM [compact] ${session}: not publishing hard-cap stack recovery: could not write PENDING_RECOVERY (${e.code || e.message}); rule not saved`);
-        state.failedRecovery = { refId, ruleSetSig: this.recoveryRuleSetSig(session, legacyKey), at: Date.now() };
+        state.failedRecovery = { refId, ruleSetSig: recoveryBaseSig ?? 'plan-failed', at: Date.now() };
         state.nextTryAt = Date.now() + this.retryMs;
         return null;
       }
