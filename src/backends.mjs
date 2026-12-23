@@ -15,8 +15,8 @@
 // stdin, a minimal environment (childEnv: what the CLI needs to start and find its own login, no credentials of this
 // process), and the call's deadline; at the deadline the child's whole process group is killed by pid. Nothing limits
 // the backend's thinking: no effort, thinking or output-token setting is passed unless the operator sets one.
-// Failures are thrown as errors with a category `code` (CLI_TIMEOUT, CLI_EXIT, CLI_AUTH, CLI_BAD_OUTPUT, CLI_ERROR,
-// CLI_SPAWN, CLI_SETUP) and never carry the child's output, which may quote the material. The isolation flags are
+// Failures are thrown as errors with a category `code` (CLI_TIMEOUT, CLI_EXIT, CLI_AUTH, CLI_QUOTA, CLI_BAD_OUTPUT,
+// CLI_ERROR, CLI_SPAWN, CLI_SETUP) and never carry the child's output, which may quote the material. The isolation flags are
 // required: a CLI whose help does not list them is refused (CLI_SETUP) before any conversation text is sent.
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -105,6 +105,28 @@ export function resolveCommand(bin, args, { env = process.env, platform = proces
   }
   if (platform === 'win32' && /\.js$|\.mjs$|\.cjs$/i.test(found)) return { command: process.execPath, args: [found, ...args] };
   return { command: found, args };
+}
+
+// Whether a CLI backend can start here, checked once at startup without running it: its binary on the PATH the child gets
+// (or the path set), and for a script with an `env node` shebang (an npm-installed codex) node on that PATH too. A line
+// naming what is missing, or null.
+const BIN_ENV = { 'claude-cli': 'COMPACT_CLAUDE_BIN', 'codex-cli': 'COMPACT_CODEX_BIN' };
+export function cliProblem(name, bin, { env = process.env, platform = process.platform } = {}) {
+  const cenv = childEnv(env);
+  const found = findOnPath(bin, { env: cenv, platform });
+  if (!found) return `${name}: ${bin} not found on PATH (set ${BIN_ENV[name] || 'the binary'} to its full path)`;
+  return nodeMissing(name, found, cenv, platform);
+}
+// a script started by `#!/usr/bin/env node` (an npm-installed codex) whose child PATH has no node: run by its full path
+// it still cannot start, and its --help prints nothing (CLI_SETUP "no help output")
+function nodeMissing(name, found, cenv, platform) {
+  if (platform === 'win32') return null;
+  let head = '';
+  try { const fd = fs.openSync(found, 'r'); try { const b = Buffer.alloc(128); head = b.toString('utf8', 0, fs.readSync(fd, b, 0, 128, 0)); } finally { fs.closeSync(fd); } } catch { return null; }
+  if (/^#!\s*\S*\benv\s+(?:-\S+\s+)*node\b/.test(head) && !findOnPath('node', { env: cenv, platform })) {
+    return `${name}: ${path.basename(found)} is a node script and node is not on the PATH it gets, so every call fails before it starts (CLI_SETUP, no help output); add node's directory to PATH`;
+  }
+  return null;
 }
 
 // children still running, killed when this process exits (a detached child would outlive it)
@@ -222,7 +244,10 @@ async function helpText(bin, helpArgs, { env, platform, timeoutMs = HELP_TIMEOUT
       const r = await runChild({ ...c, stdin: '', cwd: os.tmpdir(), env, timeoutMs: HELP_TIMEOUT_MS, platform });
       // only a help that ran to its end and exited 0 vouches for the flags
       const text = r.timedOut || r.tooBig || r.code !== 0 ? '' : `${r.stdout}\n${r.stderr}`;
-      if (!text.trim()) throw backendError(r.timedOut ? 'CLI_TIMEOUT' : 'CLI_SETUP', `${path.basename(bin)}: no help output to check its flags`, r.timedOut ? { timedOut: true } : {});
+      if (!text.trim()) {
+        const why = r.timedOut ? null : nodeMissing(path.basename(bin), c.command, env, platform);
+        throw backendError(r.timedOut ? 'CLI_TIMEOUT' : 'CLI_SETUP', why || `${path.basename(bin)}: no help output to check its flags`, r.timedOut ? { timedOut: true } : {});
+      }
       return text;
     })();
     helpCache.set(key, p);
@@ -259,10 +284,44 @@ function numericUsage(u) {
   return out;
 }
 const AUTH = /not logged in|please run \/login|\blogin\b.*required|invalid api key|authentication|unauthori[sz]ed|\b401\b/i;
-function failed(name, r) {
+// The CLI's own answer that its plan is used up (wording read from the installed CLIs, 2026-12: Claude Code "You've hit
+// your limit", "usage limit reached", "credit balance is too low", "out of extra usage"; Codex "You've hit your usage
+// limit", usage_limit_reached, "quota exceeded", "credits depleted"). Read only from the CLI's error text (stderr, an
+// error result, an error event), never from an answer, which may quote a conversation about limits. CLI_QUOTA carries
+// the reset time when the text states one, never the text itself.
+const QUOTA = /hit your (?:[a-z-]+ )?(?:usage )?limit|usage limit|usage_limit_reached|credit balance (?:is )?too low|out of (?:extra )?usage|out of usage credits|quota exceeded|insufficient_quota|credits depleted|spend limit/i;
+const UNIT_MS = { s: 1000, m: 60000, h: 3600000, d: 86400000 };
+// "You've hit your Fable limit" (Claude Code, seen live 2026-12-23) is one model's limit, not the login's: the other
+// models may still answer. A word other than these before "limit" names a model.
+const PLAN_LIMIT_WORDS = new Set(['usage', 'session', 'weekly', 'daily', 'monthly', 'hourly', '5-hour', 'spend', 'extra']);
+export function quotaScope(text) {
+  const m = /hit your (?:(\S+) )?(?:usage )?limit/i.exec(String(text || ''));
+  return m && m[1] && !PLAN_LIMIT_WORDS.has(m[1].toLowerCase()) && !/^(?:monthly|weekly)$/i.test(m[1]) ? 'model' : 'plan';
+}
+// "…usage limit reached|1767225600" (Claude Code, unix seconds) or "try again in 2 days 3 hours 5 minutes" (Codex);
+// any other wording (Claude Code's "resets Dec 28, 3am (<zone>)", a clock time) gives null, and the caller's default
+// window applies: the window is capped at COMPACT_QUOTA_MINUTES anyway, so a far reset would not change it
+export function quotaResetAt(text, now = Date.now()) {
+  const t = String(text || '');
+  const epoch = /limit reached\|(\d{10})\b/i.exec(t);
+  if (epoch) return Number(epoch[1]) * 1000;
+  const inPart = /try again in ((?:\s*(?:,|and)?\s*\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b)+)/i.exec(t);
+  if (!inPart) return null;
+  let ms = 0;
+  for (const [, n, u] of inPart[1].matchAll(/(\d+(?:\.\d+)?)\s*([a-z]+)/gi)) ms += Number(n) * (UNIT_MS[u[0].toLowerCase()] ?? 0);
+  return ms > 0 ? now + ms : null;
+}
+const quotaError = (name, text) => {
+  const resetAt = quotaResetAt(text);
+  // scope 'model': only this model's limit (the CLI's other models are not marked spent)
+  return backendError('CLI_QUOTA', `${name} is out of usage`, { ...(resetAt ? { resetAt } : {}), ...(quotaScope(text) === 'model' ? { scope: 'model' } : {}) });
+};
+function failed(name, r, errorText = '') {
   if (r.timedOut) return backendError('CLI_TIMEOUT', `${name} call timed out`, { timedOut: true });
   if (r.tooBig) return backendError('CLI_BAD_OUTPUT', `${name} wrote more output than a summary can be`);
   if (/Unknown feature flag/i.test(r.stderr.slice(-4000))) return backendError('CLI_SETUP', `${name}: this version does not know a feature the isolation turns off (shell_tool, unified_exec); update it`);
+  const err = `${r.stderr.slice(-4000)}\n${String(errorText).slice(-4000)}`;
+  if (QUOTA.test(err)) return quotaError(name, err);
   if (AUTH.test(`${r.stderr}\n${r.stdout}`.slice(-4000))) return backendError('CLI_AUTH', `${name} is not logged in (or its login was refused); log in to the CLI and retry`);
   return backendError('CLI_EXIT', `${name} exited with ${r.signal ? `signal ${r.signal}` : `code ${r.code}`}`);
 }
@@ -282,6 +341,7 @@ export function claudeCliBackend({ model = DEFAULT_MODEL['claude-cli'], bin = 'c
   const name = 'claude-cli';
   return {
     name, model, label: `${name}:${model || 'default'}`, contextTokens, supportsThinking: true,
+    check: () => cliProblem(name, bin, { env, platform }),
     // The argument list, without the prompt (stdin). The flags a version lacks are left out (checked once with --help).
     // Throws CLI_SETUP when this version lacks a flag the isolation needs (--tools, --setting-sources,
     // --no-session-persistence, ...).
@@ -320,6 +380,8 @@ export function claudeCliBackend({ model = DEFAULT_MODEL['claude-cli'], bin = 'c
         const res = parseClaudeJson(r.stdout);
         if (!res) throw r.code !== 0 ? failed(name, r) : backendError('CLI_BAD_OUTPUT', `${name} printed no result JSON`);
         if (res.is_error || (res.subtype && res.subtype !== 'success')) {
+          // an error result's text is the CLI's own message, not an answer
+          if (QUOTA.test(String(res.result || ''))) throw quotaError(name, String(res.result || ''));
           if (AUTH.test(String(res.result || ''))) throw failed(name, { ...r, stdout: String(res.result || '') });
           const sub = typeof res.subtype === 'string' && /^[a-z_]{1,40}$/.test(res.subtype) ? res.subtype : 'error';
           throw backendError('CLI_ERROR', `${name} answered with an error (${sub})`);
@@ -356,6 +418,7 @@ export function codexCliBackend({ model = DEFAULT_MODEL['codex-cli'], bin = 'cod
   const name = 'codex-cli';
   return {
     name, model, label: `${name}:${model || 'default'}`, contextTokens, supportsThinking: true,
+    check: () => cliProblem(name, bin, { env, platform }),
     // Throws CLI_SETUP when this version lacks a flag the isolation needs (--ephemeral, --disable, and
     // --ignore-user-config unless userConfig).
     argsFor(dir, outFile, help) {
@@ -386,9 +449,9 @@ export function codexCliBackend({ model = DEFAULT_MODEL['codex-cli'], bin = 'cod
         const stdin = [CODEX_PREFACE, system, renderMessages(messages)].filter(Boolean).join('\n\n');
         const c = resolveCommand(bin, this.argsFor(dir, outFile, help), { env: cenv, platform });
         const r = await runChild({ ...c, stdin, cwd: dir, env: cenv, timeoutMs: remaining(deadline, name), platform });
-        if (r.timedOut || r.tooBig || r.code !== 0) throw failed(name, r);
         const ev = parseCodexEvents(r.stdout);
-        if (ev.failed) throw backendError('CLI_ERROR', `${name} turn failed`);
+        if (r.timedOut || r.tooBig || r.code !== 0) throw failed(name, r, ev.errorText);
+        if (ev.failed) throw QUOTA.test(ev.errorText) ? quotaError(name, ev.errorText) : backendError('CLI_ERROR', `${name} turn failed`);
         let text = '';
         try { text = await fs.promises.readFile(outFile, 'utf8'); } catch { text = ''; }
         if (!text.trim()) text = ev.lastMessage || '';
@@ -401,7 +464,8 @@ export function codexCliBackend({ model = DEFAULT_MODEL['codex-cli'], bin = 'cod
 }
 // `codex exec --json` events, one JSON object per line: usage from turn.completed, reasoning text, the last agent message
 export function parseCodexEvents(stdout) {
-  const res = { usage: {}, thinking: '', lastMessage: '', completed: false, failed: false };
+  // errorText: the messages of error events (the CLI's own, e.g. a usage limit), for classification only, never logged
+  const res = { usage: {}, thinking: '', lastMessage: '', completed: false, failed: false, errorText: '' };
   for (const line of String(stdout || '').split('\n')) {
     const l = line.trim();
     if (!l.startsWith('{')) continue;
@@ -414,7 +478,11 @@ export function parseCodexEvents(stdout) {
         ...(u.cached_input_tokens != null ? { cache_read_input_tokens: u.cached_input_tokens } : {}),
         ...(u.output_tokens != null ? { output_tokens: u.output_tokens } : {}),
         ...(u.reasoning_output_tokens != null ? { output_tokens_details: { reasoning_tokens: u.reasoning_output_tokens } } : {}) };
-    } else if (ev?.type === 'turn.failed' || ev?.type === 'error') res.failed = true;
+    } else if (ev?.type === 'turn.failed' || ev?.type === 'error') {
+      res.failed = true;
+      const m = ev.type === 'error' ? ev.message : ev.error?.message;
+      if (typeof m === 'string') res.errorText += `${m.slice(0, 2000)}\n`;
+    }
     else if (ev?.type === 'item.completed' && ev.item && typeof ev.item.text === 'string') {
       if (ev.item.type === 'reasoning') res.thinking += (res.thinking ? '\n' : '') + ev.item.text;
       else if (ev.item.type === 'agent_message') res.lastMessage = ev.item.text;
@@ -434,10 +502,12 @@ export function parseBackendSpec(spec, fallbackModel = null) {
   return { name, model };
 }
 const posInt = (v) => (/^\d{1,9}$/.test(String(v ?? '').trim()) && Number(v) > 0 ? Number(v) : null);
-// One CLI backend from the environment: COMPACT_BACKEND_CONTEXT_TOKENS, COMPACT_BACKEND_EFFORT, COMPACT_CLAUDE_BIN,
-// COMPACT_CODEX_BIN, COMPACT_CODEX_USER_CONFIG
+// One CLI backend from the environment: COMPACT_BACKEND_CONTEXT_TOKENS (every CLI's window), overridden for one CLI by
+// COMPACT_CLAUDE_CONTEXT_TOKENS / COMPACT_CODEX_CONTEXT_TOKENS (in a chain their windows differ), COMPACT_BACKEND_EFFORT,
+// COMPACT_CLAUDE_BIN, COMPACT_CODEX_BIN, COMPACT_CODEX_USER_CONFIG
+const CONTEXT_ENV = { 'claude-cli': 'COMPACT_CLAUDE_CONTEXT_TOKENS', 'codex-cli': 'COMPACT_CODEX_CONTEXT_TOKENS' };
 export function cliBackendFromEnv(name, model, env = process.env) {
-  const ctx = posInt(env.COMPACT_BACKEND_CONTEXT_TOKENS) ?? DEFAULT_CONTEXT_TOKENS[name];
+  const ctx = posInt(env[CONTEXT_ENV[name]]) ?? posInt(env.COMPACT_BACKEND_CONTEXT_TOKENS) ?? DEFAULT_CONTEXT_TOKENS[name];
   const effort = (env.COMPACT_BACKEND_EFFORT || '').trim() || null;
   if (name === 'claude-cli') return claudeCliBackend({ model: model ?? DEFAULT_MODEL[name], bin: env.COMPACT_CLAUDE_BIN || 'claude', contextTokens: ctx, effort, env });
   if (name === 'codex-cli') return codexCliBackend({ model: model ?? DEFAULT_MODEL[name], bin: env.COMPACT_CODEX_BIN || 'codex', contextTokens: ctx, effort,

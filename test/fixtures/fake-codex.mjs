@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // A stand-in for `codex exec --json -o <file> -` (test/backends.test.mjs). FAKE_CODEX_MODE: ok (default) | exit1 |
-// malformed (no turn.completed, no final message) | failed (turn.failed). FAKE_CLI_RECORD as in fake-claude.mjs.
+// malformed (no turn.completed, no final message) | failed (turn.failed) | quota (Codex's usage-limit error, exit 1). FAKE_CLI_RECORD as in fake-claude.mjs.
 import fs from 'node:fs';
 import path from 'node:path';
 const argv = process.argv.slice(2);
@@ -19,6 +19,11 @@ process.stdin.on('end', () => {
   if (mode === 'malformed') { console.log('garbage SECRET-MATERIAL'); process.exit(0); }
   const ev = (o) => console.log(JSON.stringify(o));
   ev({ type: 'thread.started', thread_id: 't1' });
+  if (mode === 'quota') {
+    ev({ type: 'error', message: 'You\u2019ve hit your usage limit. Upgrade to Pro, or try again in 2 hours 5 minutes. SECRET-MATERIAL' });
+    ev({ type: 'turn.failed', error: { message: 'You\u2019ve hit your usage limit. SECRET-MATERIAL' } });
+    process.exit(1);
+  }
   if (mode === 'failed') { ev({ type: 'turn.failed', error: { message: 'SECRET-MATERIAL' } }); process.exit(0); }
   const segs = [...stdin.matchAll(/^=== SEGMENT (\d+)\b/gm)].map((m) => Number(m[1]));
   const text = process.env.FAKE_TEXT || (segs.length ? segs.map((n) => `=== NOTES ${n} ===\nnotes from fake codex\n- ${'detail '.repeat(40)}`).join('\n')

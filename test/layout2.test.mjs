@@ -42,6 +42,25 @@ const conversation = () => [
   msg('assistant', [{ type: 'text', text: 'done' }]),
 ];
 
+test('planNative with wholeRounds: a chunk is over the limit only when one round alone is, whatever its tool results weigh', () => {
+  const ms = [{ role: 'user', content: 'start' }];
+  const items = [];
+  // small assistant messages, each followed by a tool result of 40 to 340 tokens; round 7 alone is over the limit
+  for (let r = 0; r < 20; r++) {
+    ms.push({ role: 'assistant', content: 'a' }, { role: 'user', content: 'r' });
+    items.push({ msg: ms.length - 2, kind: 'other', text: 'a'.repeat(35) });
+    items.push({ msg: ms.length - 1, kind: 'other', text: 'r'.repeat(r === 7 ? 7000 : 140 + 350 * (r % 4)) });
+  }
+  const sizeOf = (c) => items.filter((it) => it.msg >= c.from && it.msg < c.to).reduce((n, it) => n + Math.ceil(it.text.length / 3.5), 0);
+  const chunks = planNative(ms, items, 1, ms.length, { chunkTokens: 700, wholeRounds: true });
+  assert.equal(chunks[0].from, 1);
+  assert.equal(chunks.at(-1).to, ms.length);
+  for (let i = 1; i < chunks.length; i++) { assert.equal(chunks[i].from, chunks[i - 1].to); assert.equal(ms[chunks[i].from].role, 'assistant'); }
+  const over = chunks.filter((c) => sizeOf(c) > 700);
+  assert.equal(over.length, 1);
+  assert.equal(over[0].to - over[0].from, 2);
+});
+
 test('planNative: chunks cover the span contiguously and start only at assistant messages', () => {
   const ms = conversation();
   const items = classify(ms, 2, ms.length);

@@ -272,10 +272,15 @@ the model being e.g. `claude-cli:sonnet`) are the same for all of them. The fold
   (`test/backends.test.mjs` compares them with a golden capture). A CLI backend needs no `GLM_API_KEY`.
 - `COMPACT_BACKEND_MODEL` — the primary CLI backend's model (GLM's is `GLM_MODEL` or the spec's suffix). claude-cli default `sonnet`; Haiku fits when the material
   does (see context below). codex-cli default: the CLI's own.
-- `COMPACT_BACKEND_FALLBACK` — a backend spec the call is retried on when the primary is unavailable (same rules and
-  window as the GLM fallback), e.g. `codex-cli` behind `claude-cli`, or `claude-cli` behind `glm`; `none` turns it off.
-  Unset: a CLI primary has no fallback, `glm` keeps `GLM_FALLBACK_MODEL`.
-- `COMPACT_BACKEND_CONTEXT_TOKENS` — the CLI model's context window (default 200000).
+- `COMPACT_BACKEND_FALLBACK` — the backends a call moves on to, in order, comma-separated (e.g.
+  `claude-cli:sonnet,codex-cli` behind `glm`, or `glm:glm-5.3,claude-cli` to keep the second GLM model first); `none`
+  turns it off. One entry behaves exactly as the single fallback did. Unset: a CLI primary has no fallback, `glm` keeps
+  `GLM_FALLBACK_MODEL`.
+- `COMPACT_QUOTA_MINUTES` — how long a plan that answered "out of usage" is skipped (default 60); a sooner stated reset
+  shortens it, nothing lengthens it.
+- `COMPACT_BACKEND_CONTEXT_TOKENS` — the CLI model's context window (default 200000), for every CLI backend;
+  `COMPACT_CLAUDE_CONTEXT_TOKENS` / `COMPACT_CODEX_CONTEXT_TOKENS` override it for one (in a chain their windows differ,
+  e.g. a larger Claude window and Codex's default model at 272,000, about 258,000 usable).
 - `COMPACT_BACKEND_EFFORT` — passed as claude's `--effort` / codex's `model_reasoning_effort` when set; unset, the
   backend's own default. Nothing else limits thinking or output.
 - `COMPACT_CLAUDE_BIN`, `COMPACT_CODEX_BIN` — the binaries (default `claude`, `codex` on `PATH`).
@@ -287,9 +292,46 @@ the binary to the `.exe` or the script). Each call gets an empty working directo
 holds the prompt), the prompt on stdin, and the call's deadline (`COMPACT_GLM_TIMEOUT_MS`), which also bounds the
 one-time `--help` check; at the deadline the child's process group is killed by pid, descendants included (Windows:
 `taskkill /T` while the CLI itself still runs). A failure is an error with a category (`CLI_TIMEOUT`, `CLI_EXIT`,
-`CLI_AUTH`, `CLI_BAD_OUTPUT`, `CLI_ERROR`, `CLI_SPAWN`, `CLI_SETUP`), never the CLI's output, which may quote the
+`CLI_AUTH`, `CLI_QUOTA`, `CLI_BAD_OUTPUT`, `CLI_ERROR`, `CLI_SPAWN`, `CLI_SETUP`), never the CLI's output, which may quote the
 material. Not logged in, not installed, or missing its isolation flags (`CLI_AUTH`, `CLI_SPAWN`, `CLI_SETUP`) is not
-retried unless a fallback is configured.
+retried unless a fallback is configured. At start the proxy logs the chain and an `ALARM summariser:` line for a CLI it
+cannot find on the `PATH` the child gets, or a node script (an npm-installed `codex`) with no `node` on that `PATH`:
+run by its full path it still cannot start, and every call would fail as `CLI_SETUP` (no help output), whose error then
+says the same.
+
+**The provider chain** (`chainOf`, `fetchGlm`). A call goes to the primary, then the fallbacks in order. Two kinds of
+failure move it on:
+
+- *busy*: any availability failure (429, 5xx, a timeout, a network error, GLM 1305 overloaded; for a CLI anything
+  but the answers below). The model is skipped for `COMPACT_GLM_FALLBACK_MINUTES` (15); the last model of the chain
+  never is.
+- *out of usage*: GLM 1113 (no balance or package), 1308 (5-hour limit), 1310 (longer limit); a CLI's own usage-limit
+  answer (`CLI_QUOTA`, read from its error text only: Claude Code's "You've hit your limit", "usage limit reached",
+  "credit balance is too low"; Codex's "You've hit your usage limit", `usage_limit_reached`). Every model on that
+  plan (all GLM models share the key; a CLI is its own login) is skipped at once; a limit that names one model
+  ("You've hit your Fable limit") skips that model only. The window lasts `COMPACT_QUOTA_MINUTES`, or until the reset the answer
+  states when that is sooner (GLM's `Retry-After`; Claude Code's `|<unix time>`; Codex's "try again in …"; at least
+  1 min). It is never longer: usage can come back before the stated reset (a login that switches account, a plan reset
+  by hand), and a refused probe per window costs nothing. Any other wording (Claude Code's "resets Dec 28, 3am (…)", a
+  clock time) is not read, and the window is `COMPACT_QUOTA_MINUTES`. The error text is never logged, only its status, type and code.
+
+When a window ends the next call tries the plan again; its answer clears the outage, another out-of-usage answer opens
+a new window. An answer to a call sent before the plan ran out is old news and closes nothing (as for the busy
+breaker). The state is in memory and shared by every part and conversation of the process. One attempt makes at most
+two calls that fail busy (out-of-usage answers cost nothing and do not count), so a part's attempts (4) are not
+multiplied by the chain. When every plan is out, no call is made: one `ALARM … no
+summariser can answer` line, the compaction fails at once (`NO_PROVIDER`), and the trigger does not hold requests over
+the hard cap: they are forwarded, the client's own compaction takes over, and the background trigger tries again when
+the first window ends.
+
+Part size follows the model that answers. Layout 3 and the merge plan their calls for the window of the model the chain
+would call first now (`answerChunkTokens`), not the smallest one; layouts 1 and 2 and the re-compaction keep their
+small chunks, within every model's window (`contextChunkTokens`). A model whose window cannot hold a call is skipped
+for it; when no model that can answer holds it, no call is made (`TOO_LARGE`) and layout 3 splits that part again at
+its assistant-turn boundaries for the smaller window, the pieces in its place, so every message is in exactly one call
+and in order. A run that cannot be split is sent whole, as before (with its ALARM); a merge that does not fit is not made
+and the stack is folded instead. Each compaction's log names the model of every call, which answered (`GLM answered
+by …`) and a `Summariser usage by provider:` line with each model's calls and tokens.
 
 - **claude-cli**: `claude -p --output-format json --model <m> --system-prompt-file <f> --tools= --strict-mcp-config
   --setting-sources= --safe-mode --no-session-persistence --disable-slash-commands`, prompt on stdin. No tools, no MCP

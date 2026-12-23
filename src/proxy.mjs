@@ -109,6 +109,12 @@ const compact = compactor?.compactWithEnv || null;
 // a GLM endpoint that would get the conversation in cleartext is refused at start, not at the first compaction
 if (compactor?.glmBaseUrl && process.env.GLM_BASE_URL) { try { compactor.glmBaseUrl(process.env.GLM_BASE_URL); } catch (e) { console.error(`${e.message}; refusing to start`); process.exit(2); } }
 const recompact = compactor?.recompactWithEnv || null;
+// the summariser chain, and a CLI it names that cannot start here, at start rather than at the first compaction
+if (compact && compactor?.summarizerProblemsWithEnv) {
+  const { chain, problems } = compactor.summarizerProblemsWithEnv();
+  if (chain.length > 1) console.error(`summariser chain: ${chain.join(' -> ')}`);
+  for (const p of problems) console.error(`ALARM summariser: ${p}`);
+}
 // the owner's messages in folded blocks as one summary per block (COMPACT_OWNER_DIGEST=1) and one-line pointers
 // (COMPACT_OWNER_POINTERS=1), both read at each call
 const pointers = compactor?.ownerMessagesWithEnv || compactor?.ownerPointersWithEnv || null;
@@ -162,6 +168,9 @@ const trigger = store && new Trigger({
   // separated by "|": the role file by that name when the first message is no longer the opener. Unset = none.
   openerLeads: String(process.env.COMPACT_OPENER_LEADS || '').split('|').map((x) => x.trim()).filter(Boolean),
 });
+
+// every summariser out of usage: requests over the hard cap are not held for a compaction that cannot be answered
+if (trigger) trigger.outage = compactor?.summarizerOutageWithEnv || null;
 
 let seq = 0;
 const notedDrops = new Map(); // `${session}|${path}` -> largest thinking-drop count seen on a request no rule was applied to
