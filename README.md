@@ -100,7 +100,8 @@ Backends can be chained so compaction keeps working when one runs out of usage: 
 comma-separated list, tried in order, for example `COMPACT_BACKEND=glm` with
 `COMPACT_BACKEND_FALLBACK=claude-cli:sonnet,codex-cli`. A provider that answers "out of usage" is skipped, with every
 model on the same plan (a limit that names one model skips only that model), for `COMPACT_QUOTA_MINUTES` (default 60,
-shorter when it states a sooner reset); a busy one for 15 minutes. In a chain of CLIs, set each one's window with
+shorter when it states a sooner reset), and so is a CLI in the chain that is not logged in or cannot start; a busy
+one for 15 minutes. In a chain of CLIs, set each one's window with
 `COMPACT_CLAUDE_CONTEXT_TOKENS` / `COMPACT_CODEX_CONTEXT_TOKENS` (they override `COMPACT_BACKEND_CONTEXT_TOKENS`).
 When none can answer, the log says so once and requests are forwarded without waiting for a compaction. When the proxy
 runs as a service, set `COMPACT_CLAUDE_BIN` / `COMPACT_CODEX_BIN` to full paths if the service `PATH` lacks them, and

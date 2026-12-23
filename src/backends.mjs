@@ -289,14 +289,22 @@ const AUTH = /not logged in|please run \/login|\blogin\b.*required|invalid api k
 // limit", usage_limit_reached, "quota exceeded", "credits depleted"). Read only from the CLI's error text (stderr, an
 // error result, an error event), never from an answer, which may quote a conversation about limits. CLI_QUOTA carries
 // the reset time when the text states one, never the text itself.
-const QUOTA = /hit your (?:[a-z-]+ )?(?:usage )?limit|usage limit|usage_limit_reached|credit balance (?:is )?too low|out of (?:extra )?usage|out of usage credits|quota exceeded|insufficient_quota|credits depleted|spend limit/i;
+// "hit your <up to three words> limit": none, a plan's ("5-hour", "weekly"), a model's ("Fable", "Opus 4.5"), or both
+// ("Opus weekly"); "<period> limit reached" with up to two words before it
+const HIT = /hit your ((?:[\w.-]+ ){0,3})limit/i;
+const REACHED = /((?:[\w.-]+ ){0,2})(?:5-hour|five-hour|weekly|session|daily|monthly|hourly) limit reached/i;
+const QUOTA = new RegExp(`${HIT.source}|${REACHED.source}|usage limit|usage_limit_reached|credit balance (?:is )?too low|out of (?:extra )?usage|out of usage credits|quota exceeded|insufficient_quota|credits depleted|spend limit`, 'i');
 const UNIT_MS = { s: 1000, m: 60000, h: 3600000, d: 86400000 };
 // "You've hit your Fable limit" (Claude Code, seen live 2026-12-23) is one model's limit, not the login's: the other
-// models may still answer. A word other than these before "limit" names a model.
-const PLAN_LIMIT_WORDS = new Set(['usage', 'session', 'weekly', 'daily', 'monthly', 'hourly', '5-hour', 'spend', 'extra']);
+// models may still answer. A word before "limit" other than these (a plan's period, a plan's or the CLI's name) names a
+// model: "Opus 4.5", "Opus weekly"; "5-hour", "weekly", "usage" alone are the plan's.
+const PLAN_LIMIT_WORDS = new Set(['usage', 'session', 'weekly', 'daily', 'monthly', 'hourly', '5-hour', 'five-hour', 'spend', 'extra',
+  'the', 'your', 'a', 'claude', 'code', 'codex', 'chatgpt', 'pro', 'max', 'plus', 'plan', 'account', 'rate', 'error:']);
 export function quotaScope(text) {
-  const m = /hit your (?:(\S+) )?(?:usage )?limit/i.exec(String(text || ''));
-  return m && m[1] && !PLAN_LIMIT_WORDS.has(m[1].toLowerCase()) && !/^(?:monthly|weekly)$/i.test(m[1]) ? 'model' : 'plan';
+  const t = String(text || '');
+  const m = HIT.exec(t) ?? REACHED.exec(t);
+  const words = (m?.[1] || '').trim().split(/\s+/).filter(Boolean);
+  return words.some((w) => !PLAN_LIMIT_WORDS.has(w.toLowerCase())) ? 'model' : 'plan';
 }
 // "…usage limit reached|1767225600" (Claude Code, unix seconds) or "try again in 2 days 3 hours 5 minutes" (Codex);
 // any other wording (Claude Code's "resets Dec 28, 3am (<zone>)", a clock time) gives null, and the caller's default

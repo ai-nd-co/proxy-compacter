@@ -2403,7 +2403,8 @@ export class Trigger {
       .catch((e) => { this.log(`[compact] ${session} failed: ${e.message}`); s.nextTryAt = retryAt(e, this.retryMs); return null; });
   }
 
-  // While every summariser of the chain is out of usage: { until, plans }, logged once per outage; else null. `outage`
+  // While every summariser of the chain is out of usage or unusable: { until, plans, reasons }, logged once per outage
+  // (each plan with its reason: "out of usage", "not logged in (CLI_AUTH)", …); else null. `outage`
   // (set by the proxy after construction: the compactor's summarizerOutageWithEnv) reads the summariser's own state.
   summarizerOut() {
     let o = null;
@@ -2411,7 +2412,10 @@ export class Trigger {
     if (!o || !Number.isFinite(o.until)) { this.outageLogged = null; return null; }
     if (this.outageLogged !== o.until) {
       this.outageLogged = o.until;
-      this.log(`[compact] no summariser can answer (${(o.plans || []).join(', ') || 'every provider'} out of usage) until ${new Date(o.until).toISOString()}: requests over the hard cap are forwarded at once and the client's own compaction takes over; compaction is tried again then`);
+      const plans = o.plans || [];
+      const why = plans.length && o.reasons && plans.some((p) => o.reasons[p] && o.reasons[p] !== 'out of usage')
+        ? plans.map((p) => `${p} ${o.reasons[p] || 'out of usage'}`).join(', ') : `${plans.join(', ') || 'every provider'} out of usage`;
+      this.log(`[compact] no summariser can answer (${why}) until ${new Date(o.until).toISOString()}: requests over the hard cap are forwarded at once and the client's own compaction takes over; compaction is tried again then`);
     }
     return o;
   }

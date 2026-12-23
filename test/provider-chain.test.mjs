@@ -7,11 +7,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import http from 'node:http';
+import { spawn } from 'node:child_process';
 // namespace imports: run against an older src (to show which behaviour is new), a missing export fails its own test only
 import * as compactor from '../src/compactor.mjs';
 import * as backends from '../src/backends.mjs';
 const { compact, compactWithEnv, summarizerFromEnv, glmFromEnv, summarizerOutage, summarizerOutageWithEnv, summarizerProblemsWithEnv,
-  resetGlmFallback, quotaOf, chainOf, contextChunkTokens, answerChunkTokens } = compactor;
+  resetGlmFallback, quotaOf, chainOf, contextChunkTokens, answerChunkTokens, mergeOldest, OPEN_HEADING, FILES_HEADING } = compactor;
 const { claudeCliBackend, codexCliBackend, renderMessages, backendError, fitChunkTokens, quotaResetAt, quotaScope, resetHelpCache, cliProblem } = backends;
 import { RuleStore, Trigger } from '../src/trigger.mjs';
 
@@ -112,7 +114,7 @@ test('chain of three: GLM out of usage, then Claude out of usage, Codex answers 
   assert.ok(logs.some((x) => /claude-cli:m out of usage \(BackendError CLI_QUOTA\); claude-cli skipped until \S+; retrying this call on codex-cli:m/.test(x)), logs.join('\n'));
   // which provider wrote it, and what each used
   assert.ok(logs.includes('GLM answered by codex-cli:m in 1 call(s)'), logs.join('\n'));
-  assert.ok(logs.some((x) => /^Summariser usage by provider: glm-5\.4 1 call\(s\), 0 in \/ 0 out; claude-cli:m 1 call\(s\), 0 in \/ 0 out; codex-cli:m 1 call\(s\), 7 in \/ 3 out$/.test(x)), logs.join('\n'));
+  assert.ok(logs.some((x) => /^Summariser usage by provider: glm-5\.4 1 call\(s\), 0 in \(0 cached, 0 cache write\) \/ 0 out; claude-cli:m 1 call\(s\), 0 in \(0 cached, 0 cache write\) \/ 0 out; codex-cli:m 1 call\(s\), 7 in \(0 cached, 0 cache write\) \/ 3 out$/.test(x)), logs.join('\n'));
 });
 
 test('chain of three through compactWithEnv and the fake CLIs: COMPACT_BACKEND_FALLBACK is an ordered list', async (t) => {
@@ -180,7 +182,7 @@ test('a stated reset only shortens the window: 3 days away gives COMPACT_QUOTA_M
   assert.ok(Math.abs(summarizerOutage(glm).until - (t0 + 30 * 60000)) < 5000, 'never longer than glm.quotaMs');
 });
 
-test('the window ends: the plan is tried again, its answer closes the outage, and a new outage alarms again', async () => {
+test('the window ends: the plan is tried again, and its answer closes the outage', async () => {
   let out = true;
   const claude = memBackend('claude-cli', () => ({}));
   const { glm, models } = chain((m, b) => (out ? glmFail(429, quotaBody('1113')) : glmOk(b)), [claude], { quotaMs: 60 });
@@ -338,11 +340,14 @@ test('a missing CLI is named at startup: not found, or a node script with no nod
   Object.assign(process.env, { COMPACT_BACKEND: 'glm', COMPACT_BACKEND_FALLBACK: 'claude-cli,codex-cli', COMPACT_CLAUDE_BIN: path.join(root, 'no-such-claude'), COMPACT_CODEX_BIN: CODEX(), PATH: empty });
   const { chain: c, problems } = summarizerProblemsWithEnv();
   assert.deepEqual(c, ['glm-5.4', 'claude-cli:sonnet', 'codex-cli:default']);
-  assert.equal(problems.length, 2, problems.join('\n'));
   assert.match(problems[0], /^claude-cli: .*no-such-claude not found on PATH \(set COMPACT_CLAUDE_BIN to its full path\)$/);
-  assert.match(problems[1], /^codex-cli: fake-codex\.mjs is a node script and node is not on the PATH it gets/);
+  // a script run by its shebang: not how Windows starts one, so the node-script case is checked elsewhere only
+  if (process.platform !== 'win32') {
+    assert.equal(problems.length, 2, problems.join('\n'));
+    assert.match(problems[1], /^codex-cli: fake-codex\.mjs is a node script and node is not on the PATH it gets/);
+  }
   process.env.PATH = saved.PATH;
-  assert.equal(cliProblem('codex-cli', CODEX()), null, 'with node on PATH: fine');
+  if (process.platform !== 'win32') assert.equal(cliProblem('codex-cli', CODEX()), null, 'with node on PATH: fine');
   assert.equal(cliProblem('claude-cli', 'surely-not-a-binary-here'), 'claude-cli: surely-not-a-binary-here not found on PATH (set COMPACT_CLAUDE_BIN to its full path)');
 });
 
@@ -392,7 +397,7 @@ test('claude-cli: "You\'ve hit your Fable limit · resets Dec 28, 3am (Asia/Toky
     ['model', 'plan', 'plan', 'plan', 'plan']);
 });
 
-test('codex run by its full path with no node on the child PATH: the CLI_SETUP error says why', async () => {
+test('codex run by its full path with no node on the child PATH: the CLI_SETUP error says why', { skip: process.platform === 'win32' && 'a script runs by its shebang only off Windows' }, async () => {
   const empty = fs.mkdtempSync(path.join(root, 'nopath-'));
   const b = codexCliBackend({ bin: CODEX(), env: { ...cliEnv(), PATH: empty } });
   await assert.rejects(b.complete({ system: 's', messages: [{ role: 'user', content: 'x' }], timeoutMs: 20000 }),
@@ -465,4 +470,282 @@ test('idle wake: with no provider able to answer, the request is not held and no
   t.outage = () => null;
   const r2 = await t.idleWake('abc-1', body, { idleMs: 5000, context: () => ({ tokens: 50000, source: 'estimate' }) });
   assert.ok(r2 && compactions === 1, `outcome ${r2?.outcome}`);
+});
+
+// --- audit round 1 ---------------------------------------------------------------------------------------------------
+const only = (x) => ({ fallbackModels: [x.b.label], fallbackModel: x.b.label });
+const busyBody = '{"type":"error","error":{"type":"overloaded_error","message":"busy"}}';
+const roundsOf = (prompts) => prompts.flatMap((p) => [...p.matchAll(/checking PR #41, round (\d+)/g)].map((m) => Number(m[1])));
+const upTo = (n) => Array.from({ length: n }, (_, i) => i);
+
+test('busy, not out: GLM 529 and a fallback that holds less; the part is split for the fallback at once', async () => {
+  const claude = memBackend('claude-cli', () => ({}), { contextTokens: 84000 });
+  const { glm, models } = chain(() => glmFail(529, busyBody), [claude], only(claude));
+  const msgs = span3(6, 1000);
+  const logs = [];
+  const r = await compact({ messages: msgs, keepHead: 2, cut: msgs.length, glm, layout: 3, archive: ARCH, log: (x) => logs.push(x) });
+  assert.deepEqual(models, ['glm-5.4'], 'GLM asked once, then passed over while busy');
+  assert.ok(claude.prompts.length >= 2, `${claude.prompts.length} Claude calls`);
+  assert.deepEqual(roundsOf(claude.prompts), upTo(6), 'every round once, in order');
+  assert.deepEqual(r.stats.models, [claude.b.label]);
+  assert.ok(logs.some((x) => /split into \d+ calls for it/.test(x)), logs.join('\n'));
+});
+
+test('busy on a correction: the usable first answer is kept, not thrown away by a split', async () => {
+  const claude = memBackend('claude-cli', () => ({}), { contextTokens: 84000 });
+  // the first answer has no open-items section (sent back once); its correction meets a busy GLM
+  const { glm, models } = chain((m, b, n) => (n === 1 ? glmOk(b) : glmFail(529, busyBody)), [claude], { ...only(claude), attempts: 2 });
+  const msgs = span3(6, 1000);
+  const logs = [];
+  const r = await compact({ messages: msgs, keepHead: 2, cut: msgs.length, glm, layout: 3, archive: ARCH, openItems: [], log: (x) => logs.push(x) });
+  assert.deepEqual(models, ['glm-5.4', 'glm-5.4'], 'the answer and its correction');
+  assert.equal(claude.prompts.length, 0, 'no split, no call to the smaller model');
+  assert.ok(!logs.some((x) => /split into/.test(x)), logs.join('\n'));
+  assert.ok(logs.some((x) => /correction did not complete .*keeping the earlier notes/.test(x)), logs.join('\n'));
+  assert.ok(r.blocks[0].items.some((it) => it.kind === 'work-summary' && it.text.includes('from glm')), "GLM's first notes kept");
+});
+
+test('a CLI that cannot answer at all (not logged in) gets a skip window: GLM out of usage + Claude logged out is no provider, each named for its reason', async () => {
+  const claude = memBackend('claude-cli', () => { throw backendError('CLI_AUTH', 'claude-cli is not logged in'); });
+  const { glm, models } = chain(() => glmFail(429, quotaBody('1113')), [claude], { ...only(claude), attempts: 4, retryBaseMs: 2000 });
+  const logs = [];
+  const t0 = Date.now();
+  await assert.rejects(compact({ messages: span(), keepHead: 1, cut: 3, glm, log: (x) => logs.push(x) }),
+    (e) => e.code === 'NO_PROVIDER' && /glm out of usage, claude-cli not logged in \(CLI_AUTH\)/.test(e.message));
+  assert.ok(Date.now() - t0 < 1500, 'no back-off, no retries');
+  assert.deepEqual([models.length, claude.prompts.length], [1, 1]);
+  assert.ok(logs.some((x) => /claude-cli:m not logged in \(CLI_AUTH\) \(BackendError CLI_AUTH\); claude-cli skipped until/.test(x)), logs.join('\n'));
+  const alarms = logs.filter((x) => x.startsWith('ALARM'));
+  assert.equal(alarms.length, 1, logs.join('\n'));
+  assert.match(alarms[0], /no summariser can answer: glm out of usage until \S+, claude-cli not logged in \(CLI_AUTH\) until \S+;/);
+  assert.deepEqual(summarizerOutage(glm).reasons, { glm: 'out of usage', 'claude-cli': 'not logged in (CLI_AUTH)' });
+  // the window is COMPACT_QUOTA_MINUTES (default 60)
+  assert.ok(Math.abs(summarizerOutage(glm).until - (t0 + 3600000)) < 5000);
+  await assert.rejects(compact({ messages: span(), keepHead: 1, cut: 3, glm }), (e) => e.code === 'NO_PROVIDER');
+  assert.deepEqual([models.length, claude.prompts.length], [1, 1], 'no call while both windows last');
+  // a CLI with no fallback: its error as before, no window
+  resetGlmFallback();
+  const solo = { model: claude.b.label, backends: { [claude.b.label]: claude.b }, fallbackModel: null, attempts: 3, retryBaseMs: 1 };
+  await assert.rejects(compact({ messages: span(), keepHead: 1, cut: 3, glm: solo }), (e) => e.code === 'CLI_AUTH');
+  assert.equal(summarizerOutage(solo), null);
+});
+
+test("claude-cli limit wordings: 5-hour, weekly, a model name with digits or two words, '… limit reached'; the scope follows the words", async () => {
+  const cases = [
+    ["You've hit your 5-hour limit · resets 3pm", 'plan'], ["You've hit your weekly limit", 'plan'],
+    ["You've hit your Opus 4.5 limit · resets 3pm", 'model'], ["You've hit your Opus weekly limit", 'model'],
+    ['5-hour limit reached ∙ resets 3pm', 'plan'], ['Weekly limit reached', 'plan'], ['Session limit reached', 'plan'],
+    ['Daily limit reached', 'plan'], ['Monthly limit reached', 'plan'], ['Opus weekly limit reached', 'model'],
+  ];
+  for (const [text, scope] of cases) {
+    const b = claudeCliBackend({ bin: CLAUDE(), env: cliEnv({ FAKE_CLAUDE_MODE: 'quota-text', FAKE_QUOTA_TEXT: text }) });
+    await assert.rejects(b.complete({ system: 's', messages: [{ role: 'user', content: 'x' }], timeoutMs: 20000 }),
+      (e) => { assert.equal(e.code, 'CLI_QUOTA', text); assert.equal(e.scope ?? 'plan', scope, text); return true; });
+    assert.equal(quotaScope(text), scope, text);
+  }
+});
+
+test('an answer to a call sent after the refused one closes the window (two parts: one refused, the later one answered)', async () => {
+  const claude = memBackend('claude-cli', () => ({}));
+  const delay = (ms, v) => new Promise((r) => setTimeout(() => r(v), ms));
+  const { glm, models } = chain((m, b, n) => (n === 1 ? delay(40, glmFail(429, quotaBody('1308'))) : n === 2 ? delay(120, glmOk(b)) : glmOk(b)), [claude], only(claude));
+  const logs = [];
+  const runs = await Promise.all([0, 1].map(() => compact({ messages: span(), keepHead: 1, cut: 3, glm, log: (x) => logs.push(x) })));
+  assert.deepEqual(runs.map((r) => r.stats.models[0]).sort(), [claude.b.label, 'glm-5.4'].sort());
+  assert.ok(logs.some((x) => /glm answers again; its out-of-usage window is closed/.test(x)), logs.join('\n'));
+  assert.equal(summarizerOutage(glm), null);
+  await compact({ messages: span(), keepHead: 1, cut: 3, glm });
+  assert.deepEqual(models, ['glm-5.4', 'glm-5.4', 'glm-5.4'], 'GLM first again, at once');
+});
+
+test('after a window ends a new outage alarms again; a success then closes it', async () => {
+  let out = true;
+  const { glm, models } = chain((m, b) => (out ? glmFail(429, quotaBody('1113')) : glmOk(b)), [], { fallbackModels: undefined, quotaMs: 60 });
+  const logs = [];
+  await assert.rejects(compact({ messages: span(), keepHead: 1, cut: 3, glm, log: (x) => logs.push(x) }), (e) => e.code === 'NO_PROVIDER');
+  await new Promise((r) => setTimeout(r, 100));
+  await assert.rejects(compact({ messages: span(), keepHead: 1, cut: 3, glm, log: (x) => logs.push(x) }), (e) => e.code === 'NO_PROVIDER');
+  assert.equal(logs.filter((x) => /^ALARM .*no summariser can answer/.test(x)).length, 2, logs.join('\n'));
+  assert.ok(logs.some((x) => /the out-of-usage window for glm is over; trying it again/.test(x)));
+  out = false;
+  await new Promise((r) => setTimeout(r, 100));
+  const r = await compact({ messages: span(), keepHead: 1, cut: 3, glm });
+  assert.deepEqual(r.stats.models, ['glm-5.4']);
+  assert.equal(summarizerOutage(glm), null);
+  assert.equal(models.length, 3);
+});
+
+test('the usage-by-provider line counts cached and cache-write tokens per provider', async () => {
+  const claude = memBackend('claude-cli', () => ({ usage: { input_tokens: 2, output_tokens: 9, cache_read_input_tokens: 150000, cache_creation_input_tokens: 4000 } }));
+  const { glm } = chain(() => glmFail(429, quotaBody('1113')), [claude], only(claude));
+  const logs = [];
+  await compact({ messages: span(), keepHead: 1, cut: 3, glm, log: (x) => logs.push(x) });
+  assert.ok(logs.includes('Summariser usage by provider: glm-5.4 1 call(s), 0 in (0 cached, 0 cache write) / 0 out; claude-cli:m 1 call(s), 2 in (150000 cached, 4000 cache write) / 9 out'), logs.join('\n'));
+});
+
+test("a spent plan's Retry-After does not delay the retry of a busy model", async () => {
+  const codex = memBackend('codex-cli', (n) => { if (n === 1) throw backendError('CLI_EXIT', 'codex-cli exited 1'); return {}; });
+  const { glm } = chain(() => glmFail(429, quotaBody('1308'), '3600'), [codex], { ...only(codex), attempts: 2 });
+  const logs = [];
+  let timer;
+  const r = await Promise.race([compact({ messages: span(), keepHead: 1, cut: 3, glm, log: (x) => logs.push(x) }),
+    new Promise((_, no) => { timer = setTimeout(() => no(new Error('waited on the spent plan\'s Retry-After')), 5000); })]).finally(() => clearTimeout(timer));
+  assert.deepEqual(r.stats.models, [codex.b.label]);
+  assert.equal(codex.prompts.length, 2);
+});
+
+test('a piece of a part split again is told which piece it is, in the prompt and the log', async () => {
+  const claude = memBackend('claude-cli', () => ({}), { contextTokens: 84000 });
+  const { glm } = chain(() => glmFail(429, quotaBody('1113')), [claude]);
+  const msgs = span3(6, 1000);
+  const logs = [];
+  await compact({ messages: msgs, keepHead: 2, cut: msgs.length, glm, layout: 3, archive: ARCH, log: (x) => logs.push(x) });
+  const n = claude.prompts.length;
+  assert.ok(n >= 2);
+  claude.prompts.forEach((p, i) => {
+    assert.ok(p.includes(`compress (part 1 of 1, piece ${i + 1} of ${n})`), `piece ${i + 1}: ${p.slice(0, 200)}`);
+    assert.ok(p.includes(`END OF EXCERPT (part 1 of 1, piece ${i + 1} of ${n}).`));
+  });
+  for (let i = 1; i <= n; i++) assert.ok(logs.some((x) => x.startsWith(`part 1/1 piece ${i}/${n}: GLM call 1 claude-cli:m`)), `log of piece ${i}\n${logs.join('\n')}`);
+  // an unsplit part's prompt is as it was
+  resetGlmFallback();
+  const plain = memBackend('claude-cli', () => ({}));
+  const g2 = chain(() => glmFail(429, quotaBody('1113')), [plain]).glm;
+  await compact({ messages: msgs, keepHead: 2, cut: msgs.length, glm: g2, layout: 3, archive: ARCH });
+  assert.ok(!/piece/.test(plain.prompts[0].slice(0, 400)) && plain.prompts[0].includes('given to you to compress.'), plain.prompts[0].slice(0, 300));
+});
+
+test('layout 3 logs "window is over": a read-only lookup does not drop the ended window first', async () => {
+  let out = true;
+  const claude = memBackend('claude-cli', () => ({}));
+  const { glm } = chain((m, b) => (out ? glmFail(429, quotaBody('1113')) : glmOk(b)), [claude], { quotaMs: 60 });
+  const msgs = span3(4, 200);
+  await compact({ messages: msgs, keepHead: 2, cut: msgs.length, glm, layout: 3, archive: ARCH });
+  out = false;
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(summarizerOutage(glm), null, 'a lookup in between (the trigger reads it)');
+  answerChunkTokens(glm);
+  const logs = [];
+  const r = await compact({ messages: msgs, keepHead: 2, cut: msgs.length, glm, layout: 3, archive: ARCH, log: (x) => logs.push(x) });
+  assert.deepEqual(r.stats.models, ['glm-5.4']);
+  assert.ok(logs.some((x) => /the out-of-usage window for glm is over; trying it again/.test(x)), logs.join('\n'));
+});
+
+test('nested split: a piece split for Claude meets Claude out of usage and is split again for Codex', async () => {
+  const claude = memBackend('claude-cli', () => { throw backendError('CLI_QUOTA', 'claude-cli is out of usage'); }, { contextTokens: 90000 });
+  const codex = memBackend('codex-cli', () => ({}), { contextTokens: 84000 });
+  const { glm } = chain(() => glmFail(429, quotaBody('1113')), [claude, codex]);
+  const msgs = span3(16, 1000);
+  const logs = [];
+  const r = await compact({ messages: msgs, keepHead: 2, cut: msgs.length, glm, layout: 3, archive: ARCH, log: (x) => logs.push(x) });
+  assert.equal(claude.prompts.length, 1, 'Claude refused the first piece, then was skipped');
+  assert.ok(logs.some((x) => /^part 1\/1: .*split into \d+ calls for it/.test(x)), logs.join('\n'));
+  assert.ok(logs.some((x) => /^part 1\/1 piece 1\/\d+: .*split into \d+ calls for it/.test(x)), logs.join('\n'));
+  assert.deepEqual(roundsOf(codex.prompts), upTo(16), 'every round once, in order');
+  assert.ok(codex.prompts[0].includes('(part 1 of 1, piece 1 of '), codex.prompts[0].slice(0, 300));
+  assert.match(codex.prompts[0], /piece 1 of \d+, piece 1 of \d+\)/);
+  assert.equal(r.blocks[0].items.filter((it) => it.kind === 'work-summary').length, codex.prompts.length);
+  assert.deepEqual(r.stats.models, [codex.b.label]);
+});
+
+test('forced send: one round larger than the only window left is sent whole, with an ALARM', async () => {
+  const claude = memBackend('claude-cli', () => ({}), { contextTokens: 84000 });
+  const { glm } = chain(() => glmFail(429, quotaBody('1113')), [claude]);
+  const ids = upTo(6).map((i) => `toolu_${i}`);
+  const msgs = [{ role: 'user', content: 'opening: you run the review track' }, { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }, { role: 'user', content: [{ type: 'text', text: 'watch PR #41' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'checking PR #41, round 0' }, ...ids.map((id) => ({ type: 'tool_use', id, name: 'Bash', input: { command: `cat /srv/app/${id}.log` } }))] },
+    { role: 'user', content: ids.map((id) => ({ type: 'tool_result', tool_use_id: id, content: `log ${'line of the log '.repeat(400)}` })) }];
+  const logs = [];
+  const r = await compact({ messages: msgs, keepHead: 2, cut: msgs.length, glm, layout: 3, archive: ARCH, log: (x) => logs.push(x) });
+  assert.ok(logs.some((x) => /^ALARM part 1\/1(?: piece \d+\/\d+)?: one message run of ~\d+ tokens is larger than the summariser that answers now holds \(about 4000\) and cannot be split; sent whole/.test(x)), logs.join('\n'));
+  assert.equal(claude.prompts.length, 1);
+  assert.deepEqual(r.stats.models, [claude.b.label]);
+});
+
+test('a split with open items and file picks: each piece is asked for both, and the block carries what every piece found', async () => {
+  const claude = memBackend('claude-cli', (n, p) => {
+    const rounds = [...p.matchAll(/checking PR #41, round (\d+)/g)].map((m) => m[1]);
+    return { text: `Task: watch PR #41.\n- checked PR #41 rounds ${rounds.join(', ')} with gh pr view; state OPEN ${'and the log said so '.repeat(30)}\n${OPEN_HEADING}\nClosed: none\n- WAITS: PR #41 review after round ${rounds.at(-1)} (no reply yet)\n${FILES_HEADING}\n- /srv/app/a.js` };
+  }, { contextTokens: 84000 });
+  const { glm } = chain(() => glmFail(429, quotaBody('1113')), [claude]);
+  const msgs = span3(6, 1000);
+  const logs = [];
+  const r = await compact({ messages: msgs, keepHead: 2, cut: msgs.length, glm, layout: 3, archive: ARCH, openItems: [], pickFiles: 3, log: (x) => logs.push(x) });
+  const n = claude.prompts.length;
+  assert.ok(n >= 2, `${n} pieces`);
+  for (const p of claude.prompts) assert.ok(p.includes(OPEN_HEADING) && p.includes(FILES_HEADING), 'each piece asked for both sections');
+  const text = JSON.stringify(r.blocks[0]);
+  const last = claude.prompts.map((p) => [...p.matchAll(/checking PR #41, round (\d+)/g)].at(-1)[1]);
+  for (const k of last) assert.ok(text.includes(`PR #41 review after round ${k}`), `open item of the piece ending at round ${k}\n${text.slice(0, 2000)}`);
+  // each piece's pick is kept (one per piece, as for any part of several calls; the proxy reads a file once)
+  assert.deepEqual([...new Set(r.files.map((f) => f.path))], ['/srv/app/a.js']);
+  // one summary per piece, and the open-items list
+  assert.equal(r.blocks[0].items.filter((it) => it.kind === 'work-summary').length, n + 1);
+});
+
+test('merge planning along the chain: the merge is planned for the model that answers now', async () => {
+  const notes = (i) => `Task: part ${i}.\n- worked on /srv/app/part${i}.js ${'and checked the build '.repeat(900)}`;
+  const block3 = (i) => ({ header: 'H3', layout: 2, attrs: { archive: `/x/00${i}00-00${i}99.md`, turns: `T${i}00-T${i}99` }, recompacted: 0, items: [{ kind: 'work-summary', text: notes(i) }] });
+  const stack = () => [1, 2, 3, 4, 5, 6].map(block3);
+  const claude = memBackend('claude-cli', () => ({}), { contextTokens: 84000 });
+  let answer = (b) => glmOk(b);
+  const { glm, models } = chain((m, b) => answer(b), [claude], only(claude));
+  // GLM answers: merged by GLM in one call (the notes are larger than Claude holds)
+  const r = await mergeOldest({ blocks: stack(), budgetTokens: 1000, keepNewest: 3, glm });
+  assert.equal(r.blocks.length, 4);
+  assert.deepEqual(models, ['glm-5.4']);
+  // GLM busy on the merge call: Claude cannot hold it; no call to Claude, the merge fails (the caller folds)
+  answer = () => glmFail(529, busyBody);
+  await assert.rejects(mergeOldest({ blocks: stack(), budgetTokens: 1000, keepNewest: 3, glm }));
+  assert.equal(claude.prompts.length, 0);
+  // GLM out of usage: planned for Claude, which holds less; not merged, no call at all
+  resetGlmFallback();
+  answer = () => glmFail(429, quotaBody('1113'));
+  await compact({ messages: span(), keepHead: 1, cut: 3, glm });
+  const before = models.length;
+  await assert.rejects(mergeOldest({ blocks: stack(), budgetTokens: 1000, keepNewest: 3, glm }), /do not fit one call of the summariser \(about 4000\)/);
+  assert.equal(models.length, before, 'no GLM call');
+  assert.equal(claude.prompts.length, 1, 'only the compaction that found GLM out');
+});
+
+// --- the proxy, a real process: every summariser out, a request over the hard cap is forwarded at once -------------
+test('proxy: with no summariser able to answer, a request over the hard cap is forwarded at once, no compaction started', async (t) => {
+  const listen = (srv) => new Promise((r) => srv.listen(0, '127.0.0.1', () => r(srv.address().port)));
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
+      seen.push(JSON.parse(b));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 10 } }));
+    });
+  });
+  const upPort = await listen(upstream);
+  const probe = http.createServer(); const proxyPort = await listen(probe); probe.close();
+  const store = fs.mkdtempSync(path.join(root, 'proxy-store-'));
+  const proc = spawn(process.execPath, [path.join(here, '..', 'src', 'proxy.mjs')], {
+    env: { ...process.env, PORT: String(proxyPort), UPSTREAM: `http://127.0.0.1:${upPort}`, STORE_DIR: store,
+      COMPACTOR: path.join(here, 'fixtures', 'outage-compactor.mjs'), COMPACT_TEST_DELAY_MS: '5000', COMPACT_HARD_CAP: '2000', COMPACT_TRIGGER: '1000000000' },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  let log = ''; proc.stderr.on('data', (c) => (log += c));
+  t.after(() => { proc.kill(); upstream.close(); });
+  const until = async (cond, ms = 15000) => { const end = Date.now() + ms; while (!cond()) { if (Date.now() > end) throw new Error(`timed out waiting\n${log}`); await new Promise((r) => setTimeout(r, 25)); } };
+  await until(() => log.includes('proxy on'));
+  const messages = [{ role: 'user', content: [{ type: 'text', text: 'context' }] }];
+  for (let i = 0; i < 20; i++) messages.push({ role: 'assistant', content: [{ type: 'text', text: `answer ${i} ${'x'.repeat(400)}` }] }, { role: 'user', content: [{ type: 'text', text: `question ${i}` }] });
+  const body = JSON.stringify({ model: 'm', metadata: { user_id: JSON.stringify({ session_id: 'e2e-out' }) }, tools: [{ name: 'T' }], messages, stream: false });
+  const t0 = Date.now();
+  const status = await new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port: proxyPort, path: '/v1/messages', method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer test' } },
+      (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+    req.on('error', () => resolve('error'));
+    req.end(body);
+  });
+  assert.equal(status, 200);
+  assert.ok(Date.now() - t0 < 3000, `forwarded after ${Date.now() - t0} ms`);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].messages.length, messages.length, 'forwarded as it came, not compacted');
+  assert.match(log, /no summariser can answer \(glm out of usage, claude-cli not logged in \(CLI_AUTH\)\) until/);
+  assert.ok(!log.includes('outage stub: compaction started'), log);
+  assert.ok(!/blocking compaction, forwarded estimate/.test(log), log);
 });

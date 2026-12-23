@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // A stand-in for the `claude` CLI in print mode (test/backends.test.mjs). FAKE_CLAUDE_MODE: ok (default) | sleep |
-// orphan | exit1 | okexit1 | auth | malformed | error | quota | quota-model | quota-epoch | okexit1-usage. FAKE_CLI_RECORD: a directory each run writes <pid>.json into (argv, cwd, stdin, the
+// orphan | exit1 | okexit1 | auth | malformed | error | quota | quota-model | quota-epoch | quota-text (FAKE_QUOTA_TEXT as the error result) | okexit1-usage. FAKE_CLI_RECORD: a directory each run writes <pid>.json into (argv, cwd, stdin, the
 // env names that matter, the system prompt file's text). FAKE_HELP=minimal prints a help without the optional flags.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -52,6 +52,7 @@ process.stdin.on('end', () => {
   if (mode === 'quota') { console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: "You've hit your limit · resets 3pm (SECRET-MATERIAL)" })); process.exit(1); }
   // one model's own limit, as seen live (2026-12-23): the other models may still answer
   if (mode === 'quota-model') { console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: "You've hit your Fable limit · resets Dec 28, 3am (Asia/Tokyo)\nSwitch to another model to continue." })); process.exit(1); }
+  if (mode === 'quota-text') { console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: process.env.FAKE_QUOTA_TEXT })); process.exit(1); }
   if (mode === 'quota-epoch') { console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: `Claude AI usage limit reached|${process.env.FAKE_RESET_EPOCH}` })); process.exit(1); }
   // an answer that talks about usage limits, from a run that then failed: not an out-of-usage answer
   if (mode === 'okexit1-usage') { console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'the agent hit your usage limit check' })); process.exit(1); }

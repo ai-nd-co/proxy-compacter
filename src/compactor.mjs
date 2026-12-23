@@ -1704,15 +1704,19 @@ const glmRecovered = new Map();   // model -> the seq of its newest answered cal
 //                  glm.quotaMs (COMPACT_QUOTA_MINUTES, default 60), or until the reset the answer states when that is
 //                  sooner (at least 1 min). Never longer: usage can come back before the stated reset (a login that
 //                  switches account on its own, a plan reset by hand), and one refused probe per window costs nothing.
-// A later answer from a model of the plan, to a call sent after it ran out, closes the window. When every plan of the
-// chain is out, no call is made (NO_PROVIDER): one ALARM is logged, the compaction fails at once, and the trigger
-// forwards requests over the hard cap without holding them (summarizerOutage) until the first window ends.
+//   unusable       a CLI that is not logged in, not installed or cannot run isolated (CLI_AUTH, CLI_SPAWN, CLI_SETUP):
+//                  its plan is skipped for glm.quotaMs as well, and named for what it is, not as out of usage.
+// An answer from the plan to a call sent after the refused one (a part already on its way) closes the window. When
+// every model of the chain is skipped this way, no call is made (NO_PROVIDER): one ALARM is logged (unless glm.alarm is
+// false: a caller with a chain of its own, the owner digest), the compaction fails at once, and the trigger forwards
+// requests over the hard cap without holding them (summarizerOutage) until the first window ends.
 // A call to one model counts against the two calls one attempt may make (the retries are not multiplied by the chain);
-// an out-of-usage answer, which costs nothing, does not. The state is in memory, shared by every part and conversation.
+// an out-of-usage or unusable answer, which costs nothing, does not. The state is in memory, shared by every part and
+// conversation.
 const GLM_QUOTA_CODES = new Set(['1113', '1308', '1310']);
 export const QUOTA_MINUTES_DEFAULT = 60;
 const QUOTA_MIN_MS = 60000;
-const planOut = new Map();         // plan, or `model:<label>` for one model's own limit -> { seq, until }
+const planOut = new Map();         // plan, or `model:<label>` for one model's own limit -> { seq, until, why }
 const planRecovered = new Map();   // plan -> the seq of its newest answered call
 const outageAlarmed = new Set();   // chains (their plans) whose outage was logged
 export const chainOf = (glm) => {
@@ -1722,8 +1726,18 @@ export const chainOf = (glm) => {
 };
 const planOf = (glm, m) => (isCli(glm, m) ? glm.backends[m].name : 'glm');
 const plansOf = (glm) => [...new Set(chainOf(glm).map((m) => planOf(glm, m)))];
-// a plan's open out-of-usage window, or null (one that ended is dropped)
-const planWindow = (plan) => { const w = planOut.get(plan); if (w && w.until <= Date.now()) { planOut.delete(plan); outageAlarmed.clear(); return null; } return w || null; };
+// a plan's open out-of-usage window, or null. Read only: one that ended is dropped by orderOf, which logs it.
+const planWindow = (plan) => { const w = planOut.get(plan); return w && w.until > Date.now() ? w : null; };
+// what made a CLI unusable, for the log
+const UNUSABLE = { CLI_AUTH: 'not logged in (CLI_AUTH)', CLI_SPAWN: 'cannot start (CLI_SPAWN)', CLI_SETUP: 'not set up (CLI_SETUP)' };
+// a skip window for a failed try: out of usage (quotaOf), or a CLI of a chain that cannot answer at all (CLI_PERMANENT;
+// with no fallback the error is thrown as it was, glmSummarizeCalls); else null
+const skipOf = (glm, r) => {
+  const q = quotaOf(r);
+  if (q) return q;
+  const e = r instanceof Error ? r : r?.thrown;
+  return e && CLI_PERMANENT.has(e.code) && chainOf(glm).length > 1 ? { resetAt: null, why: UNUSABLE[e.code] } : null;
+};
 // Out of usage: { resetAt, scope } (resetAt null when the answer states no reset; scope 'model' for one model's own
 // limit), else null. GLM: the error code in the body; the
 // reset from Retry-After. A CLI: CLI_QUOTA, its reset parsed in backends.mjs.
@@ -1745,21 +1759,24 @@ const outOf = (glm, m) => {
   if (!a && !b) return null;
   return a && (!b || a.until >= b.until) ? { ...a, key: p } : { ...b, key: m };
 };
-// When every model of the chain is out: { until (the first window's end), plans (what ran out: a plan, or a model with
-// its own limit) }, else null.
+// When every model of the chain is skipped: { until (the first window's end), plans (what is skipped: a plan, or a
+// model with its own limit), reasons (each one's: "out of usage", "not logged in", …) }, else null.
 export function summarizerOutage(glm) {
   const chain = chainOf(glm);
   if (!chain.length) return null;
   const ws = chain.map((m) => outOf(glm, m));
   if (ws.some((w) => !w)) return null;
-  return { until: Math.min(...ws.map((w) => w.until)), plans: [...new Set(ws.map((w) => w.key))] };
+  const plans = [...new Set(ws.map((w) => w.key))];
+  return { until: Math.min(...ws.map((w) => w.until)), plans, reasons: Object.fromEntries(ws.map((w) => [w.key, w.why || 'out of usage'])) };
 }
 const iso = (t) => new Date(t).toISOString().replace(/\.\d{3}Z$/, 'Z');
-const noProvider = (glm) => {
+const outageText = (o) => o.plans.map((p) => `${p} ${o.reasons[p]}`).join(', ');
+const noProvider = (glm, extra = {}) => {
   const o = summarizerOutage(glm);
-  return Object.assign(new Error(`no summariser can answer: ${(o?.plans || plansOf(glm)).join(', ')} out of usage; next try at ${o ? iso(o.until) : 'once a window ends'}`),
-    { code: 'NO_PROVIDER', noCall: true, allOut: true, until: o?.until ?? null });
+  return Object.assign(new Error(`no summariser can answer: ${o ? outageText(o) : `${plansOf(glm).join(', ')} out of usage`}; next try at ${o ? iso(o.until) : 'once a window ends'}`),
+    { code: 'NO_PROVIDER', noCall: true, allOut: true, until: o?.until ?? null, ...extra });
 };
+// q: { resetAt, scope, why } (why: an unusable CLI's reason; out of usage without it). `seq`: the refused call's own.
 function recordOutage(glm, m, q, seq, log, tag) {
   const plan = q.scope === 'model' ? `model:${m}` : planOf(glm, m);
   // an answer to a call sent before the plan's last recovery is old news (as for the breaker)
@@ -1768,13 +1785,15 @@ function recordOutage(glm, m, q, seq, log, tag) {
   const windowMs = Number.isFinite(glm.quotaMs) && glm.quotaMs >= 0 ? glm.quotaMs : QUOTA_MINUTES_DEFAULT * 60000;
   // a stated reset only shortens the window (never under a minute), never lengthens it
   const until = q.resetAt ? Math.min(now + windowMs, Math.max(now + QUOTA_MIN_MS, q.resetAt)) : now + windowMs;
-  const prev = planOut.get(plan);
-  planOut.set(plan, { seq: ++glmSeq, until: Math.max(until, prev?.until ?? 0) });
+  const prev = planWindow(plan);
+  // the refused call's own seq: an answer to a call sent after it closes the window (a later answer that seq order
+  // puts before it is old news)
+  planOut.set(plan, { seq: Math.max(seq, prev?.seq ?? 0), until: Math.max(until, prev?.until ?? 0), why: q.why || 'out of usage' });
   const out = summarizerOutage(glm);
   const key = plansOf(glm).join(',');
-  if (out && !outageAlarmed.has(key)) {
+  if (out && glm.alarm !== false && !outageAlarmed.has(key)) {
     outageAlarmed.add(key);
-    log(`ALARM ${tag}: no summariser can answer: ${chainOf(glm).map((x) => outOf(glm, x)).filter((w, i, a) => a.findIndex((v) => v.key === w.key) === i).map((w) => `${w.key} out of usage until ${iso(w.until)}`).join(', ')}; compactions fail at once and requests over the hard cap are forwarded without waiting, until ${iso(out.until)}`);
+    log(`ALARM ${tag}: no summariser can answer: ${chainOf(glm).map((x) => outOf(glm, x)).filter((w, i, a) => a.findIndex((v) => v.key === w.key) === i).map((w) => `${w.key} ${w.why} until ${iso(w.until)}`).join(', ')}; compactions fail at once and requests over the hard cap are forwarded without waiting, until ${iso(out.until)}`);
   }
   return planOut.get(plan).until;
 }
@@ -1783,17 +1802,19 @@ function recordOutage(glm, m, q, seq, log, tag) {
 function orderOf(glm, prefer = null, log = null, tag = 'GLM') {
   const chain = chainOf(glm);
   const last = chain.at(-1);
+  // without a log (a read-only lookup: answerChunkTokens) nothing is dropped, so the call that drops it logs it
   for (const p of [...plansOf(glm), ...chain.map((m) => `model:${m}`)]) {
     const w = planOut.get(p);
-    if (w && w.until <= Date.now()) { planWindow(p); log?.(`${tag}: the out-of-usage window for ${p.replace(/^model:/, '')} is over; trying it again`); }
+    if (log && w && w.until <= Date.now()) { planOut.delete(p); outageAlarmed.clear(); log(`${tag}: the ${w.why === 'out of usage' || !w.why ? 'out-of-usage' : `"${w.why}"`} window for ${p.replace(/^model:/, '')} is over; trying it again`); }
   }
   const usable = chain.filter((m) => !outOf(glm, m));
   const expired = [];
+  const busy = (m) => { const e = glmBreaker.get(m); return !!e && e.until > Date.now(); };
   for (const m of usable) {
     const e = glmBreaker.get(m);
-    if (e && e.until <= Date.now()) { glmBreaker.delete(m); expired.push(m); }
+    if (e && e.until <= Date.now()) { if (log) glmBreaker.delete(m); expired.push(m); }
   }
-  const open = usable.filter((m) => !glmBreaker.has(m) || m === last);
+  const open = usable.filter((m) => !busy(m) || m === last);
   const order = [...open, ...usable.filter((m) => !open.includes(m))];
   if (prefer && order.includes(prefer)) order.unshift(...order.splice(order.indexOf(prefer), 1));
   if (log && expired.includes(order[0])) log(`${tag}: the ${chain[chain.indexOf(order[0]) + 1] ?? last} window for ${order[0]} is over; trying ${order[0]} again`);
@@ -1898,8 +1919,10 @@ function glmCostCall(cost, r) {
   cost.calls++; cost.input += num(u.input_tokens) ?? 0; cost.output += num(u.output_tokens) ?? 0;
   // per model, for the provider line (summariserUsageLine)
   if (typeof r.model === 'string') {
-    const m = ((cost.byModel ??= {})[r.model] ??= { calls: 0, input: 0, output: 0 });
+    const m = ((cost.byModel ??= {})[r.model] ??= { calls: 0, input: 0, cached: 0, cacheWrite: 0, output: 0 });
     m.calls++; m.input += num(u.input_tokens) ?? 0; m.output += num(u.output_tokens) ?? 0;
+    // a CLI's input is mostly cached (Claude Code reports a few uncached tokens): both counts, or the line misleads
+    m.cached += cachedOf(u) ?? 0; m.cacheWrite += cacheWriteOf(u) ?? 0;
   }
   cost.cached += cachedOf(u) ?? 0;
   cost.cacheWrite += cacheWriteOf(u) ?? 0;
@@ -1915,7 +1938,7 @@ export const newGlmCost = () => ({ calls: 0, input: 0, cached: 0, cacheWrite: 0,
 // the closing line of one compaction, merge or re-compaction; calls whose response gave no token counts are named, as
 // their tokens are not in the sums
 // which provider (model) the calls of one compaction, merge or re-compaction went to, and what each used
-export const summariserUsageLine = (c) => `Summariser usage by provider: ${Object.entries(c.byModel || {}).map(([m, x]) => `${m} ${x.calls} call(s), ${x.input} in / ${x.output} out`).join('; ')}`;
+export const summariserUsageLine = (c) => `Summariser usage by provider: ${Object.entries(c.byModel || {}).map(([m, x]) => `${m} ${x.calls} call(s), ${x.input} in (${x.cached ?? 0} cached, ${x.cacheWrite ?? 0} cache write) / ${x.output} out`).join('; ')}`;
 export const glmCostLine = (c) => `GLM total: ${c.calls} call(s), ${c.input} in (${c.cached} cached, ${c.cacheWrite ?? 0} cache write) / ${c.output} out; discarded ${
   c.discarded} call(s), ${c.discardedInput} in / ${c.discardedOutput} out${c.unknown ? `; usage unknown for ${c.unknown} call(s)` : ''}`;
 // Why a call's answer was not used, as a category: never the error's text, which may quote the material.
@@ -2112,32 +2135,37 @@ async function fetchGlm(glm, body, ms, { log = () => {}, tag = 'GLM', prefer = n
       if (m !== primary || prev) log(`${tag}: answered by ${m}${m !== primary ? ` (fallback for ${primary})` : ''}`);
       return done(r, m);
     }
-    const q = quotaOf(r);
+    const q = skipOf(glm, r);
     if (!q && !glmUnavailable(r)) return done(r, m);
+    // quota: skipped by a window, not busy (out of usage, or a CLI that cannot answer at all): costs no try
     tried.push({ model: m, r, t0, quota: !!q });
     let until = null;
     if (q) until = recordOutage(glm, m, q, r.seq, log, tag);
     else { counted++; if (m !== last) trip(m, r); }
     const after = counted < 2 ? next() : null;
-    if (q) log(`${tag}: ${m} out of usage (${failureOf(r)}); ${q.scope === 'model' ? `${m} (its own limit)` : planOf(glm, m)} skipped${until ? ` until ${iso(until)}` : ''}${after ? `; retrying this call on ${after}` : ''}`);
+    if (q) log(`${tag}: ${m} ${q.why || 'out of usage'} (${failureOf(r)}); ${q.scope === 'model' ? `${m} (its own limit)` : planOf(glm, m)} skipped${until ? ` until ${iso(until)}` : ''}${after ? `; retrying this call on ${after}` : ''}`);
     else if (after) log(`${tag}: ${m} unavailable (${failureOf(r)}); retrying this call on ${after}${m !== last && glmBreaker.has(m) ? `, and calling ${orderOf(glm)[0] ?? after} first for the next ${Math.round(windowMs / 60000)} min` : ''}`);
     m = after;
   }
   const lastTry = tried.at(-1);
-  // nothing that can answer now was left: no further attempt can help until a window ends, or the call is split
+  // nothing that can answer now was left: no further attempt can help until a window ends, or the call is split (a
+  // model too small for it was passed over and every model tried failed, busy or out: the pieces fit the smaller one)
   const allOut = !!summarizerOutage(glm);
-  if (allOut || (tooSmall.length && tried.every((x) => x.quota))) {
+  if (allOut || (tooSmall.length && left() > 0)) {
     if (lastTry) onFailedTry?.({ model: lastTry.model, failure: failureOf(lastTry.r), ms: Date.now() - lastTry.t0 });
     if (allOut) throw noProvider(glm);
     const fit = capacityOf(glm, tooSmall[0]);
     throw Object.assign(new Error(`no summariser that can answer now holds ~${size} tokens of material in one call (about ${fit})`), { code: 'TOO_LARGE', noCall: true, fit });
   }
+  const skipped = tried.some((x) => x.quota);
   if (tried.length < 2) return done(lastTry.r, lastTry.model);
-  // several failed: the caller's back-off honours the longest Retry-After
-  const ra = Math.max(...tried.map((x) => retryAfterOf(x.r) ?? 0));
-  if (!ra) return done(lastTry.r, lastTry.model);
+  // several failed: the caller's back-off honours the longest Retry-After of the busy ones (a spent plan's reset is
+  // its window's business, not the wait before the next model)
+  const ra = Math.max(0, ...tried.filter((x) => !x.quota).map((x) => retryAfterOf(x.r) ?? 0));
+  if (!ra && !skipped) return done(lastTry.r, lastTry.model);
   // a thrown error carries it the way glmSummarize reads it from lastErr (Codex r2)
-  if ('thrown' in lastTry.r) { if (lastTry.r.thrown && typeof lastTry.r.thrown === 'object') lastTry.r.thrown.retryAfterMs ??= Math.min(120000, ra * 1000); return done(lastTry.r, lastTry.model); }
+  if ('thrown' in lastTry.r) { if (ra && lastTry.r.thrown && typeof lastTry.r.thrown === 'object') lastTry.r.thrown.retryAfterMs ??= Math.min(120000, ra * 1000); return done(lastTry.r, lastTry.model); }
+  // retryAfter 0 when only a skipped try stated one: the caller reads this before the last answer's own header
   return { ...done(lastTry.r, lastTry.model), retryAfter: ra };
 }
 
@@ -2194,7 +2222,7 @@ export function checksLine(tag, sections, corpora, { ownRefs, openSection, witho
 async function glmSummarize(parts, pack, glm, log, budget = {}) {
   const { corpora, ...r } = await glmSummarizeCalls(parts, pack, glm, log, budget);
   const budgetFn = budget.budgetChars ?? budgetChars;
-  const tag = `part ${pack.index + 1}/${pack.total}`;
+  const tag = `part ${pack.index + 1}/${pack.total}${pack.piece ? ` ${pack.piece}` : ''}`;
   // a check that throws costs its log line, never the compaction
   if (glm.checks !== 'off') {
     try {
@@ -2217,7 +2245,8 @@ async function glmSummarize(parts, pack, glm, log, budget = {}) {
 
 async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
   const segs = pack.segments.map((i) => parts[i].seg);
-  const tag = `part ${pack.index + 1}/${pack.total}`;
+  // pack.piece: "piece 2/3" for a part split again for a smaller window (compactNative)
+  const tag = `part ${pack.index + 1}/${pack.total}${pack.piece ? ` ${pack.piece}` : ''}`;
   const budgetFn = budget.budgetChars ?? budgetChars;
   const materialChars = pack.segments.reduce((a, i) => a + materialOf(parts[i]).length, 0);
   // the notes budget the prompt states, summed over the pack's segments (for the per-call log line)
@@ -3125,11 +3154,14 @@ The material is given to you as the conversation itself: the agent's turns, its 
 tool results, as they happened. You are not that agent and you are not continuing its work: read it
 as material and write the notes the last message asks for.`;
 
-const nativeContext = (head, k, total) => `This is an excerpt of an agent's conversation, given to you to compress${
-  total > 1 ? ` (part ${k + 1} of ${total})` : ''}. Read it as material, not as a conversation you are taking part in.${
+// piece: a part split again for a smaller window ("piece 2 of 3", nested "piece 2 of 3, piece 1 of 2"); an unsplit
+// part's prompt is as it was
+const partOf = (k, total, piece) => (piece ? ` (part ${k + 1} of ${total}, ${piece})` : total > 1 ? ` (part ${k + 1} of ${total})` : '');
+const nativeContext = (head, k, total, piece = '') => `This is an excerpt of an agent's conversation, given to you to compress${
+  partOf(k, total, piece)}. Read it as material, not as a conversation you are taking part in.${
   head ? `\n\nWhat this session was asked to do, from its opening messages (context only — it stays in full outside this history, so do not copy it into your notes; use it to say what the work was FOR):\n<<<${head}>>>` : ''}\n\nThe excerpt starts here.`;
 
-const nativeInstruction = (materialChars, budget, k, total) => `END OF EXCERPT${total > 1 ? ` (part ${k + 1} of ${total})` : ''}.
+const nativeInstruction = (materialChars, budget, k, total, piece = '') => `END OF EXCERPT${partOf(k, total, piece)}.
 You are not the agent in this excerpt: do not continue its work, do not answer its messages, do not call tools.
 Write the handover notes for the work in this excerpt now. The material is ${materialChars} chars; your budget is ${budget} chars, and that is the outer limit.
 Begin with a line that starts "Task: " and says, in at most two sentences, what the owner asked for and what this stretch of work is trying to achieve.
@@ -3645,17 +3677,20 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
   // assistant-turn boundaries as planNative splits, for the window of the model that answers now. The pieces take the
   // chunk's place in order, so every message is in exactly one of them. A run that cannot be split is sent whole, as one
   // over the window already is (the ALARM above).
-  const summarizeChunk = async (c, k, force = false) => {
+  // piece: [{ i, n }, …] for a chunk split again (nested when a piece is split once more)
+  const pieceText = (piece, sep) => piece.map((x) => `piece ${x.i + 1}${sep}${x.n}`).join(', ');
+  const summarizeChunk = async (c, k, force = false, piece = []) => {
     const ex = nativeExcerpt(messages, c.from, c.to, numbered);
     const parts = [{ kind: 'chunk', items: c.other, seg: 1 }];
-    const pack = { from: 0, to: 0, index: k, total: chunks.length, segments: [0] };
+    const pack = { from: 0, to: 0, index: k, total: chunks.length, segments: [0], ...(piece.length ? { piece: pieceText(piece, '/') } : {}) };
+    const label = `part ${k + 1}/${chunks.length}${piece.length ? ` ${pieceText(piece, '/')}` : ''}`;
     const bodyOf = openItems ? (note) => takeOpenItems(pickFiles > 0 ? takeFilePicks(note).note : note, prevOpen.length).note : undefined;
     const usable = pickFiles > 0 ? (note) => takeFilePicks(note).note.length >= minNoteChars(c.material.length) : undefined;
     const withoutOpen = openItems ? (note) => takeOpenItems(note).note : undefined;
     const sub = { ...budget, system: NATIVE_SYSTEM, budgetChars: nativeBudgetChars, openCheck, bodyOf, usable, openSection, withOpen, withoutOpen, prevCount: prevOpen.length,
       fitSize: c.tokens, forceFit: force, prompt: (ps, pk, budgetFn) => ({
-      messages: frameExcerpt(ex.messages, nativeContext(budget.head, k, chunks.length),
-        nativeInstruction(c.material.length, budgetFn(c.material.length), k, chunks.length)
+      messages: frameExcerpt(ex.messages, nativeContext(budget.head, k, chunks.length, pieceText(piece, ' of ')),
+        nativeInstruction(c.material.length, budgetFn(c.material.length), k, chunks.length, pieceText(piece, ' of '))
         + (openItems ? openInstruction(prevOpen, pickFiles > 0) : '') + (pickFiles > 0 ? filesInstruction(pickFiles) : '')),
       tools: ex.tools,
       context: `${ex.corpus}\n${budget.head || ''}${openContext}`,
@@ -3673,13 +3708,13 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
         calls--;
         const pieces = planNative(messages, items, c.from, c.to, { chunkTokens: e.fit, wholeRounds: true });
         if (pieces.length < 2) {
-          say(`ALARM part ${k + 1}/${chunks.length}: one message run of ~${c.tokens} tokens is larger than the summariser that answers now holds (about ${e.fit}) and cannot be split; sent whole`);
-          return summarizeChunk(c, k, true);
+          say(`ALARM ${label}: one message run of ~${c.tokens} tokens is larger than the summariser that answers now holds (about ${e.fit}) and cannot be split; sent whole`);
+          return summarizeChunk(c, k, true, piece);
         }
         pieces.forEach(describe);
-        say(`part ${k + 1}/${chunks.length}: ~${c.tokens} tokens are more than the summariser that answers now holds (about ${e.fit}); split into ${pieces.length} calls for it`);
+        say(`${label}: ~${c.tokens} tokens are more than the summariser that answers now holds (about ${e.fit}); split into ${pieces.length} calls for it`);
         c.split = pieces;
-        for (const p of pieces) if (p.material.length > smallRunChars) await summarizeChunk(p, k);
+        for (const [j, p] of pieces.entries()) if (p.material.length > smallRunChars) await summarizeChunk(p, k, false, [...piece, { i: j, n: pieces.length }]);
         return;
       }
       if (!e.unusable) throw e;     // a real failure fails the whole compaction: the proxy does not swap
@@ -5000,7 +5035,7 @@ async function ownerDigestCall(glm, prompt, ms, log, tag, left = () => Infinity)
     rec.reason = reason;
     log(glmCallLine(tag, rec, false));
     glmCostAdd(glm.cost, rec, false);
-    throw Object.assign(new Error(reason), { reason });
+    throw Object.assign(new Error(reason), { reason, ...(e?.code === 'NO_PROVIDER' ? { code: e.code } : {}) });
   }
   const blocks = res.status === 200 && Array.isArray(res.data?.content) ? res.data.content : [];
   const charsOf = (type, key) => blocks.filter((b) => b?.type === type).reduce((n, b) => n + String(b[key] ?? '').length, 0);
@@ -5199,7 +5234,8 @@ export async function ownerDigest({ blocks, keepNewest = 3, ownerMatch = null, r
       r.keep();
       return { i: c.i, block: next, messages: msgs.length };
     } catch (e) {
-      failed(c);
+      // GLM out of usage (no call made) is not this block's failure: no back-off that would outlast the window
+      if (e?.code !== 'NO_PROVIDER') failed(c);
       say(`${tag} (${c.name}) left as it is: GLM ${e?.reason ?? glmDiscardReason(e)}; looked at again at the next compaction`);
       return null;
     }
@@ -5250,7 +5286,9 @@ export async function ownerDigestWithEnv({ blocks, log, state = null, archiveDir
   const max = digestMaxFromEnv();
   const left = state ? (state.digestLeft ??= max) : max;
   if (left <= 0) return { blocks, stats: null };
-  const glm = glmFromEnv({ attempts: 1 });
+  // alarm false: its chain is GLM alone, so GLM out of usage is not "no summariser can answer" (the compactions' chain
+  // may still have one)
+  const glm = glmFromEnv({ attempts: 1, alarm: false });
   if (!glm.apiKey) { if (typeof log === 'function') log('owner digest: GLM_API_KEY not set; not summarizing'); return { blocks, stats: null }; }
   const out = await ownerDigest({ blocks, log, glm, maxBlocks: left, readFile: archiveReader(archiveDir), keepNewest: foldKeepNewestFromEnv(), ownerMatch: process.env.COMPACT_OWNER_MATCH || null,
     glmTimeoutMs: Number(process.env.COMPACT_GLM_TIMEOUT_MS || 300000), expect: digestExpectFromEnv(), deadlineAt: state?.deadlineAt ?? null, attempted: state ? (state.digestTried ??= new Set()) : null });
