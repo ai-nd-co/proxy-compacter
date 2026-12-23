@@ -12,7 +12,7 @@ import zlib from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 import { alignedEnv, applyRule, envKey, hasThinking, replayPlan, sha, stripAllThinking, stripThinkingWhere, thinkingKey } from './substitute.mjs';
 import { applyGeminiRule, geminiErrorType, geminiSessionKey, geminiToCanonical, geminiUsageToStandard, isGeminiGeneratePath, isGeminiMainThread, isGeminiModelsPath, isGeminiSideRequest, rewriteGeminiModelLimits } from './gemini.mjs';
-import { RuleStore, Trigger, isMainThread, parseGraftList, readRootsOf, requestEstimate, rereadSettings, ruleIdOf, sessionKey, usesHourCache } from './trigger.mjs';
+import { AGENT_HEADER, RuleStore, Trigger, isMainThread, parseGraftList, readRootsOf, requestEstimate, rereadSettings, ruleIdOf, sessionKey, usesHourCache } from './trigger.mjs';
 import { appendPrivate, checkTrustedFile, ensurePrivate, writeFileAtomic } from './safefs.mjs';
 
 const PORT = Number(process.env.PORT || 8788);
@@ -20,7 +20,7 @@ const UPSTREAM = new URL(process.env.UPSTREAM || 'https://api.anthropic.com');
 const CAPTURE_DIR = process.env.CAPTURE_DIR || '';
 const USAGE_LOG = process.env.USAGE_LOG || '';
 const CLIENT_KEY_HEADER = 'x-proxy-compacter-key';
-const HOP = new Set(['host', 'connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'content-length', 'te', 'trailer', CLIENT_KEY_HEADER]);
+const HOP = new Set(['host', 'connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'content-length', 'te', 'trailer', CLIENT_KEY_HEADER, AGENT_HEADER]);
 const positive = (v) => (Number(v) > 0 ? Number(v) : undefined);
 
 // The upstream receives the client's credentials: cleartext only to this machine itself.
@@ -696,6 +696,7 @@ function handle(req, res, kind) {
         if (!parsed) throw new Error('invalid request body');
         const geminiCred = isGemini ? String(req.headers['x-goog-api-key'] || req.headers.authorization || new URL(req.url, 'http://localhost').searchParams.get('key') || '') : '';
         session = isGemini ? geminiSessionKey(rawParsed, parsed, geminiCred) : sessionKey(parsed);
+        if (session) trigger?.noteAgent(session, req.headers[AGENT_HEADER], parsed);
         main = isGemini ? isGeminiMainThread(rawParsed) : (!isCount && isMainThread(parsed));
         if (!geminiSide) {
           const betas = isGemini ? [] : String(req.headers['anthropic-beta'] || '').split(',').map((b) => b.trim());

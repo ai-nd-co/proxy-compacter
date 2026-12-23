@@ -905,15 +905,26 @@ export function resumeNameOf(body, leads = []) {
   }
   return null;
 }
-export function roleByHubName(body, { roleDir, pin, log = () => {}, readRoots = null, openerLeads = [], fallbackHub = null } = {}) {
+// The agent name a launcher sends with each request (AGENT_HEADER: `<name> <session uuid>`), for a conversation whose
+// text names no agent, e.g. one converted from another client and started outside the workspace with the hub hook.
+// It counts only for the session it names: a helper session started from the agent inherits its environment, and so
+// the header, but must not be given the agent's role file. A subagent shares the session id: see noteAgent.
+// `session`: the conversation's key, `<session id>-<10 hex>` (sessionKey). null: absent, malformed or another session's.
+export const AGENT_HEADER = 'x-proxy-compacter-agent';
+const AGENT_VALUE = /^([a-z0-9][a-z0-9-]{0,63}) ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
+export function agentNameOf(value, session) {
+  const m = typeof value === 'string' ? AGENT_VALUE.exec(value) : null;
+  return m && typeof session === 'string' && session.slice(0, -11) === m[2] ? m[1] : null;
+}
+export function roleByHubName(body, { roleDir, pin, log = () => {}, readRoots = null, openerLeads = [], agentName = null, fallbackHub = null } = {}) {
   if (!roleDir || !(pin instanceof RegExp)) return [];
   const hub = hubNameOf(body);
   const opener = hub ? null : openerNameOf(body);
   const resumed = hub || opener ? null : resumeNameOf(body, openerLeads);
   const persisted = hub || opener || resumed ? null : (typeof fallbackHub === 'string' && VALID_HUB_NAME.test(fallbackHub) ? fallbackHub : null);
-  const name = hub ?? opener ?? resumed ?? persisted;
+  const name = hub ?? opener ?? resumed ?? persisted ?? agentName;
   if (!name) return [];
-  const by = hub ? 'hub name' : opener ? 'opener name' : resumed ? 'resume prompt' : 'persisted hub name';
+  const by = hub ? 'hub name' : opener ? 'opener name' : resumed ? 'resume prompt' : persisted ? 'persisted hub name' : 'agent header';
   const names = [name];
   if (body?.[GEMINI_PROTOCOL]) {
     const base = name.replace(/-(?:agy|antigravity)$/, '');
@@ -2100,6 +2111,13 @@ export class Trigger {
     this.grafting.add(sid);
     return { sid, file, blocks: r.blocks, skills: ruleSkills(r) };
   }
+  // The name a launcher's header gives this conversation; a request without one keeps what an earlier one said. Only
+  // for a request that asks for the 1-hour cache: a subagent has its parent's session id and headers, and was not
+  // seen to (usesHourCache; 2026-12-23, clients 2.1.322 and 2.1.355: 0 of 3241 subagent answers). A main thread without that cache gets no name, and so the warning, not a wrong file.
+  noteAgent(session, value, body) {
+    const name = agentNameOf(value, session);
+    if (name && usesHourCache(body)) this.st(session).agentName = name;
+  }
   st(session) {
     if (!this.state.has(session)) {
       // a restart keeps the calibration and the stack to carry on (CALIBRATION_FILE)
@@ -2874,7 +2892,8 @@ export class Trigger {
     const rawHub = hubNameOf(body);
     const validRawHub = typeof rawHub === 'string' && VALID_HUB_NAME.test(rawHub) ? rawHub : null;
     const trustedHub = validRawHub || this.persistedHubName(session, body, c.keepHead, prev, inhFrom);
-    if (this.pin && !pinned.some(isRoleFile)) pinned = collapsePins([...pinned, ...roleByHubName(body, { roleDir: this.roleDir, pin: this.pin, log: logPin, readRoots: this.readRoots, openerLeads: this.openerLeads, fallbackHub: trustedHub })], { ...collapse, limit: PIN_PATHS });
+    if (this.pin && !pinned.some(isRoleFile)) pinned = collapsePins([...pinned, ...roleByHubName(body, { roleDir: this.roleDir, pin: this.pin, log: logPin, readRoots: this.readRoots, openerLeads: this.openerLeads, agentName: this.st(session).agentName ?? null, fallbackHub: trustedHub })], { ...collapse, limit: PIN_PATHS });
+    if (this.pin && this.roleDir && !pinned.some(isRoleFile)) logPin('WARNING no role file found for this conversation');
     const plan = this.pin ? expandPinned(pinned, { pin: this.pin, roots: this.roots, exclude: collapse.dropped, log: logPin, readRoots: this.readRoots }) : { files: pinned, roles: pinned, skills: [] };
     // after the role files: the files the replayed skills say to read first (their own budget). A function of the
     // skills, so a graft deferred below can capture again for the skills that stay (`quiet`: no second set of lines).
