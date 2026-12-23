@@ -31,9 +31,9 @@ function body({ turns = 20, hour = true, sid = 'iw-1', first = 'context' } = {})
   return JSON.stringify({ model: 'm', metadata: { user_id: JSON.stringify({ session_id: sid }) }, tools: [{ name: 'T' }], messages, stream: false });
 }
 
-function post(port, payload, { abortAfterMs } = {}) {
+function post(port, payload, { abortAfterMs, headers = {} } = {}) {
   return new Promise((resolve) => {
-    const req = http.request({ host: '127.0.0.1', port, path: '/v1/messages', method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer test' } }, (res) => {
+    const req = http.request({ host: '127.0.0.1', port, path: '/v1/messages', method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer test', ...headers } }, (res) => {
       let b = ''; res.on('data', (c) => (b += c)); res.on('end', () => resolve({ status: res.statusCode, body: b }));
     });
     req.on('error', () => resolve({ status: 'aborted' }));
@@ -339,4 +339,24 @@ test('a graceful stop writes the last send and real context held back by the thr
   const kill = await run('SIGKILL');
   assert.equal(kill.total, 5000);
   assert.ok(kill.seen < kill.sends[1] - 200);
+});
+
+test('the launcher\'s agent header, through the real proxy: the main conversation gets its role file, a subagent of the same session does not', { skip: process.platform !== 'linux' && 're-reads and pins are Linux only' }, async (t) => {
+  const dir = fs.realpathSync(tmp()); const mark = path.join(dir, 'mark'); const store = path.join(dir, 'store');
+  const tracks = path.join(dir, 'ws', 'prompts', 'tracks'); fs.mkdirSync(tracks, { recursive: true });
+  const role = path.join(tracks, 'greenleaf-release.md'); fs.writeFileSync(role, '# Release\n');
+  const up = await upstream(t, mark, 90000);
+  const p = await proxy(t, up.port, store, { COMPACT_TEST_MARK: mark, COMPACT_TRIGGER: '1000', COMPACT_IDLE_SECS: '3600', COMPACT_HARD_CAP: '1000000000',
+    COMPACT_READS: '3', COMPACT_PIN: '/prompts/tracks/[^/]+[.]md$', COMPACT_ROLE_DIR: tracks });
+  const sid = '0a1b2c3d-1111-4222-8333-444455556666'; const headers = { 'x-proxy-compacter-agent': `greenleaf-release ${sid}` };
+  const main = JSON.parse(body({ sid, first: 'converted' }));
+  // its own messages: a conversation that shares the main one's messages counts as its continuation and takes its pins
+  const sub = JSON.parse(body({ sid, first: 'Check the build', hour: false }).replaceAll('answer ', 'build step ').replaceAll('question ', 'build result '));
+  for (const b of [main, sub]) {
+    const key = sessionKey(b);
+    assert.equal((await post(p.port, JSON.stringify(b), { headers })).status, 200);
+    await until(() => p.log.includes(`[compact] ${key}: rule saved`));
+    assert.equal(p.log.includes(`[compact] ${key}: role file by agent header: greenleaf-release -> ${role}`), b === main);
+    assert.equal(p.log.includes(`[compact] ${key}: WARNING no role file found`), b === sub);
+  }
 });
