@@ -1930,6 +1930,10 @@ export const overheadEstimate = (body) => estTokensOf(body?.system ?? '') + Math
 // the cap is checked against the estimate times that. A conversation with no usage yet is checked unscaled, as before.
 export const requestEstimate = (body) => estTokensOf(body?.messages ?? []) + overheadEstimate(body);
 
+// when a failed background compaction is tried again: once every summariser was out of usage (the compactor's
+// NO_PROVIDER, with the first window's end), at that end; otherwise after retryMs
+const retryAt = (e, retryMs) => (e?.code === 'NO_PROVIDER' && Number.isFinite(e.until) && e.until > Date.now() ? e.until : Date.now() + retryMs);
+
 export class Trigger {
   // `recompact` (optional): bounds stacked summaries. Past `summaryBudget` estimated tokens, the oldest blocks'
   // work notes are re-compacted; every user message and channel event stays verbatim (design decision).
@@ -2391,9 +2395,29 @@ export class Trigger {
     // OLD rule. That number says nothing about the conversation as it is now sent: acting on it started a second
     // compaction one second after the first, on the half that had just been kept (live, 2026-10-13T11:28:05Z).
     if (appliedHash !== undefined && ruleIdOf(this.store.matchAny(body.messages, session)?.rule) !== (appliedHash ?? null)) return null;
+    // no provider can answer: tried again when the first out-of-usage window ends
+    const out = this.summarizerOut();
+    if (out) { s.nextTryAt = Math.max(s.nextTryAt, out.until); return null; }
     if (total <= this.trigger) this.log(`[compact] ${session}: starting early at ~${total} tokens (trigger ${this.trigger}, floor ${this.triggerFloor}): growth ${Math.round(growth * 1000)} tok/s, last compaction ${Math.round(duration / 1000)} s`);
     return this.locked(session, () => this.run(session, body, total))
-      .catch((e) => { this.log(`[compact] ${session} failed: ${e.message}`); s.nextTryAt = Date.now() + this.retryMs; return null; });
+      .catch((e) => { this.log(`[compact] ${session} failed: ${e.message}`); s.nextTryAt = retryAt(e, this.retryMs); return null; });
+  }
+
+  // While every summariser of the chain is out of usage or unusable: { until, plans, reasons }, logged once per outage
+  // (each plan with its reason: "out of usage", "not logged in (CLI_AUTH)", …); else null. `outage`
+  // (set by the proxy after construction: the compactor's summarizerOutageWithEnv) reads the summariser's own state.
+  summarizerOut() {
+    let o = null;
+    try { o = typeof this.outage === 'function' ? this.outage() : null; } catch { o = null; }
+    if (!o || !Number.isFinite(o.until)) { this.outageLogged = null; return null; }
+    if (this.outageLogged !== o.until) {
+      this.outageLogged = o.until;
+      const plans = o.plans || [];
+      const why = plans.length && o.reasons && plans.some((p) => o.reasons[p] && o.reasons[p] !== 'out of usage')
+        ? plans.map((p) => `${p} ${o.reasons[p] || 'out of usage'}`).join(', ') : `${plans.join(', ') || 'every provider'} out of usage`;
+      this.log(`[compact] no summariser can answer (${why}) until ${new Date(o.until).toISOString()}: requests over the hard cap are forwarded at once and the client's own compaction takes over; compaction is tried again then`);
+    }
+    return o;
   }
 
   // Estimated tokens of what would be forwarded after substitution. Counts the kept tail's thinking, some of which
@@ -2416,6 +2440,8 @@ export class Trigger {
     if (!this.compact) return null;
     const size = () => estimate(this.store.matchAny(body.messages, session)?.rule || null) * this.st(session).scale;
     if (size() <= this.hardCap) return null;
+    // a compaction that cannot be answered is not waited for (live 2026-12-18/19: requests held 2-40 min each)
+    if (this.summarizerOut()) return null;
     const work = this.locked(session, async () => {
       let last = null;
       let prevRaw = Infinity;
@@ -2533,6 +2559,7 @@ export class Trigger {
     try { ctx = context(); } catch (e) { this.log(`idle-wake compaction: ${session} context unknown (${e.message}); not compacting`); return null; }
     if (!(ctx?.tokens >= this.idleMinTokens)) return null;
     const head = `idle-wake compaction: ${session} idle ${Math.round(idleMs / 60_000)} min, context ${Math.round(ctx.tokens)} (${ctx.source})`;
+    if (this.summarizerOut()) { this.log(`${head}; not compacting: no summariser can answer`); return null; }
     // possible at all: a turn boundary to cut at and enough to compact (span over COMPACT_MIN_SPAN). Checked again
     // under the lock; with a compaction already running the request waits for it first.
     const possible = (M) => {
