@@ -96,6 +96,17 @@ with a variable, name it in `COMPACT_BACKEND_ENV` (comma separated, `PREFIX_*` f
 `COMPACT_CODEX_USER_CONFIG=1` loads your Codex configuration (for a custom provider); its MCP servers and tools are then
 available to the summariser, outside the guarantees above.
 
+Backends can be chained so compaction keeps working when one runs out of usage: `COMPACT_BACKEND_FALLBACK` takes a
+comma-separated list, tried in order, for example `COMPACT_BACKEND=glm` with
+`COMPACT_BACKEND_FALLBACK=claude-cli:sonnet,codex-cli`. A provider that answers "out of usage" is skipped, with every
+model on the same plan (a limit that names one model skips only that model), for `COMPACT_QUOTA_MINUTES` (default 60,
+shorter when it states a sooner reset); a busy one, or a CLI in the chain that is not logged in or cannot start, for
+15 minutes. In a chain of CLIs, set each one's window with
+`COMPACT_CLAUDE_CONTEXT_TOKENS` / `COMPACT_CODEX_CONTEXT_TOKENS` (they override `COMPACT_BACKEND_CONTEXT_TOKENS`).
+When none can answer, the log says so once and requests are forwarded without waiting for a compaction. When the proxy
+runs as a service, set `COMPACT_CLAUDE_BIN` / `COMPACT_CODEX_BIN` to full paths if the service `PATH` lacks them, and
+make sure `node` is on that `PATH` for an npm-installed `codex`; the proxy names a CLI it cannot find at start.
+
 ## Configuration
 
 `install` keeps its settings in `config.json` in the OS config directory:
