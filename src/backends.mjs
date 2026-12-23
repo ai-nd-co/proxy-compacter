@@ -286,22 +286,24 @@ function numericUsage(u) {
 const AUTH = /not logged in|please run \/login|\blogin\b.*required|invalid api key|authentication|unauthori[sz]ed|\b401\b/i;
 // The CLI's own answer that its plan is used up (wording read from the installed CLIs, 2026-12: Claude Code "You've hit
 // your limit", "usage limit reached", "credit balance is too low", "out of extra usage"; Codex "You've hit your usage
-// limit", usage_limit_reached, "quota exceeded", "credits depleted"). Read only from the CLI's error text (stderr, an
+// limit", usage_limit_reached, "quota exceeded", "credits depleted", "out of credits", "You hit your spend cap"). Read only from the CLI's error text (stderr, an
 // error result, an error event), never from an answer, which may quote a conversation about limits. CLI_QUOTA carries
 // the reset time when the text states one, never the text itself.
 // "hit your <up to three words> limit": none, a plan's ("5-hour", "weekly"), a model's ("Fable", "Opus 4.5"), or both
-// ("Opus weekly"); "<period> limit reached" with up to two words before it
-const HIT = /hit your ((?:[\w.-]+ ){0,3})limit/i;
-const REACHED = /((?:[\w.-]+ ){0,2})(?:5-hour|five-hour|weekly|session|daily|monthly|hourly) limit reached/i;
-const QUOTA = new RegExp(`${HIT.source}|${REACHED.source}|usage limit|usage_limit_reached|credit balance (?:is )?too low|out of (?:extra )?usage|out of usage credits|quota exceeded|insufficient_quota|credits depleted|spend limit`, 'i');
+// ("Opus weekly"); "<period> limit reached" with up to two words before it. A word has dots inside only ("4.5"), so the
+// end of an earlier sentence ("Request failed. Weekly limit reached") is not read as a name.
+const HIT = /hit your ((?:[\w-]+(?:\.[\w-]+)* ){0,3})limit/i;
+const REACHED = /\b((?:[\w-]+(?:\.[\w-]+)* ){0,2})(?:(?:5|five)[- ]hour|weekly|session|daily|monthly|hourly) limit reached/i;
+const QUOTA = new RegExp(`${HIT.source}|${REACHED.source}|usage limit|usage_limit_reached|credit balance (?:is )?too low|out of (?:extra )?usage|out of usage credits|quota exceeded|insufficient_quota|credits depleted|out of credits|spend limit|hit your spend cap`, 'i');
 const UNIT_MS = { s: 1000, m: 60000, h: 3600000, d: 86400000 };
 // "You've hit your Fable limit" (Claude Code, seen live 2026-12-23) is one model's limit, not the login's: the other
 // models may still answer. A word before "limit" other than these (a plan's period, a plan's or the CLI's name) names a
 // model: "Opus 4.5", "Opus weekly"; "5-hour", "weekly", "usage" alone are the plan's.
 const PLAN_LIMIT_WORDS = new Set(['usage', 'session', 'weekly', 'daily', 'monthly', 'hourly', '5-hour', 'five-hour', 'spend', 'extra',
-  'the', 'your', 'a', 'claude', 'code', 'codex', 'chatgpt', 'pro', 'max', 'plus', 'plan', 'account', 'rate', 'error:']);
+  'the', 'your', 'a', 'claude', 'code', 'codex', 'chatgpt', 'pro', 'max', 'plus', 'plan', 'account', 'rate']);
 export function quotaScope(text) {
-  const t = String(text || '');
+  // "5 hour" is the plan's "5-hour"
+  const t = String(text || '').replace(/\b(5|five) hour\b/gi, '$1-hour');
   const m = HIT.exec(t) ?? REACHED.exec(t);
   const words = (m?.[1] || '').trim().split(/\s+/).filter(Boolean);
   return words.some((w) => !PLAN_LIMIT_WORDS.has(w.toLowerCase())) ? 'model' : 'plan';
@@ -330,7 +332,8 @@ function failed(name, r, errorText = '') {
   if (/Unknown feature flag/i.test(r.stderr.slice(-4000))) return backendError('CLI_SETUP', `${name}: this version does not know a feature the isolation turns off (shell_tool, unified_exec); update it`);
   const err = `${r.stderr.slice(-4000)}\n${String(errorText).slice(-4000)}`;
   if (QUOTA.test(err)) return quotaError(name, err);
-  if (AUTH.test(`${r.stderr}\n${r.stdout}`.slice(-4000))) return backendError('CLI_AUTH', `${name} is not logged in (or its login was refused); log in to the CLI and retry`);
+  // as for QUOTA: the CLI's own error text only, never stdout, which holds the summary (a conversation about a 401)
+  if (AUTH.test(err)) return backendError('CLI_AUTH', `${name} is not logged in (or its login was refused); log in to the CLI and retry`);
   return backendError('CLI_EXIT', `${name} exited with ${r.signal ? `signal ${r.signal}` : `code ${r.code}`}`);
 }
 const MODEL_OK = /^[A-Za-z0-9][A-Za-z0-9._:/\-\[\]]{0,99}$/;
@@ -386,11 +389,12 @@ export function claudeCliBackend({ model = DEFAULT_MODEL['claude-cli'], bin = 'c
         const r = await runChild({ ...c, stdin, cwd: dir, env: cenv, timeoutMs: remaining(deadline, name), platform });
         if (r.timedOut || r.tooBig) throw failed(name, r);
         const res = parseClaudeJson(r.stdout);
-        if (!res) throw r.code !== 0 ? failed(name, r) : backendError('CLI_BAD_OUTPUT', `${name} printed no result JSON`);
+        // no result JSON: stdout is no answer, only the CLI's own message
+        if (!res) throw r.code !== 0 ? failed(name, r, r.stdout.slice(-4000)) : backendError('CLI_BAD_OUTPUT', `${name} printed no result JSON`);
         if (res.is_error || (res.subtype && res.subtype !== 'success')) {
           // an error result's text is the CLI's own message, not an answer
           if (QUOTA.test(String(res.result || ''))) throw quotaError(name, String(res.result || ''));
-          if (AUTH.test(String(res.result || ''))) throw failed(name, { ...r, stdout: String(res.result || '') });
+          if (AUTH.test(String(res.result || ''))) throw failed(name, r, String(res.result || ''));
           const sub = typeof res.subtype === 'string' && /^[a-z_]{1,40}$/.test(res.subtype) ? res.subtype : 'error';
           throw backendError('CLI_ERROR', `${name} answered with an error (${sub})`);
         }
@@ -459,7 +463,7 @@ export function codexCliBackend({ model = DEFAULT_MODEL['codex-cli'], bin = 'cod
         const r = await runChild({ ...c, stdin, cwd: dir, env: cenv, timeoutMs: remaining(deadline, name), platform });
         const ev = parseCodexEvents(r.stdout);
         if (r.timedOut || r.tooBig || r.code !== 0) throw failed(name, r, ev.errorText);
-        if (ev.failed) throw QUOTA.test(ev.errorText) ? quotaError(name, ev.errorText) : backendError('CLI_ERROR', `${name} turn failed`);
+        if (ev.failed) throw QUOTA.test(ev.errorText) || AUTH.test(ev.errorText) ? failed(name, r, ev.errorText) : backendError('CLI_ERROR', `${name} turn failed`);
         let text = '';
         try { text = await fs.promises.readFile(outFile, 'utf8'); } catch { text = ''; }
         if (!text.trim()) text = ev.lastMessage || '';

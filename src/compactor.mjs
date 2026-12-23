@@ -1705,7 +1705,8 @@ const glmRecovered = new Map();   // model -> the seq of its newest answered cal
 //                  sooner (at least 1 min). Never longer: usage can come back before the stated reset (a login that
 //                  switches account on its own, a plan reset by hand), and one refused probe per window costs nothing.
 //   unusable       a CLI that is not logged in, not installed or cannot run isolated (CLI_AUTH, CLI_SPAWN, CLI_SETUP):
-//                  its plan is skipped for glm.quotaMs as well, and named for what it is, not as out of usage.
+//                  its plan is skipped for glm.fallbackMs (the busy window: a misread or passing failure must not
+//                  silence a working backup for long), and named for what it is, not as out of usage.
 // An answer from the plan to a call sent after the refused one (a part already on its way) closes the window. When
 // every model of the chain is skipped this way, no call is made (NO_PROVIDER): one ALARM is logged (unless glm.alarm is
 // false: a caller with a chain of its own, the owner digest), the compaction fails at once, and the trigger forwards
@@ -1736,7 +1737,7 @@ const skipOf = (glm, r) => {
   const q = quotaOf(r);
   if (q) return q;
   const e = r instanceof Error ? r : r?.thrown;
-  return e && CLI_PERMANENT.has(e.code) && chainOf(glm).length > 1 ? { resetAt: null, why: UNUSABLE[e.code] } : null;
+  return e && CLI_PERMANENT.has(e.code) && chainOf(glm).length > 1 ? { resetAt: null, why: UNUSABLE[e.code], ms: glm.fallbackMs ?? 15 * 60000 } : null;
 };
 // Out of usage: { resetAt, scope } (resetAt null when the answer states no reset; scope 'model' for one model's own
 // limit), else null. GLM: the error code in the body; the
@@ -1782,20 +1783,25 @@ function recordOutage(glm, m, q, seq, log, tag) {
   // an answer to a call sent before the plan's last recovery is old news (as for the breaker)
   if (seq <= (planRecovered.get(plan) ?? 0)) return null;
   const now = Date.now();
-  const windowMs = Number.isFinite(glm.quotaMs) && glm.quotaMs >= 0 ? glm.quotaMs : QUOTA_MINUTES_DEFAULT * 60000;
+  const windowMs = Number.isFinite(q.ms) ? q.ms : Number.isFinite(glm.quotaMs) && glm.quotaMs >= 0 ? glm.quotaMs : QUOTA_MINUTES_DEFAULT * 60000;
   // a stated reset only shortens the window (never under a minute), never lengthens it
   const until = q.resetAt ? Math.min(now + windowMs, Math.max(now + QUOTA_MIN_MS, q.resetAt)) : now + windowMs;
   const prev = planWindow(plan);
   // the refused call's own seq: an answer to a call sent after it closes the window (a later answer that seq order
   // puts before it is old news)
   planOut.set(plan, { seq: Math.max(seq, prev?.seq ?? 0), until: Math.max(until, prev?.until ?? 0), why: q.why || 'out of usage' });
+  alarmOutage(glm, log, tag);
+  return planOut.get(plan).until;
+}
+// The outage ALARM, once per outage of a chain; also from a call that finds every plan already out (the owner digest,
+// which raises none, may have been the one to see it)
+function alarmOutage(glm, log, tag) {
   const out = summarizerOutage(glm);
   const key = plansOf(glm).join(',');
   if (out && glm.alarm !== false && !outageAlarmed.has(key)) {
     outageAlarmed.add(key);
     log(`ALARM ${tag}: no summariser can answer: ${chainOf(glm).map((x) => outOf(glm, x)).filter((w, i, a) => a.findIndex((v) => v.key === w.key) === i).map((w) => `${w.key} ${w.why} until ${iso(w.until)}`).join(', ')}; compactions fail at once and requests over the hard cap are forwarded without waiting, until ${iso(out.until)}`);
   }
-  return planOut.get(plan).until;
 }
 // The models one call tries, in order: `prefer` first (a correction goes to the model whose answer it corrects), then
 // the chain's models not in a busy window, then those that are; never a model whose plan is out of usage.
@@ -2092,8 +2098,9 @@ async function fetchGlm(glm, body, ms, { log = () => {}, tag = 'GLM', prefer = n
     return { ...res, model };
   };
   const order = orderOf(glm, prefer, log, tag);
-  if (!order.length) throw noProvider(glm);
+  if (!order.length) { alarmOutage(glm, log, tag); throw noProvider(glm); }
   const fits = (m) => force || !Number.isFinite(size) || size <= capacityOf(glm, m);
+  const busyNow = (m) => { const e = glmBreaker.get(m); return !!e && e.until > Date.now(); };
   const tooSmall = [];
   // the next model to call: not tried yet, its plan not out (it may have run out during this call), holding the call
   const queue = order.slice();
@@ -2107,6 +2114,9 @@ async function fetchGlm(glm, body, ms, { log = () => {}, tag = 'GLM', prefer = n
         log(`${tag}: ${m} cannot take this call (~${size} tokens of material, it holds about ${capacityOf(glm, m)})`);
         continue;
       }
+      // the one that holds it is in its busy window and an open one was passed over as too small: the call is split for
+      // the open one rather than sent to the busy one again (order puts open models first, so every model left is busy)
+      if (busyNow(m) && tooSmall.some((x) => !busyNow(x))) { log(`${tag}: ${m} holds this call but is busy; not called for it`); return null; }
       return m;
     }
     return null;
@@ -2157,6 +2167,8 @@ async function fetchGlm(glm, body, ms, { log = () => {}, tag = 'GLM', prefer = n
     const fit = capacityOf(glm, tooSmall[0]);
     throw Object.assign(new Error(`no summariser that can answer now holds ~${size} tokens of material in one call (about ${fit})`), { code: 'TOO_LARGE', noCall: true, fit });
   }
+  // nothing was tried (every model too small, and the deadline passed): no call, as at the deadline
+  if (!lastTry) throw Object.assign(new Error(`${tag}: out of time before a call could be made`), { timedOut: true });
   const skipped = tried.some((x) => x.quota);
   if (tried.length < 2) return done(lastTry.r, lastTry.model);
   // several failed: the caller's back-off honours the longest Retry-After of the busy ones (a spent plan's reset is

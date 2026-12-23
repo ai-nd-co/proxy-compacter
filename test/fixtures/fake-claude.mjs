@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // A stand-in for the `claude` CLI in print mode (test/backends.test.mjs). FAKE_CLAUDE_MODE: ok (default) | sleep |
-// orphan | exit1 | okexit1 | auth | malformed | error | quota | quota-model | quota-epoch | quota-text (FAKE_QUOTA_TEXT as the error result) | okexit1-usage. FAKE_CLI_RECORD: a directory each run writes <pid>.json into (argv, cwd, stdin, the
+// orphan | exit1 | okexit1 | auth | malformed | error | quota | quota-model | quota-epoch | quota-text (FAKE_QUOTA_TEXT as the error result) | okexit1-usage | okexit1-auth | auth-stderr. FAKE_CLI_RECORD: a directory each run writes <pid>.json into (argv, cwd, stdin, the
 // env names that matter, the system prompt file's text). FAKE_HELP=minimal prints a help without the optional flags.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -56,6 +56,9 @@ process.stdin.on('end', () => {
   if (mode === 'quota-epoch') { console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: `Claude AI usage limit reached|${process.env.FAKE_RESET_EPOCH}` })); process.exit(1); }
   // an answer that talks about usage limits, from a run that then failed: not an out-of-usage answer
   if (mode === 'okexit1-usage') { console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'the agent hit your usage limit check' })); process.exit(1); }
+  // an answer about a login bug, from a run that then failed: not a login failure of the CLI
+  if (mode === 'okexit1-auth') { console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'fixed the authentication check; the app no longer returns 401 Unauthorized' })); process.exit(1); }
+  if (mode === 'auth-stderr') { process.stderr.write('Invalid API key · Please run /login\n'); process.exit(1); }
   if (mode === 'error') { console.log(JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'SECRET-MATERIAL' })); process.exit(0); }
   const segs = [...stdin.matchAll(/^=== SEGMENT (\d+)\b/gm)].map((m) => Number(m[1]));
   const text = process.env.FAKE_TEXT || (segs.length ? segs.map((n) => `=== NOTES ${n} ===\nnotes from fake claude\n- ${'detail '.repeat(40)}`).join('\n')

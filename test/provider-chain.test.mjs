@@ -519,8 +519,8 @@ test('a CLI that cannot answer at all (not logged in) gets a skip window: GLM ou
   assert.equal(alarms.length, 1, logs.join('\n'));
   assert.match(alarms[0], /no summariser can answer: glm out of usage until \S+, claude-cli not logged in \(CLI_AUTH\) until \S+;/);
   assert.deepEqual(summarizerOutage(glm).reasons, { glm: 'out of usage', 'claude-cli': 'not logged in (CLI_AUTH)' });
-  // the window is COMPACT_QUOTA_MINUTES (default 60)
-  assert.ok(Math.abs(summarizerOutage(glm).until - (t0 + 3600000)) < 5000);
+  // Claude's window is the busy one (fallbackMs, 15 min), not COMPACT_QUOTA_MINUTES: the first to end
+  assert.ok(Math.abs(summarizerOutage(glm).until - (t0 + 15 * 60000)) < 5000);
   await assert.rejects(compact({ messages: span(), keepHead: 1, cut: 3, glm }), (e) => e.code === 'NO_PROVIDER');
   assert.deepEqual([models.length, claude.prompts.length], [1, 1], 'no call while both windows last');
   // a CLI with no fallback: its error as before, no window
@@ -553,12 +553,13 @@ test('an answer to a call sent after the refused one closes the window (two part
   const runs = await Promise.all([0, 1].map(() => compact({ messages: span(), keepHead: 1, cut: 3, glm, log: (x) => logs.push(x) })));
   assert.deepEqual(runs.map((r) => r.stats.models[0]).sort(), [claude.b.label, 'glm-5.4'].sort());
   assert.ok(logs.some((x) => /glm answers again; its out-of-usage window is closed/.test(x)), logs.join('\n'));
-  assert.equal(summarizerOutage(glm), null);
+  // GLM's own window is gone (a chain of GLM alone would be out while it lasted)
+  assert.equal(summarizerOutage({ model: 'glm-5.4' }), null);
   await compact({ messages: span(), keepHead: 1, cut: 3, glm });
   assert.deepEqual(models, ['glm-5.4', 'glm-5.4', 'glm-5.4'], 'GLM first again, at once');
 });
 
-test('after a window ends a new outage alarms again; a success then closes it', async () => {
+test('after a window ends a new outage alarms again, and GLM answers once it is back', async () => {
   let out = true;
   const { glm, models } = chain((m, b) => (out ? glmFail(429, quotaBody('1113')) : glmOk(b)), [], { fallbackModels: undefined, quotaMs: 60 });
   const logs = [];
@@ -748,4 +749,80 @@ test('proxy: with no summariser able to answer, a request over the hard cap is f
   assert.match(log, /no summariser can answer \(glm out of usage, claude-cli not logged in \(CLI_AUTH\)\) until/);
   assert.ok(!log.includes('outage stub: compaction started'), log);
   assert.ok(!/blocking compaction, forwarded estimate/.test(log), log);
+});
+
+// --- audit round 2 ---------------------------------------------------------------------------------------------------
+test('CLI_AUTH is read from the CLI\'s own error text, never from stdout: an answer about a 401 is a plain failure, a real login failure is CLI_AUTH', async () => {
+  const run = (backend, mode) => backend({ bin: backend === claudeCliBackend ? CLAUDE() : CODEX(), env: cliEnv({ FAKE_CLAUDE_MODE: mode, FAKE_CODEX_MODE: mode }) })
+    .complete({ system: 's', messages: [{ role: 'user', content: 'x' }], timeoutMs: 20000 }).then(() => 'ok', (e) => e.code);
+  // the answer mentions "authentication" and "401", and the run exits 1
+  assert.equal(await run(claudeCliBackend, 'okexit1-auth'), 'CLI_EXIT');
+  assert.equal(await run(codexCliBackend, 'okexit1-auth'), 'CLI_EXIT');
+  // where each CLI prints a login failure: Claude Code in its error result (or on stderr), Codex on stderr or as an error event
+  assert.equal(await run(claudeCliBackend, 'auth'), 'CLI_AUTH');
+  assert.equal(await run(claudeCliBackend, 'auth-stderr'), 'CLI_AUTH');
+  assert.equal(await run(codexCliBackend, 'auth-stderr'), 'CLI_AUTH');
+  assert.equal(await run(codexCliBackend, 'auth-event'), 'CLI_AUTH');
+});
+
+test('an unusable CLI is skipped for the busy window (fallbackMs), not COMPACT_QUOTA_MINUTES: then asked again', async () => {
+  let n = 0;
+  const claude = memBackend('claude-cli', () => { if (++n === 1) throw backendError('CLI_SPAWN', 'could not start claude (EAGAIN)'); return {}; });
+  const codex = memBackend('codex-cli', () => ({}));
+  const { glm } = chain(() => glmFail(429, quotaBody('1113')), [claude, codex], { fallbackMs: 60, quotaMs: 3600000 });
+  const r1 = await compact({ messages: span(), keepHead: 1, cut: 3, glm });
+  assert.deepEqual(r1.stats.models, [codex.b.label]);
+  await new Promise((r) => setTimeout(r, 100));
+  const r2 = await compact({ messages: span(), keepHead: 1, cut: 3, glm });
+  assert.deepEqual(r2.stats.models, [claude.b.label], 'Claude back after the short window');
+});
+
+test('limit patterns, negative cases: no limit wording is no CLI_QUOTA; an earlier sentence or "5 hour" is no model name', async () => {
+  for (const text of ['limit reached for the loop counter', 'Weekly report sent', 'an error occurred; try again later', 'context window exceeded']) {
+    const b = claudeCliBackend({ bin: CLAUDE(), env: cliEnv({ FAKE_CLAUDE_MODE: 'quota-text', FAKE_QUOTA_TEXT: text }) });
+    await assert.rejects(b.complete({ system: 's', messages: [{ role: 'user', content: 'x' }], timeoutMs: 20000 }), (e) => { assert.equal(e.code, 'CLI_ERROR', text); return true; });
+  }
+  assert.deepEqual(['Request failed. Weekly limit reached', "You've hit your 5 hour limit", '5 hour limit reached', 'Error: Weekly limit reached'].map(quotaScope), ['plan', 'plan', 'plan', 'plan']);
+});
+
+test('a model that holds the call but is busy is not called again for the next part: the part is split for the open smaller one', async () => {
+  const big = memBackend('claude-cli', () => { throw backendError('CLI_EXIT', 'claude-cli exited with code 1'); }, { contextTokens: 100000, model: 'big' });
+  const small = memBackend('codex-cli', () => ({}), { contextTokens: 84000 });
+  const glm = { model: big.b.label, fallbackModel: small.b.label, fallbackModels: [small.b.label], backends: { [big.b.label]: big.b, [small.b.label]: small.b }, attempts: 1, retryBaseMs: 1 };
+  const msgs = span3(30, 1000);
+  const logs = [];
+  await compact({ messages: msgs, keepHead: 2, cut: msgs.length, glm, layout: 3, archive: ARCH, concurrency: 1, log: (x) => logs.push(x) });
+  assert.ok(logs.filter((x) => /^part \d+\/\d+: ~\d+ tokens are more than/.test(x)).length >= 2, `several parts planned for the big model\n${logs.join('\n')}`);
+  assert.equal(big.prompts.length, 1, 'the busy model asked once, for the first part only');
+  assert.ok(logs.some((x) => /claude-cli:big holds this call but is busy; not called for it/.test(x)), logs.join('\n'));
+  assert.deepEqual(roundsOf(small.prompts), upTo(30), 'every round once, in order');
+});
+
+test("Retry-After of a spent plan that is the last try does not delay the retry either", async () => {
+  const codex = memBackend('codex-cli', (n) => { if (n === 1) throw backendError('CLI_EXIT', 'codex-cli exited 1'); return {}; });
+  const glm = { baseUrl: 'https://stub.invalid', apiKey: 'k', model: codex.b.label, fallbackModel: 'glm-5.4', fallbackModels: ['glm-5.4'], backends: { [codex.b.label]: codex.b },
+    attempts: 2, retryBaseMs: 1, async fetch() { return glmFail(429, quotaBody('1308'), '3600'); } };
+  let timer;
+  const r = await Promise.race([compact({ messages: span(), keepHead: 1, cut: 3, glm }),
+    new Promise((_, no) => { timer = setTimeout(() => no(new Error("waited on the spent plan's Retry-After")), 5000); })]).finally(() => clearTimeout(timer));
+  assert.deepEqual(r.stats.models, [codex.b.label]);
+  assert.equal(codex.prompts.length, 2);
+});
+
+test('the outage ALARM appears once even when the owner digest (no ALARM of its own) saw GLM out first', async () => {
+  const { glm: digest } = chain(() => glmFail(429, quotaBody('1113')), [], { alarm: false });
+  const { glm } = chain(() => glmFail(429, quotaBody('1113')));
+  const logs = [];
+  await assert.rejects(compact({ messages: span(), keepHead: 1, cut: 3, glm: digest, log: (x) => logs.push(x) }), (e) => e.code === 'NO_PROVIDER');
+  assert.equal(logs.filter((x) => x.startsWith('ALARM')).length, 0, 'none for the digest');
+  for (let i = 0; i < 2; i++) await assert.rejects(compact({ messages: span(), keepHead: 1, cut: 3, glm, log: (x) => logs.push(x) }), (e) => e.code === 'NO_PROVIDER');
+  assert.equal(logs.filter((x) => /^ALARM .*no summariser can answer: glm out of usage until/.test(x)).length, 1, logs.join('\n'));
+});
+
+test('codex: a workspace out of credits or at its spend cap is out of usage, for the whole plan', async () => {
+  for (const text of ['Your workspace is out of credits. Ask an owner to add more.', 'You hit your spend cap for this month.']) {
+    assert.equal(quotaScope(text), 'plan');
+    const b = codexCliBackend({ bin: CODEX(), env: cliEnv({ FAKE_CODEX_MODE: 'quota-text', FAKE_QUOTA_TEXT: text }) });
+    await assert.rejects(b.complete({ system: 's', messages: [{ role: 'user', content: 'x' }], timeoutMs: 20000 }), (e) => e.code === 'CLI_QUOTA');
+  }
 });

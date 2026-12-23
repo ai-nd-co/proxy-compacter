@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // A stand-in for `codex exec --json -o <file> -` (test/backends.test.mjs). FAKE_CODEX_MODE: ok (default) | exit1 |
-// malformed (no turn.completed, no final message) | failed (turn.failed) | quota (Codex's usage-limit error, exit 1). FAKE_CLI_RECORD as in fake-claude.mjs.
+// malformed (no turn.completed, no final message) | failed (turn.failed) | quota (Codex's usage-limit error, exit 1) | quota-text (FAKE_QUOTA_TEXT as the failed turn's message) | auth-stderr | auth-event (a login failure, as the
+// installed CLI words it) | okexit1-auth (an answer about a 401, then exit 1). FAKE_CLI_RECORD as in fake-claude.mjs.
 import fs from 'node:fs';
 import path from 'node:path';
 const argv = process.argv.slice(2);
@@ -16,12 +17,23 @@ process.stdin.on('end', () => {
   const rec = { argv, cwd: process.cwd(), stdin, baseUrl: 'ANTHROPIC_BASE_URL' in process.env, glmKey: 'GLM_API_KEY' in process.env, pid: process.pid };
   if (process.env.FAKE_CLI_RECORD) fs.writeFileSync(path.join(process.env.FAKE_CLI_RECORD, `codex-${process.pid}.json`), JSON.stringify(rec));
   if (mode === 'exit1') { process.stderr.write('codex failed SECRET-MATERIAL\n'); process.exit(1); }
+  if (mode === 'auth-stderr') { process.stderr.write('Error: Not logged in. Run `codex login` or set CODEX_API_KEY.\n'); process.exit(1); }
   if (mode === 'malformed') { console.log('garbage SECRET-MATERIAL'); process.exit(0); }
   const ev = (o) => console.log(JSON.stringify(o));
   ev({ type: 'thread.started', thread_id: 't1' });
   if (mode === 'quota') {
     ev({ type: 'error', message: 'You\u2019ve hit your usage limit. Upgrade to Pro, or try again in 2 hours 5 minutes. SECRET-MATERIAL' });
     ev({ type: 'turn.failed', error: { message: 'You\u2019ve hit your usage limit. SECRET-MATERIAL' } });
+    process.exit(1);
+  }
+  if (mode === 'quota-text') { ev({ type: 'turn.failed', error: { message: process.env.FAKE_QUOTA_TEXT } }); process.exit(1); }
+  if (mode === 'auth-event') {
+    ev({ type: 'error', message: 'unexpected status 401 Unauthorized: Not logged in' });
+    ev({ type: 'turn.failed', error: { message: 'unexpected status 401 Unauthorized' } });
+    process.exit(1);
+  }
+  if (mode === 'okexit1-auth') {
+    ev({ type: 'item.completed', item: { id: 'i1', type: 'agent_message', text: 'fixed the authentication check; the app no longer returns 401 Unauthorized' } });
     process.exit(1);
   }
   if (mode === 'failed') { ev({ type: 'turn.failed', error: { message: 'SECRET-MATERIAL' } }); process.exit(0); }

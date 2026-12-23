@@ -297,7 +297,9 @@ one-time `--help` check; at the deadline the child's process group is killed by 
 `taskkill /T` while the CLI itself still runs). A failure is an error with a category (`CLI_TIMEOUT`, `CLI_EXIT`,
 `CLI_AUTH`, `CLI_QUOTA`, `CLI_BAD_OUTPUT`, `CLI_ERROR`, `CLI_SPAWN`, `CLI_SETUP`), never the CLI's output, which may quote the
 material. Not logged in, not installed, or missing its isolation flags (`CLI_AUTH`, `CLI_SPAWN`, `CLI_SETUP`) is not
-retried; in a chain the CLI is skipped for `COMPACT_QUOTA_MINUTES` instead (below). At start the proxy logs the chain and an `ALARM summariser:` line for a CLI it
+retried; in a chain the CLI is skipped for `COMPACT_GLM_FALLBACK_MINUTES` instead (below). `CLI_AUTH`, like
+`CLI_QUOTA`, is read from the CLI's own error text only (stderr, an error result, error events), never from stdout,
+which holds the summary. At start the proxy logs the chain and an `ALARM summariser:` line for a CLI it
 cannot find on the `PATH` the child gets, or a node script (an npm-installed `codex`) with no `node` on that `PATH`:
 run by its full path it still cannot start, and every call would fail as `CLI_SETUP` (no help output), whose error then
 says the same.
@@ -319,8 +321,9 @@ failure move it on:
   by hand), and a refused probe per window costs nothing. Any other wording (Claude Code's "resets Dec 28, 3am (…)", a
   clock time) is not read, and the window is `COMPACT_QUOTA_MINUTES`. The error text is never logged, only its status, type and code.
 - *unusable*: in a chain, a CLI that is not logged in, cannot start or is not set up (`CLI_AUTH`, `CLI_SPAWN`,
-  `CLI_SETUP`) is skipped like a plan out of usage, for `COMPACT_QUOTA_MINUTES`, and logged for what it is ("not
-  logged in (CLI_AUTH)"), so one plan out of usage and the other CLI logged out is "no summariser can answer" too.
+  `CLI_SETUP`) is skipped like a plan out of usage, for the busy window (`COMPACT_GLM_FALLBACK_MINUTES`, 15: one passing
+  or misread failure must not silence a working backup for an hour), and logged for what it is ("not logged in
+  (CLI_AUTH)"), so one plan out of usage and the other CLI logged out is "no summariser can answer" too.
 
 When a window ends the next call tries the plan again; its answer clears the outage, another out-of-usage answer opens
 a new window (and a new ALARM when every plan is out again). An answer to a call sent after the refused one (another
@@ -342,7 +345,9 @@ made (`TOO_LARGE`) and layout 3 splits that part again at its assistant-turn bou
 pieces in its place, so every message is in exactly one call and in order. Each piece is told it is one ("part 1 of 1,
 piece 2 of 3", in the prompt and the log); a piece may be split once more for a still smaller window. A correction
 that meets this keeps the earlier usable answer, as any failed correction does. A run that cannot be split is sent whole, as before (with its ALARM); a merge that does not fit is not made
-and the stack is folded instead. Each compaction's log names the model of every call, which answered (`GLM answered
+and the stack is folded instead. A merge is one call, never split: when its model answers busy and the fallback cannot
+hold it, the merge is given up after that one busy answer and the stack is folded. A model that holds a call but is in
+its busy window is not called for it when a smaller open one was passed over: the part is split for the open one. Each compaction's log names the model of every call, which answered (`GLM answered
 by …`) and a `Summariser usage by provider:` line with each model's calls and tokens (in, cached, cache write, out).
 
 - **claude-cli**: `claude -p --output-format json --model <m> --system-prompt-file <f> --tools= --strict-mcp-config
