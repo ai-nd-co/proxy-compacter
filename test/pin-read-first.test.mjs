@@ -399,6 +399,7 @@ test('Codex r3: nothing is opened once every slot is taken (#1); a hub name that
 // the converter's text, and its role file was only ever printed by a shell command (live 2026-12-23: compacted with no
 // role file, unnoticed).
 const SID = '0a1b2c3d-1111-4222-8333-444455556666';
+const HOUR = { system: [{ type: 'text', text: 'x', cache_control: { type: 'ephemeral', ttl: '1h' } }], messages: [] };
 const CONVERTED = { extra: [msg('user', '[convert] This conversation continues one of another client. Its history was converted at the switch.')] };
 
 test('agentNameOf: the name counts only for the session it names; anything malformed is null', () => {
@@ -407,17 +408,18 @@ test('agentNameOf: the name counts only for the session it names; anything malfo
   assert.equal(agentNameOf(`greenleaf-release ${SID}`, SID.slice(0, 20)), null);
   for (const v of [undefined, null, '', 'greenleaf-release', `../etc ${SID}`, `Greenleaf ${SID}`, `a b ${SID}`, `greenleaf-release ${SID}\nx`, [`greenleaf-release ${SID}`]]) assert.equal(agentNameOf(v, `${SID}-aaaaaaaaaa`), null, String(v));
   assert.equal(agentNameOf(`greenleaf-release ${SID}`, null), null);
+  assert.equal(agentNameOf(`greenleaf-release ${SID}`, `${SID}-x-aaaaaaaaaa`), null, 'a longer session id that starts the same');
 });
 
 test('trigger: a converted conversation that names no agent gets its role file from the launcher\'s header; without one a warning is logged', async () => {
   const t = ws();
   const role = t.w('ai/prompts/tracks/greenleaf-release.md', '# Build\n\n**Read FIRST:** `coordination/ref.md`.\n');
-  const run = async (sub, note) => {
+  const run = async (sub, note, hour = true) => {
     const logs = [];
     const tr = trig(fs.mkdtempSync(path.join(t.dir, sub)), { pin: PIN, roleDir: t.tracks }, logs);
     const s = `${SID}-aaaaaaaaaa`;
-    if (note) tr.noteAgent(s, note);
-    tr.noteAgent(s, undefined);   // a later request without the header keeps the name
+    if (note) tr.noteAgent(s, note, hour ? HOUR : { messages: [] });
+    tr.noteAgent(s, undefined, HOUR);   // a later request without the header keeps the name
     tr.onRequest(s, bodyOf(12, CONVERTED));
     return { r: await tr.onUsage(s, { cache_read_input_tokens: 1e6 }), logs };
   };
@@ -426,6 +428,8 @@ test('trigger: a converted conversation that names no agent gets its role file f
   assert.equal(none.logs.filter((m) => /WARNING no role file found/.test(m)).length, 1);
   const other = await run('other-', `greenleaf-release ${'9'.repeat(8)}${SID.slice(8)}`);
   assert.ok(!(other.r.pinned || []).length, 'another session\'s header gives nothing');
+  const sub = await run('sub-', `greenleaf-release ${SID}`, false);
+  assert.ok(!(sub.r.pinned || []).length, 'a subagent: the parent\'s session id and header, but no 1-hour cache');
   const named = await run('named-', `greenleaf-release ${SID}`);
   assert.deepEqual(named.r.pinned, [role]);
   assert.deepEqual(named.r.reads.slice(0, 3).map((x) => x.path), [role, t.base, t.ref]);

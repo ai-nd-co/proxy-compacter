@@ -565,7 +565,7 @@ function handle(req, res, kind) {
       try {
         parsed = JSON.parse(body);
         session = sessionKey(parsed);
-        if (session) trigger?.noteAgent(session, req.headers[AGENT_HEADER]);
+        if (session) trigger?.noteAgent(session, req.headers[AGENT_HEADER], parsed);
         main = !isCount && isMainThread(parsed);
         const betas = String(req.headers['anthropic-beta'] || '').split(',').map((b) => b.trim());
         const matched = () => store && Array.isArray(parsed.messages) ? store.matchAny(parsed.messages, session)?.rule || null : null;
