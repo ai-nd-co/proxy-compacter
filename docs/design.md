@@ -637,6 +637,10 @@ dropped. With `COMPACT_ROLE_DIR=/abs/dir` a conversation with no role file pinne
 name taken from the agent-hub plugin's SessionStart text; a conversation with no such text (a session started outside
 the workspace that has the hub hook) takes it from its first user message when that starts "You are the <name> track"
 (after Claude Code's own reminders; later messages never count). The hub name wins when both are there.
+A conversation that names no agent at all (converted from another client, say) takes it from the header
+`x-proxy-compacter-agent: <name> <session id>`, which a launcher sets with `ANTHROPIC_CUSTOM_HEADERS`: only for the
+session it names, so a helper that inherits the environment gets nothing; the header is never forwarded. When no role
+file is found, the compaction logs `WARNING no role file found for this conversation`.
 Each skill the rule replays adds the files its first 80 lines say to read first, after every role file's own files:
 the role-file cue, plus "before" anywhere in the sentence ("Before sending any message, read `docs/people.md`") and
 "open" or "load" for "read"; the verb must be an instruction (at the start of a sentence or clause, or after "must",

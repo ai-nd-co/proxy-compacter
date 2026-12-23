@@ -10,7 +10,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { alignedEnv, applyRule, envKey, hasThinking, replayPlan, sha, stripAllThinking, stripThinkingWhere, thinkingKey } from './substitute.mjs';
-import { RuleStore, Trigger, isMainThread, parseGraftList, requestEstimate, rereadSettings, ruleIdOf, sessionKey, usesHourCache } from './trigger.mjs';
+import { AGENT_HEADER, RuleStore, Trigger, isMainThread, parseGraftList, requestEstimate, rereadSettings, ruleIdOf, sessionKey, usesHourCache } from './trigger.mjs';
 import { appendPrivate, checkTrustedFile, ensurePrivate, writeFileAtomic } from './safefs.mjs';
 
 const PORT = Number(process.env.PORT || 8788);
@@ -18,7 +18,7 @@ const UPSTREAM = new URL(process.env.UPSTREAM || 'https://api.anthropic.com');
 const CAPTURE_DIR = process.env.CAPTURE_DIR || '';
 const USAGE_LOG = process.env.USAGE_LOG || '';
 const CLIENT_KEY_HEADER = 'x-proxy-compacter-key';
-const HOP = new Set(['host', 'connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'content-length', 'te', 'trailer', CLIENT_KEY_HEADER]);
+const HOP = new Set(['host', 'connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'content-length', 'te', 'trailer', CLIENT_KEY_HEADER, AGENT_HEADER]);
 const positive = (v) => (Number(v) > 0 ? Number(v) : undefined);
 
 // The upstream receives the client's credentials: cleartext only to this machine itself.
@@ -565,6 +565,7 @@ function handle(req, res, kind) {
       try {
         parsed = JSON.parse(body);
         session = sessionKey(parsed);
+        if (session) trigger?.noteAgent(session, req.headers[AGENT_HEADER]);
         main = !isCount && isMainThread(parsed);
         const betas = String(req.headers['anthropic-beta'] || '').split(',').map((b) => b.trim());
         const matched = () => store && Array.isArray(parsed.messages) ? store.matchAny(parsed.messages, session)?.rule || null : null;
