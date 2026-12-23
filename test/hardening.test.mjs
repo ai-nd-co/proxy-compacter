@@ -76,10 +76,11 @@ test('client key: a request without it is refused before its body is read; with 
   });
   assert.match(answer, /^HTTP\/1\.1 401/);
   // positive control: the right key is served, and the key never reaches the upstream
-  const ok = await req(p.port, '/v1/messages', { method: 'POST', headers: { 'content-type': 'application/json', 'x-proxy-compacter-key': KEY, 'x-api-key': 'user-cred' }, body });
+  const ok = await req(p.port, '/v1/messages', { method: 'POST', headers: { 'content-type': 'application/json', 'x-proxy-compacter-agent': 'greenleaf-release 0a1b2c3d-1111-4222-8333-444455556666', 'x-proxy-compacter-key': KEY, 'x-api-key': 'user-cred' }, body });
   assert.equal(ok.status, 200);
   assert.equal(p.seen.length, 1);
   assert.equal(p.seen[0].headers['x-proxy-compacter-key'], undefined);
+  assert.equal(p.seen[0].headers['x-proxy-compacter-agent'], undefined, 'the agent name stays on this machine');
   assert.equal(p.seen[0].headers['x-api-key'], 'user-cred', "the client's own credentials pass as before");
   // Claude Code's connectivity check carries no custom headers: answered by a fresh upstream request without the
   // caller's headers (no credential passes)

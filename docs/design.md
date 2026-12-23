@@ -662,6 +662,11 @@ A conversation with no role file pinned (a pinned `_shared-base.md` alone does n
 files of the newest rule of another conversation of the same Claude session that pinned one, when it continues that
 conversation (Claude Code's continuation message, the first text after the `<system-reminder>` blocks it leads
 with, or messages it shares with that conversation's latest request in memory); a subagent of the session does not.
+- **Agent name from the launcher.** A conversation whose text names no agent (converted from another client, or started
+  outside the workspace with the hub hook) gets its role file by the header `x-proxy-compacter-agent: <name> <session id>`,
+  which a launcher sets with `ANTHROPIC_CUSTOM_HEADERS`. It counts only for the session it names, so a helper that inherits
+  the environment gets nothing, and only when the conversation itself names no agent. It is never forwarded. When no role
+  file is found at all, each compaction logs `WARNING no role file found for this conversation`.
 
 ## Running it for a real session
 
