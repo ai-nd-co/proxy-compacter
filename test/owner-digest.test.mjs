@@ -1036,3 +1036,41 @@ test('r2 #1/#2/#4: the mark survives pointers (same hash from the recovered text
   await ownerDigest({ blocks: a.blocks, ownerMatch: OWNER, glm: { ...glm, model: 'glm-z' } });
   assert.equal(glm.sent.length, 3);
 });
+
+// The provider chain: the digest's chain is GLM alone. GLM out of usage there is not "no summariser can answer" (the
+// compactions may still have Claude), and a digest that made no call is not a failure of the block.
+test('owner digest with GLM out of usage: no "no summariser" ALARM, and no back-off for the block', async () => {
+  const dir = tmp();
+  const mk = () => four(dir, block(dir, 0, [ch(relay(101, say(1)))]));
+  const saved = { ...process.env }, savedFetch = globalThis.fetch;
+  try {
+    let out = true;
+    const sent = stubGlm(() => (out ? { status: 429 } : { text: SUMMARY }));
+    // GLM's 1113 answer
+    globalThis.fetch = async (url, init) => {
+      if (!out) return sent.fetch(url, init);
+      sent.sent.push(JSON.parse(init.body));
+      return { ok: false, status: 429, headers: { get: () => null }, async text() { return '{"type":"error","error":{"type":"rate_limit_error","code":"1113","message":"[1113][Insufficient balance or no resource package.]"}}'; } };
+    };
+    Object.assign(process.env, { COMPACT_OWNER_DIGEST: '1', COMPACT_OWNER_MATCH: OWNER, GLM_API_KEY: 'k', GLM_BASE_URL: 'https://stub.invalid', GLM_FALLBACK_MODEL: '' });
+    delete process.env.COMPACT_OWNER_DIGEST_MAX_BLOCKS;
+    delete process.env.COMPACT_FOLD_KEEP_NEWEST;
+    resetGlmFallback();
+    const logs = [];
+    for (let i = 0; i < 2; i++) await ownerDigestWithEnv({ blocks: mk(), state: {}, log: (x) => logs.push(x) });
+    assert.equal(sent.sent.length, 1, 'refused once, then skipped while the window lasts');
+    assert.ok(!logs.some((x) => /^ALARM/.test(x)), logs.join('\n'));
+    // the window ends (reset here): the block is tried at once, not after a back-off of hours
+    resetGlmFallback();
+    out = false;
+    const r = await ownerDigestWithEnv({ blocks: mk(), state: {}, log: (x) => logs.push(x) });
+    assert.ok(!logs.some((x) => /failed twice or more in a row/.test(x)), logs.join('\n'));
+    assert.equal(sent.sent.length, 2);
+    assert.ok(r.blocks[0].items.some((it) => it.kind === 'owner-digest'));
+  } finally {
+    globalThis.fetch = savedFetch;
+    resetGlmFallback();
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+  }
+});
