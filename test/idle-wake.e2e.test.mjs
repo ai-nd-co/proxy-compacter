@@ -341,12 +341,12 @@ test('a graceful stop writes the last send and real context held back by the thr
   assert.ok(kill.seen < kill.sends[1] - 200);
 });
 
-test('the launcher\'s agent header, through the real proxy: the main conversation gets its role file, a subagent of the same session does not', { skip: process.platform === 'win32' && 'pins are off on Windows by design' }, async (t) => {
+test('the launcher\'s agent header, through the real proxy: the main conversation gets its role file, a subagent of the same session does not', { skip: process.platform !== 'linux' && 're-reads and pins are Linux only' }, async (t) => {
   const dir = fs.realpathSync(tmp()); const mark = path.join(dir, 'mark'); const store = path.join(dir, 'store');
   const tracks = path.join(dir, 'ws', 'prompts', 'tracks'); fs.mkdirSync(tracks, { recursive: true });
   const role = path.join(tracks, 'greenleaf-release.md'); fs.writeFileSync(role, '# Release\n');
   const up = await upstream(t, mark, 90000);
-  const p = await proxy(t, up.port, store, { STUB_MARK: mark, COMPACT_TRIGGER: '1000', COMPACT_IDLE_SECS: '3600', COMPACT_HARD_CAP: '1000000000',
+  const p = await proxy(t, up.port, store, { COMPACT_TEST_MARK: mark, COMPACT_TRIGGER: '1000', COMPACT_IDLE_SECS: '3600', COMPACT_HARD_CAP: '1000000000',
     COMPACT_READS: '3', COMPACT_PIN: '/prompts/tracks/[^/]+[.]md$', COMPACT_ROLE_DIR: tracks });
   const sid = '0a1b2c3d-1111-4222-8333-444455556666'; const headers = { 'x-proxy-compacter-agent': `greenleaf-release ${sid}` };
   const main = JSON.parse(body({ sid, first: 'converted' }));
