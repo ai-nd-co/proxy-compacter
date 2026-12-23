@@ -640,7 +640,9 @@ the workspace that has the hub hook) takes it from its first user message when t
 A conversation that names no agent at all (converted from another client, say) takes it from the header
 `x-proxy-compacter-agent: <name> <session id>`, which a launcher sets with `ANTHROPIC_CUSTOM_HEADERS`. It counts
 only for the session it names, so a helper that inherits the environment gets nothing, and only on requests that ask for
-the 1-hour cache, which a subagent (same session id, same headers) never does. The header is never forwarded. Once found,
+the 1-hour cache, which a subagent (same session id, same headers) was not seen to do (clients 2.1.322 and 2.1.355; measure
+again when the client changes). A main conversation that has not asked for that cache since the proxy started gets the
+warning below instead. Gemini requests do not use the header. It is never forwarded. Once found,
 the role file is a pin like any other: a fork of the conversation carries it on, whatever name its own header gives.
 When no role file is found, the compaction logs `WARNING no role file found for this conversation`.
 Each skill the rule replays adds the files its first 80 lines say to read first, after every role file's own files:

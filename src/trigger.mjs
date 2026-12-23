@@ -1742,8 +1742,8 @@ export class Trigger {
     return { sid, file, blocks: r.blocks, skills: ruleSkills(r) };
   }
   // The name a launcher's header gives this conversation; a request without one keeps what an earlier one said. Only
-  // for a request that asks for the 1-hour cache: a subagent has its parent's session id and headers, and never does
-  // (usesHourCache). A main thread without that cache gets no name, and so the warning, not a wrong file.
+  // for a request that asks for the 1-hour cache: a subagent has its parent's session id and headers, and was not
+  // seen to (usesHourCache; 2026-12-23, clients 2.1.322 and 2.1.355: 0 of 3241 subagent answers). A main thread without that cache gets no name, and so the warning, not a wrong file.
   noteAgent(session, value, body) {
     const name = agentNameOf(value, session);
     if (name && usesHourCache(body)) this.st(session).agentName = name;
