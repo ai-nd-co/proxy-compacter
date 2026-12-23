@@ -696,7 +696,7 @@ function handle(req, res, kind) {
         if (!parsed) throw new Error('invalid request body');
         const geminiCred = isGemini ? String(req.headers['x-goog-api-key'] || req.headers.authorization || new URL(req.url, 'http://localhost').searchParams.get('key') || '') : '';
         session = isGemini ? geminiSessionKey(rawParsed, parsed, geminiCred) : sessionKey(parsed);
-        if (session) trigger?.noteAgent(session, req.headers[AGENT_HEADER]);
+        if (session) trigger?.noteAgent(session, req.headers[AGENT_HEADER], parsed);
         main = isGemini ? isGeminiMainThread(rawParsed) : (!isCount && isMainThread(parsed));
         if (!geminiSide) {
           const betas = isGemini ? [] : String(req.headers['anthropic-beta'] || '').split(',').map((b) => b.trim());
