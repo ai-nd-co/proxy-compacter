@@ -439,10 +439,14 @@ test('audit r1 P1: a section no request was answered with yet goes on to the nex
 
 test('audit r1 P1: several compactions inside one held request lose nothing', async () => {
   const g = rig({ answers: [OPEN3, NOTHING] });
-  const body = g.body(600);
+  let last = null;
+  for (const n of [4, 30]) last = await g.round(n, last);   // the items are one compaction old when the request is held
+  const before = g.asked.length, body = g.body(600);
   g.t.hardCap = 1;
   const r = await g.t.ensureUnder('age-1', body, () => 1e6 - g.asked.length, Infinity);
   assert.ok(r, g.logs.slice(-5).join(' / '));
-  assert.ok(g.asked.length >= 2, `${g.asked.length} compactions`);
+  assert.ok(g.asked.length - before >= 3, `${g.asked.length - before} compactions in the hold`);
+  assert.deepEqual(latestOpenState(r.blocks).open, [], 'all left the list before the last of them');
+  assert.deepEqual(g.asked.at(-1).open, []);
   for (const t of [A, B, C]) assert.ok(renderStack(r.blocks).includes(t), t);
 });
