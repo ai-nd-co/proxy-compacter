@@ -252,7 +252,7 @@ test('the GLM window reserves the max_tokens every call asks for', () => {
   assert.equal(glmChunkTokens({ model: 'glm-5.4', contextTokens: 0 }), Number.POSITIVE_INFINITY);
 });
 
-test('a marker sent as a whole string message has its digest: an image and a string marker swapped between turns do not match', () => {
+test('a marker sent as a whole string message has its digest: another conversation needs it exactly, this one accepts either side as removed', () => {
   const M = [u('ctx'), { role: 'system', content: 'md' },
     { role: 'assistant', content: [{ type: 'text', text: 'a' }] }, { role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'I' } }] },
     { role: 'assistant', content: [{ type: 'text', text: 'b' }] }, { role: 'user', content: MARK },
@@ -262,7 +262,7 @@ test('a marker sent as a whole string message has its digest: an image and a str
   assert.equal(matchRule(M, [rule], { exactMedia: true }), rule);
   const W = structuredClone(M); W[3] = { role: 'user', content: MARK }; W[5] = { role: 'user', content: [M[3].content[0]] };
   assert.equal(matchRule(W, [rule], { exactMedia: true }), null);
-  assert.equal(matchRule(W, [rule]), null);
+  assert.equal(matchRule(W, [rule]), rule);
 });
 
 
