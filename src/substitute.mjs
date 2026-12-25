@@ -11,7 +11,10 @@ export const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 // 2026-11-29 and 2026-12-01: the newest rule stopped matching and an older one re-compacted its span). Rules written
 // since (`prefixCanon: PREFIX_CANON`) are matched in two parts: `mediaCanon` turns every image, document and marker in a
 // user message into one placeholder at its position (text, tool blocks and every other payload count exactly), and
-// `rule.media` holds a digest per placeholder, so the only change accepted is an image or document becoming a marker.
+// `rule.media` holds a digest per placeholder, so the only changes accepted are an image or document becoming a marker,
+// and a stored marker being an image or document again: which images are removed is the running client's own state, and a
+// resumed one chooses again (2026-12-26: 37 markers of the newest rule came back as images on a resume, the rule missed,
+// and the request under an older one was far over the context limit). One image is never accepted for another.
 // The marker says nothing about what it replaced: when two rules of one conversation stored different media at the
 // same position and the request has a marker there, neither is applied (`matchRule`).
 // `canon` stays exact: older rules (no `prefixCanon`) keep matching by it.
@@ -47,8 +50,10 @@ function messageMedia(msg) {
   return out;
 }
 export const mediaDigests = (messages, from, to) => messages.slice(from, to).flatMap(messageMedia);
-// A stored entry is matched by the same entry, or (unless `exact`) an image or document by a marker.
-const mediaCompatible = (stored, now, exact) => stored.length === now.length && stored.every((s, i) => s === now[i] || (!exact && s.startsWith('m:') && now[i].startsWith('x:')));
+// A stored entry is matched by the same entry, or (unless `exact`) an image or document by a marker, or a marker by an
+// image, a document or the other marker text. In the last case nothing says it is the image the marker replaced; the evidence is the rest of the
+// prefix, which must be equal in the same conversation (`exact` is set for every other one and for the shared key).
+const mediaCompatible = (stored, now, exact) => stored.length === now.length && stored.every((s, i) => s === now[i] || (!exact && (s.startsWith('x:') || now[i].startsWith('x:'))));
 
 // The environment a thinking block was signed under: the system prompt and the tool set (name-sorted). A resume or
 // any rebuild of either invalidates every earlier thinking block, so provenance is recorded per environment.
@@ -276,7 +281,7 @@ export function matchesPrefixDigests(messages, len, digests) {
 const isThinking = (b) => b.type === 'thinking' || b.type === 'redacted_thinking';
 
 // Two media-tolerant rules that both match one request can disagree only where the request has a marker (elsewhere
-// both equal the request's own media); an image or document stored there by both means two different histories unless
+// each holds the request's own media or a marker); an image or document stored there by both means two different histories unless
 // it is the same one. A rule's entries are in the resume form (a resume rule, or a fingerprint) or in the older form
 // (a media-tolerant rule not fingerprinted), and the older form has no entry for a marker sent as a whole string
 // message, so its positions are mapped through the request (`mediaSlots`). The same form compares by digest; two forms
