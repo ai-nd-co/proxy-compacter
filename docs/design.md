@@ -489,11 +489,16 @@ its text at the block's end (a rollback renders it the same, as one more work su
   items). A proxy without age-out reads a list that has the note as no list, so before rolling back set
   `COMPACT_OPEN_MAX_AGE=0` and let each conversation compact once. That rewrites only each conversation's newest rule:
   an older stored rule with the note (one a fork could still match) stays unreadable as a list to the older proxy.
-- Shown once: the items an age-out takes off are also shown in full in that compaction's summary, in a
+- Items leaving the list: what an age-out takes off is also shown in full in that compaction's summary, in a
   `## Open items leaving the list` section ahead of the list (a `work-summary` item with a `leaving` array). An age says
   that nobody spoke of an item, not that it is settled, and only the agent can tell which: it is asked to state again
-  what still counts, which the next compaction then adds as a new item. That compaction removes the section
-  (`dropSuperseded`), so it never piles up. When the items have to stay on the list (no archive section), it is left out.
+  what still counts, which the next compaction can then add as a new item. That compaction removes the section
+  (`dropSuperseded`), so it never piles up, unless no request was answered with that summary yet (two compactions inside
+  one held request): then the proxy carries its items on. When the items stay on the list (no archive section), there is
+  none. The fold, the merge and re-compaction carry it as they carry the list. A version without it renders the section
+  as one more work summary and keeps it in its block.
+- Past `MAX_OPEN_ITEMS` the newest gates take up to half of the places shown, since they never age out and would
+  otherwise be the first to go unseen.
 
 Three invariants hold whatever GLM answers (each has a property-style test in `test/open-items.test.mjs` sweeping the
 reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, unproven acts, HTTP 400 on retry):

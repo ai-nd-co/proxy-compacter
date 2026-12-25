@@ -2,7 +2,7 @@
 // agent can say again what still counts (it then comes back as a new item); a GATE never ages out. All fixtures invented.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compact, dropSuperseded, isOpenItem, openItem, validateBlocks, OPEN_HEADING } from '../src/compactor.mjs';
+import { compact, dropSuperseded, foldBlock3, isOpenItem, openItem, validateBlocks, OPEN_HEADING } from '../src/compactor.mjs';
 
 const msg = (role, content) => ({ role, content });
 const ARCH = { path: '/arch/s1/000010-000020-aaaaaaaaaaaa.md', turns: 'T10-T19' };
@@ -33,7 +33,7 @@ test('every item that ages out is shown in full, once, ahead of the list, and st
   assert.deepEqual(shown.leaving, [A, C]);
   assert.ok(shown.text.startsWith(`${LEAVING}\n`));
   for (const t of [A, C]) assert.equal(r.summary.split(t).length, 2, 'exactly once in the summary');
-  assert.match(shown.text, /shown only this once/i);
+  assert.match(shown.text, /does not mean they are settled/);
   assert.ok(r.blocks[0].items.indexOf(shown) < r.blocks[0].items.indexOf(listOf(r.blocks[0])), 'the list still closes the block');
   assert.deepEqual(listOf(r.blocks[0]).open, [B]);
   assert.deepEqual(r.openAgeOut.aged, [A, C]);
@@ -69,4 +69,33 @@ test('the next compaction removes the section from the older block; the newest b
   const two = (await run('Closed: none\n- none', { openItems: [C], openAges: [2] })).blocks[0];
   assert.deepEqual(dropSuperseded([one, two]).flatMap(leavingOf).map((x) => x.leaving), [[C]]);
   assert.equal(dropSuperseded([one]).flatMap(leavingOf).length, 1, 'alone, it stays');
+});
+
+test('a gate written "Gate:" or "**GATE**:" stays too; a word that only starts like one does not', async () => {
+  const odd = [G.replace('GATE:', 'Gate:'), G.replace('GATE:', '**GATE**:').replace('old', 'new')];
+  const r = await run('Closed: none\n- none', { openItems: [...odd, 'Gateway: restart it.'], openAges: [9, 9, 9] });
+  assert.deepEqual(listOf(r.blocks[0]).open, odd);
+  assert.deepEqual(r.openAgeOut.aged, ['Gateway: restart it.']);
+});
+
+test('past 40 items the newest gates are still shown, up to half the places, and ages stay with their items', async () => {
+  const gates = Array.from({ length: 25 }, (_, i) => `GATE: step ${i} needs approval ${i}. As of 08:00 UTC: not given.`);
+  const owes = Array.from({ length: 45 }, (_, i) => `OWES: agent → Alice: report ${i}. As of 08:00 UTC: not sent.`);
+  const r = await run('Closed: none\n- none', { openItems: [...gates, ...owes], openAges: [...gates.map(() => 7), ...owes.map(() => 0)] });
+  const it = listOf(r.blocks[0]);
+  assert.equal(it.open.length, 70, 'nothing dropped');
+  it.open.forEach((t, i) => assert.equal(it.ages[i], t.startsWith('GATE') ? 8 : 1));
+  const shown = it.text.split('\n').filter((l) => /^- (GATE|OWES)/.test(l));
+  assert.equal(shown.filter((l) => l.startsWith('- GATE')).length, 20);
+  assert.ok(shown.includes(`- ${gates[24]}`) && shown.includes(`- ${owes[44]}`));
+});
+
+test('folding never outlines the section; age-out off has none', async () => {
+  const r = await run('Closed: none\n- none', { openItems: [A], openAges: [2] });
+  const folded = foldBlock3({ ...r.blocks[0], items: [{ kind: 'work-summary', text: `Task: x.\n${'- did a thing. And more words about it that an outline drops.\n'.repeat(40)}` }, ...r.blocks[0].items] });
+  assert.ok(folded);
+  assert.equal(leavingOf(folded)[0].text, leavingOf(r.blocks[0])[0].text);
+  const off = await run('Closed: none\n- none', { openItems: [A], openAges: [9], openMaxAge: 0 });
+  assert.equal(leavingOf(off.blocks[0]).length, 0);
+  assert.deepEqual(listOf(off.blocks[0]).open, [A]);
 });
