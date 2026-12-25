@@ -237,6 +237,8 @@ test('trigger: an item untouched for three compactions moves, word for word, to 
   assert.deepEqual(g.asked.at(-1).agedOut, [{ path: file, count: 3, after: 3 }]);
   assert.deepEqual(latestOpenState(next.blocks).agedOut, [{ path: file, count: 3, after: 3 }]);
   assert.ok(next.summary.includes(`moved to ${file} under`));
+  assert.ok(last.summary.includes(`## Open items leaving the list\n`) && last.summary.includes(`\n- ${A}\n- ${B}\n- ${C}`), 'shown in full once');
+  assert.ok(!next.summary.includes('## Open items leaving the list'), 'and gone the round after');
 });
 
 test('trigger: when the archive cannot be written with the section, nothing ages out; the archive is still written', async (t) => {
@@ -257,6 +259,7 @@ test('trigger: when the archive cannot be written with the section, nothing ages
   assert.deepEqual(st.ages, [3, 3, 3], 'still old: they age out the next round');
   assert.deepEqual(st.agedOut, []);
   assert.ok(!r.summary.includes(AGED_HEADING));
+  assert.ok(!r.summary.includes('## Open items leaving the list'), 'nothing left, so nothing is shown as leaving');
   const text = fs.readFileSync(archiveOf(r), 'utf8');
   assert.ok(!text.includes(AGED_HEADING));
   assertIndex(text);
