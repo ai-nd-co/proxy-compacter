@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { appendPrivate, readArchiveFile, writeFileAtomic } from './safefs.mjs';
-import { agedOutNote, agedOutOf, renderAgedSection, renderArchive } from './archive.mjs';
+import { agedOutNote, agedOutOf, isLeavingItem, leavingItem, renderAgedSection, renderArchive } from './archive.mjs';
 import { applyRule, canon, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isToolChange, matchesPrefixDigests, matchRule, mediaDigests, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking } from './substitute.mjs';
 
 // Conversation key: Claude Code's session id plus a hash of the client's first message. Subagents share the
@@ -1185,7 +1185,7 @@ export function applyGraft(blocks, old, ageOut = null) {
   let keepAt = -1;
   if (ti < 0) for (let i = old.length - 1; i >= 0 && keepAt < 0; i--) if (old[i].items.some(isOpenList)) keepAt = i;
   const grafted = old.map((b, i) => ({ ...b, attrs: { ...(b.attrs || {}), grafted: '1' },
-    items: b.items.filter((it) => it?.kind !== 'skill' && !(isOpenList(it) && i !== keepAt)) }));
+    items: b.items.filter((it) => it?.kind !== 'skill' && !isLeavingItem(it) && !(isOpenList(it) && i !== keepAt)) }));
   let out = blocks, added = 0;
   if (ti >= 0) {
     const ni = blocks[ti].items.find(isOpenList);
@@ -2302,6 +2302,20 @@ export class Trigger {
     //   blocks: the compactor's structured blocks, oldest first (the only thing re-compaction may touch)
     const fresh = result.blocks && this.render ? result.blocks : null;
     // `dedupe` (optional): a skill kept in full in the new block supersedes its copies in older blocks.
+    // Items that left the list in a summary no request was answered with yet (a second compaction inside one held request,
+    // or one right after a background compaction) were never shown: their section goes on into the new block.
+    const unseen = [];
+    if (fresh && prev && this.st(session).applied !== ruleIdOf(prev)) {
+      const now = new Set((fresh.at(-1).items.find(isOpenList)?.open || []).map((t) => t.trim()));
+      for (const t of blocks.at(-1)?.items?.find(isLeavingItem)?.leaving || []) if (!now.has(t.trim())) unseen.push(t);
+    }
+    if (unseen.length) {
+      const b = fresh.at(-1), own = b.items.find(isLeavingItem), section = leavingItem([...unseen, ...(own?.leaving || []).filter((t) => !unseen.includes(t))]);
+      const items = b.items.filter((it) => it !== own), at = items.findIndex(isOpenList);
+      items.splice(at < 0 ? items.length : at, 0, section);
+      fresh[fresh.length - 1] = { ...b, items };
+      this.log(`[compact] ${session}: open items: ${unseen.length} item(s) that left the list in a summary no request was answered with are shown again`);
+    }
     if (fresh) blocks = this.dedupe ? this.dedupe([...blocks, ...fresh]) : [...blocks, ...fresh];
     else { legacy = [legacy, ...blocks.length ? [this.render(blocks)] : [], summary].filter(Boolean).join('\n\n'); blocks = []; }
     const at = new Date().toISOString();
@@ -2472,11 +2486,13 @@ export class Trigger {
     // grafted stack and could be refused again until the hard cap.
     // The size is checked as the rule may still end up: when aged-out items have to stay on the list (their archive
     // section cannot be written, below), the longer list is published, and that must fit with the graft too.
+    // the newest block without this round's age-out: every item back on the list, no section of leaving ones
+    const restored = (items, at) => items.map((it, i) => (i === at ? ageOut.fallback : it)).flatMap((it) => (isLeavingItem(it) ? (unseen.length ? [leavingItem(unseen)] : []) : [it]));
     const withKept = () => {
       if (!ageOut || !isOpenList(ageOut.fallback)) return now;
       const last = blocks.length - 1, at = last >= 0 ? blocks[last].items.indexOf(ageOut.item) : -1;
       if (at < 0) return now;
-      const alt = [...blocks.slice(0, last), { ...blocks[last], items: blocks[last].items.map((it, i) => (i === at ? ageOut.fallback : it)) }];
+      const alt = [...blocks.slice(0, last), { ...blocks[last], items: restored(blocks[last].items, at) }];
       return estTokensOf(projected(body, { ...rule, blocks: alt, summary: [headerNow(), legacy, this.render(alt)].filter(Boolean).join('\n\n') }));
     };
     if (graft && (now > limit || withKept() > limit)) {
@@ -2502,7 +2518,7 @@ export class Trigger {
     const keepAged = (why) => {
       const last = blocks.length - 1, at = last >= 0 && Array.isArray(blocks[last].items) ? blocks[last].items.indexOf(ageOut.item) : -1;
       if (at < 0 || !isOpenList(ageOut.fallback)) throw new Error(`open items: ${why}, and the list without age-out cannot be restored; rule not saved`);
-      blocks = [...blocks.slice(0, last), { ...blocks[last], items: blocks[last].items.map((it, i) => (i === at ? ageOut.fallback : it)) }];
+      blocks = [...blocks.slice(0, last), { ...blocks[last], items: restored(blocks[last].items, at) }];
       full = renderAll();
       Object.assign(rule, { summary: full, blocks });
       this.log(`[compact] ${session}: open items: ${why}; the ${ageOut.aged.length} item(s) that would age out stay on the list this round`);
