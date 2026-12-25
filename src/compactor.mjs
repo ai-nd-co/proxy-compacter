@@ -2910,7 +2910,8 @@ export function dropSupersededSkills(blocks) {
 }
 // Across a stack (oldest first), skills as dropSupersededSkills does, and open-items lists: only the newest block's list
 // stays, since each list was built from the one before it (closed items left out, open ones copied). A section of items
-// leaving the list goes from every block but the newest: it is shown once. Blocks with nothing to drop are returned as they are (same object).
+// leaving the list goes from every block but the newest: it is shown once. Blocks with
+// nothing to drop are returned as they are (same object).
 export function dropSuperseded(blocks) {
   const out = dropSupersededSkills(blocks);
   if (!Array.isArray(out)) return out;
