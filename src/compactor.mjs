@@ -16,7 +16,7 @@ import path from 'node:path';
 import { redact } from './redact.mjs';
 import { readArchiveFile } from './safefs.mjs';
 import { cliBackendFromEnv, fitChunkTokens, parseBackendSpec, backendError, PROMPT_RESERVE_TOKENS, OUTPUT_RESERVE_TOKENS } from './backends.mjs';
-import { AGED_HEADING, agedOutNote, agedOutOf } from './archive.mjs';
+import { AGED_HEADING, agedOutNote, agedOutOf, isLeavingItem, leavingItem } from './archive.mjs';
 
 const ANTHROPIC_VERSION = '2023-06-01';
 
@@ -3483,17 +3483,9 @@ export const openItem = (list, { ages = null, agedOut = [] } = {}) => {
   const open = list.map((t) => defuseTags(t));
   return { kind: 'work-summary', open, ...(ages ? { ages: [...ages] } : {}), ...(agedOut.length ? { agedOut: agedOut.map((e) => ({ ...e })) } : {}), text: renderOpenItems(open, agedOut) };
 };
-// The items an age-out takes off the list, shown in full in the summary of that compaction only (dropSuperseded removes
-// the section at the next one): the age says only that nobody spoke of an item, never that it is settled, and the agent
-// can tell which. One it states again is a new item of the next compaction. A plain work summary to an older version.
-export const LEAVING_HEADING = '## Open items leaving the list';
-export const leavingItem = (aged, after) => {
-  const leaving = aged.map((t) => defuseTags(t));
-  return { kind: 'work-summary', leaving, text: `${LEAVING_HEADING}\nNo update for ${after} compactions, so these are off the carried list below. That does not mean they are settled. They are shown only this once: check them, and state again (in your reply or your own notes) each one that still counts; it then returns to the list.\n${leaving.map((t) => `- ${t}`).join('\n')}` };
-};
-export const isLeavingItem = (it) => !!it && it.kind === 'work-summary' && Array.isArray(it.leaving);
 // A GATE (an unmet condition for a step, often an approval) never ages out: it goes only when it is closed.
-const agesOut = (text) => openItemKey(text)?.kind !== 'GATE';
+// Read loosely, since a gate written "Gate:" or "**GATE**:" is one too.
+const isGate = (text) => /^\W*gate\W*:/i.test(String(text));
 // The list the newest block that has one carries ([] when none does): every newer list was built from the one before.
 export function openItemsOf(blocks) {
   return openStateOf(blocks).open;
@@ -3840,13 +3832,20 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
     const full = { list, ages };
     let aged = [];
     if (maxAge > 0 && openItems?.archivePath) {
-      const kept = list.map((t, i) => ages[i] < maxAge || !agesOut(t));
+      const kept = list.map((t, i) => ages[i] < maxAge || isGate(t));
       aged = list.filter((_, i) => !kept[i]);
       if (aged.length) {
         list = list.filter((_, i) => kept[i]); ages = ages.filter((_, i) => kept[i]);
       }
     }
     const agedOut = aged.length ? [...prevAgedOut, { path: openItems.archivePath, count: aged.length, after: maxAge }] : prevAgedOut;
+    // Past MAX_OPEN_ITEMS only the newest are rendered, and a gate that never ages out would be the first to go unseen:
+    // up to half the places go to the newest gates. The order is the stored one otherwise.
+    if (list.length > MAX_OPEN_ITEMS) {
+      const up = new Set(list.map((t, i) => (isGate(t) ? i : -1)).filter((i) => i >= 0).slice(-MAX_OPEN_ITEMS / 2));
+      const order = [...list.keys()].sort((a, b) => up.has(a) - up.has(b) || a - b);
+      list = order.map((i) => list[i]); ages = order.map((i) => ages[i]);
+    }
     // Nothing is dropped: every item stays in the block's list; past MAX_OPEN_ITEMS only the rendering is cut.
     const overflow = Math.max(0, list.length - MAX_OPEN_ITEMS);
     if (overflow) say(`WARNING open items: ${list.length} open, over ${MAX_OPEN_ITEMS}; the newest ${MAX_OPEN_ITEMS} are shown, the ${overflow} older one(s) stay in the stored list and are carried`);
@@ -3887,7 +3886,7 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
   if (open && !openAgeOut.maxAge && openAgeOut.prevAgedOut.length) say(`open items: age-out is off; the note pointing to ${
     openAgeOut.prevAgedOut.reduce((s, e) => s + e.count, 0)} aged-out item(s) in ${openAgeOut.prevAgedOut.length} archive file(s) is dropped`);
   const listItem = open && (openAgeOut.maxAge > 0 ? openItem(open.list, { ages: openAgeOut.ages, agedOut: openAgeOut.agedOut }) : openItem(open.list));
-  const leaving = openAgeOut?.aged.length ? leavingItem(openAgeOut.aged, openAgeOut.maxAge) : null;
+  const leaving = openAgeOut?.aged.length ? leavingItem(openAgeOut.aged.map((t) => defuseTags(t))) : null;
   if (leaving) blockItems.push(leaving);
   if (open) blockItems.push(listItem);
   const block = { header: HEADER2, layout: 2, attrs: {}, recompacted: 0, items: blockItems };
@@ -4274,7 +4273,7 @@ export function outlineNote(text) {
 export function foldBlock3(block) {
   if (!block || block.layout !== 2 || !block.attrs?.archive || block.attrs.folded) return null;
   // an open-items list is never outlined: each item is one short line, and the first sentence alone would drop its state
-  const items = block.items.map((it) => (WORK_KINDS.has(it.kind) && !isOpenItem(it) ? { ...it, text: outlineNote(it.text) } : it));
+  const items = block.items.map((it) => (WORK_KINDS.has(it.kind) && !isOpenItem(it) && !isLeavingItem(it) ? { ...it, text: outlineNote(it.text) } : it));
   // a merged block names one archive per part in its list (carried as it is): say so, the attribute names only one
   const merged = Array.isArray(block.archives) && block.archives.length > 1;
   // a block that already carries owner pointers (a merge of pointed blocks) says so from the start (Codex r6 #1)
@@ -5146,7 +5145,7 @@ async function mergeRun({ blocks, budgetTokens, keepNewest = 3, glm, glmTimeoutM
   let numbered = 0;
   // The newest open-items list among the merged blocks is carried as it is, never through the model: it was built at its
   // own compaction from every list before it, and nothing in the merged notes is newer than that.
-  let open = null;
+  let open = null, leaving = null;
   for (const [bi, b] of old.entries()) {
     const renum = new Map();
     for (const it of b.items) {
@@ -5163,6 +5162,7 @@ async function mergeRun({ blocks, budgetTokens, keepNewest = 3, glm, glmTimeoutM
     for (const it of b.items) {
       if (it.kind === 'skill') { skills.push(it); continue; }
       if (isOpenItem(it)) { open = it; continue; }
+      if (isLeavingItem(it)) { leaving = it; continue; }
       if (it.kind === 'verbatim') { if (!it.archiveList) verbatim.push(it); continue; }   // the list is rebuilt from `archives`
       if (it.kind === 'owner-digest') {
         // a reference only: the summary is model output and never goes through a model again (Codex r1 #5)
@@ -5217,7 +5217,7 @@ Output plain text with "- " bullets and short "## " headings at most; no XML tag
     attrs: { archive: archives.at(-1).path, ...(turns ? { turns } : {}), merged: String(archives.length) },
     archives,
     items: [...preserved, { kind: 'verbatim', archiveList: true, text: list }, ...verbatim, { kind: 'work-summary', text: defuseTags(note) },
-      ...(open ? [open] : []), ...latestSkills(skills)],
+      ...(leaving ? [leaving] : []), ...(open ? [open] : []), ...latestSkills(skills)],
   };
   const out = dropSuperseded([...blocks.slice(0, start), block, ...blocks.slice(end)]);
   validateBlocks(out);
@@ -5230,7 +5230,7 @@ Output plain text with "- " bullets and short "## " headings at most; no XML tag
 }
 
 // Work notes that a further compression may rewrite: an open-items list is carried word for word, never re-summarized.
-const isWork = (it) => WORK_KINDS.has(it.kind) && !isOpenItem(it);
+const isWork = (it) => WORK_KINDS.has(it.kind) && !isOpenItem(it) && !isLeavingItem(it);
 
 async function recompactBlock(block, { glm, budget, chunkTokens, maxSegmentsPerPack, concurrency, say, shrink, tag }) {
   const workIdx = block.items.map((it, i) => (isWork(it) ? i : -1)).filter((i) => i >= 0);
@@ -5241,7 +5241,7 @@ async function recompactBlock(block, { glm, budget, chunkTokens, maxSegmentsPerP
   const parts = block.items.map((it, i) => (isWork(it)
     ? { kind: 'chunk', items: [{ text: it.text }], src: i }
     : (it.kind === 'owner-digest' ? { kind: 'verbatim', text: DIGEST_PLACEHOLDER(it), src: i }
-      : { kind: it.kind === 'channel' ? 'notification' : (it.kind === 'verbatim' || isOpenItem(it) ? 'verbatim' : 'user'), text: it.text, src: i })));
+      : { kind: it.kind === 'channel' ? 'notification' : (it.kind === 'verbatim' || isOpenItem(it) || isLeavingItem(it) ? 'verbatim' : 'user'), text: it.text, src: i })));
   const packs = packChunks(parts, { chunkTokens, maxSegmentsPerPack });
   const sub = { ...budget, system: RECOMPACT_SYSTEM, budgetChars: recompactBudget(shrink) };
 

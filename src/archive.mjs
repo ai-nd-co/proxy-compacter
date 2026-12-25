@@ -86,6 +86,13 @@ export function agedOutOf(it) {
   return Array.isArray(a) && a.every((e) => e && typeof e.path === 'string' && (path.posix.isAbsolute(e.path) || path.win32.isAbsolute(e.path))
     && !/["<>\p{C}]/u.test(e.path) && Number.isInteger(e.count) && e.count > 0 && Number.isInteger(e.after) && e.after > 0) ? a : null;
 }
+// The items an age-out takes off the list, shown in full in the summary the agent reads next: the age says only that
+// nobody spoke of an item, never that it is settled, and the agent can tell which. One it states again is a new item of
+// the next compaction. That compaction removes the section, unless no request was answered with it yet (the proxy then
+// carries its items on). Shared like the note above; to a version without it, one more work summary.
+export const LEAVING_HEADING = '## Open items leaving the list';
+export const leavingItem = (list) => ({ kind: 'work-summary', leaving: [...list], text: `${LEAVING_HEADING}\nNothing updated these for several compactions, so they are off the carried list of open items. That does not mean they are settled, and they are not carried any further: check them now, and state again (in your reply or your own notes) each one that still counts.\n${list.map((t) => `- ${t}`).join('\n')}` });
+export const isLeavingItem = (it) => !!it && it.kind === 'work-summary' && Array.isArray(it.leaving);
 // a directory for the grep line, single-quoted for a POSIX shell (nothing in it expands; Codex r2 #6)
 const shq = (d) => `'${d.replace(/'/g, "'\\''")}'`;
 // the directory of an archive path, POSIX or Windows (an archive path is absolute; see agedOutOf)
