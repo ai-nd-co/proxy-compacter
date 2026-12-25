@@ -2472,11 +2472,13 @@ export class Trigger {
     // grafted stack and could be refused again until the hard cap.
     // The size is checked as the rule may still end up: when aged-out items have to stay on the list (their archive
     // section cannot be written, below), the longer list is published, and that must fit with the graft too.
+    // the newest block without this round's age-out: every item back on the list, no section of leaving ones
+    const restored = (items, at) => items.map((it, i) => (i === at ? ageOut.fallback : it)).filter((it) => it !== ageOut.leaving);
     const withKept = () => {
       if (!ageOut || !isOpenList(ageOut.fallback)) return now;
       const last = blocks.length - 1, at = last >= 0 ? blocks[last].items.indexOf(ageOut.item) : -1;
       if (at < 0) return now;
-      const alt = [...blocks.slice(0, last), { ...blocks[last], items: blocks[last].items.map((it, i) => (i === at ? ageOut.fallback : it)) }];
+      const alt = [...blocks.slice(0, last), { ...blocks[last], items: restored(blocks[last].items, at) }];
       return estTokensOf(projected(body, { ...rule, blocks: alt, summary: [headerNow(), legacy, this.render(alt)].filter(Boolean).join('\n\n') }));
     };
     if (graft && (now > limit || withKept() > limit)) {
@@ -2502,7 +2504,7 @@ export class Trigger {
     const keepAged = (why) => {
       const last = blocks.length - 1, at = last >= 0 && Array.isArray(blocks[last].items) ? blocks[last].items.indexOf(ageOut.item) : -1;
       if (at < 0 || !isOpenList(ageOut.fallback)) throw new Error(`open items: ${why}, and the list without age-out cannot be restored; rule not saved`);
-      blocks = [...blocks.slice(0, last), { ...blocks[last], items: blocks[last].items.map((it, i) => (i === at ? ageOut.fallback : it)) }];
+      blocks = [...blocks.slice(0, last), { ...blocks[last], items: restored(blocks[last].items, at) }];
       full = renderAll();
       Object.assign(rule, { summary: full, blocks });
       this.log(`[compact] ${session}: open items: ${why}; the ${ageOut.aged.length} item(s) that would age out stay on the list this round`);

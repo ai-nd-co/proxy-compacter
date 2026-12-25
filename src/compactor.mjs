@@ -2899,11 +2899,14 @@ export function dropSupersededSkills(blocks) {
   return out;
 }
 // Across a stack (oldest first), skills as dropSupersededSkills does, and open-items lists: only the newest block's list
-// stays, since each list was built from the one before it (closed items left out, open ones copied). Blocks with
-// nothing to drop are returned as they are (same object).
+// stays, since each list was built from the one before it (closed items left out, open ones copied). A section of items
+// leaving the list goes from every block but the newest: it is shown once. Blocks with nothing to drop are returned as they are (same object).
 export function dropSuperseded(blocks) {
   const out = dropSupersededSkills(blocks);
   if (!Array.isArray(out)) return out;
+  for (let i = 0; i < out.length - 1; i++) {
+    if (out[i]?.items?.some?.(isLeavingItem)) out[i] = { ...out[i], items: out[i].items.filter((it) => !isLeavingItem(it)) };
+  }
   let seen = false;
   for (let i = out.length - 1; i >= 0; i--) {
     const b = out[i];
@@ -3479,6 +3482,17 @@ export const openItem = (list, { ages = null, agedOut = [] } = {}) => {
   const open = list.map((t) => defuseTags(t));
   return { kind: 'work-summary', open, ...(ages ? { ages: [...ages] } : {}), ...(agedOut.length ? { agedOut: agedOut.map((e) => ({ ...e })) } : {}), text: renderOpenItems(open, agedOut) };
 };
+// The items an age-out takes off the list, shown in full in the summary of that compaction only (dropSuperseded removes
+// the section at the next one): the age says only that nobody spoke of an item, never that it is settled, and the agent
+// can tell which. One it states again is a new item of the next compaction. A plain work summary to an older version.
+export const LEAVING_HEADING = '## Open items leaving the list';
+export const leavingItem = (aged, after) => {
+  const leaving = aged.map((t) => defuseTags(t));
+  return { kind: 'work-summary', leaving, text: `${LEAVING_HEADING}\nNo update for ${after} compactions, so these are off the carried list below. That does not mean they are settled. They are shown only this once: check them, and state again (in your reply or your own notes) each one that still counts; it then returns to the list.\n${leaving.map((t) => `- ${t}`).join('\n')}` };
+};
+export const isLeavingItem = (it) => !!it && it.kind === 'work-summary' && Array.isArray(it.leaving);
+// A GATE (an unmet condition for a step, often an approval) never ages out: it goes only when it is closed.
+const agesOut = (text) => openItemKey(text)?.kind !== 'GATE';
 // The list the newest block that has one carries ([] when none does): every newer list was built from the one before.
 export function openItemsOf(blocks) {
   return openStateOf(blocks).open;
@@ -3825,9 +3839,9 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
     const full = { list, ages };
     let aged = [];
     if (maxAge > 0 && openItems?.archivePath) {
-      aged = list.filter((_, i) => ages[i] >= maxAge);
+      const kept = list.map((t, i) => ages[i] < maxAge || !agesOut(t));
+      aged = list.filter((_, i) => !kept[i]);
       if (aged.length) {
-        const kept = list.map((_, i) => ages[i] < maxAge);
         list = list.filter((_, i) => kept[i]); ages = ages.filter((_, i) => kept[i]);
       }
     }
@@ -3872,6 +3886,8 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
   if (open && !openAgeOut.maxAge && openAgeOut.prevAgedOut.length) say(`open items: age-out is off; the note pointing to ${
     openAgeOut.prevAgedOut.reduce((s, e) => s + e.count, 0)} aged-out item(s) in ${openAgeOut.prevAgedOut.length} archive file(s) is dropped`);
   const listItem = open && (openAgeOut.maxAge > 0 ? openItem(open.list, { ages: openAgeOut.ages, agedOut: openAgeOut.agedOut }) : openItem(open.list));
+  const leaving = openAgeOut?.aged.length ? leavingItem(openAgeOut.aged, openAgeOut.maxAge) : null;
+  if (leaving) blockItems.push(leaving);
   if (open) blockItems.push(listItem);
   const block = { header: HEADER2, layout: 2, attrs: {}, recompacted: 0, items: blockItems };
   const summary = renderStack([block]);
@@ -3880,8 +3896,8 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
     summary,
     ...(pickFiles > 0 ? { files } : {}),
     // items that aged out: for the proxy to write into this compaction's archive, with the list to publish instead
-    // (`fallback`, the very item `item` would replace) when it cannot
-    ...(openAgeOut?.aged.length ? { openAgeOut: { aged: openAgeOut.aged, after: openAgeOut.maxAge, item: listItem,
+    // (`fallback`, the very item `item` would replace; `leaving`, their section, then goes too) when it cannot
+    ...(openAgeOut?.aged.length ? { openAgeOut: { aged: openAgeOut.aged, after: openAgeOut.maxAge, item: listItem, leaving,
       fallback: openItem(openAgeOut.full.list, { ages: openAgeOut.full.ages, agedOut: openAgeOut.prevAgedOut }) } } : {}),
     stats: {
       keepHead: head, cut: end, spanMessages: end - head, fraction: fraction ?? null, layout: 2,
