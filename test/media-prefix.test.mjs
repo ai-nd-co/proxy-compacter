@@ -92,12 +92,17 @@ test('anything but media in the prefix still counts exactly: no match', () => {
     const X = structuredClone(M); edit(X);
     assert.equal(matchRule(X, [rule]), null, name);
   }
-  // a rule made after the strip: its markers count exactly, and a marker never turns back into media
+  // a rule made after the strip: another marker text never matches; a marker matches the image that is back after a resume
   const S = stripOldest(M, 2);
   const after = newRule(S, 10);
   assert.equal(matchRule(S, [after]), after);
   assert.equal(matchRule(stripOldest(M, 3), [after]), after, 'a further strip is still accepted');
-  assert.equal(matchRule(M, [after]), null, 'marker -> image');
+  assert.equal(matchRule(M, [after]), after, 'marker -> image, in the same conversation');
+  assert.equal(matchRule(M, [after], { exactMedia: true }), null, 'marker -> image, another conversation');
+  const O = structuredClone(M); O[5].content[0].content[0] = img('OTHER');
+  assert.equal(matchRule(S, [after]), after);
+  const kept = newRule(stripOldest(M, 1), 10);
+  assert.equal(matchRule(O, [kept]), null, 'an image the rule stored is still never accepted as another one');
   const T = structuredClone(S); T[3].content[0].content[0].text = `${MARK} (edited)`;
   assert.equal(matchRule(T, [after]), null, 'a marker edited into other marker text');
 });
@@ -246,4 +251,26 @@ test('two rules of one conversation whose histories differ only in a stripped im
   // the same history compacted twice (a chained rule after the strip) is no conflict
   const one = conv(8), rule1 = newRule(one, 6), rule2 = newRule(stripOldest(one, 1), 10);
   assert.equal(matchRule(stripOldest(one, 1), [rule1, rule2]), rule2);
+});
+
+test('a resumed client chooses again which images to remove: the newest rule still matches, and so does the one after it', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-media-'));
+  const store = new RuleStore(dir, () => {});
+  const M = conv(12);
+  // the running client: images 1-2 were gone at the first compaction, 3-5 stayed until then, 6-7 were gone at the second
+  const r1 = store.publish('abc-1', { ...newRule(stripOldest(M, 2), 12) });
+  const live = stripOldest(M, 7);
+  const media = [...r1.media, ...mediaDigests(live, 12, 18)];
+  const r2 = store.publish('abc-1', { ...newRule(live, 18), media });
+  assert.equal(media.map((x) => x[0]).join(''), 'xxmmmxxmm'.slice(0, media.length), 'the shape of the live case');
+  assert.equal(store.matchAny(live, 'abc-1')?.rule, r2);
+  for (const n of [0, 1, 2, 4, 6, 9]) {
+    const back = stripOldest(M, n);
+    assert.equal(store.matchAny(back, 'abc-1')?.rule, r2, `${n} removed after the resume`);
+    assert.deepEqual(applyRule(back, r2, () => false).slice(0, 2), applyRule(live, r2, () => false).slice(0, 2), 'the same summary is sent');
+  }
+  // after a restart of the proxy too, and never for another conversation or the shared key
+  const again = new RuleStore(dir, () => {});
+  assert.equal(again.matchAny(M, 'abc-1')?.rule.prefixLen, 18);
+  assert.equal(again.matchAny(M, 'other-2'), null);
 });

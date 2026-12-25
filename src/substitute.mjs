@@ -11,7 +11,10 @@ export const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 // 2026-11-29 and 2026-12-01: the newest rule stopped matching and an older one re-compacted its span). Rules written
 // since (`prefixCanon: PREFIX_CANON`) are matched in two parts: `mediaCanon` turns every image, document and marker in a
 // user message into one placeholder at its position (text, tool blocks and every other payload count exactly), and
-// `rule.media` holds a digest per placeholder, so the only change accepted is an image or document becoming a marker.
+// `rule.media` holds a digest per placeholder, so the only changes accepted are an image or document becoming a marker,
+// and a stored marker being an image or document again: which images are removed is the running client's own state, and a
+// resumed one chooses again (2026-12-26: 37 markers of the newest rule came back as images on a resume, the rule missed,
+// and the request under an older one was far over the context limit). One image is never accepted for another.
 // The marker says nothing about what it replaced: when two rules of one conversation stored different media at the
 // same position and the request has a marker there, neither is applied (`matchRule`).
 // `canon` stays exact: older rules (no `prefixCanon`) keep matching by it.
@@ -82,8 +85,10 @@ function messageMedia(msg) {
   return out;
 }
 export const mediaDigests = (messages, from, to) => messages.slice(from, to).flatMap(messageMedia);
-// A stored entry is matched by the same entry, or (unless `exact`) an image or document by a marker.
-export const mediaCompatible = (stored, now, exact) => stored.length === now.length && stored.every((s, i) => s === now[i] || (!exact && s.startsWith('m:') && now[i].startsWith('x:')));
+// A stored entry is matched by the same entry, or (unless `exact`) an image or document by a marker, or a marker by an
+// image or document. In the last case nothing says it is the image the marker replaced; what does is the rest of the
+// prefix, which must be equal in the same conversation (`exact` is set for every other one and for the shared key).
+export const mediaCompatible = (stored, now, exact) => stored.length === now.length && stored.every((s, i) => s === now[i] || (!exact && s.startsWith('m:') !== now[i].startsWith('m:')));
 
 // The environment a thinking block was signed under: the system prompt and the tool set (name-sorted). A resume or
 // any rebuild of either invalidates every earlier thinking block, so provenance is recorded per environment.
