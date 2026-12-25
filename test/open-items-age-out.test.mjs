@@ -11,7 +11,7 @@ import path from 'node:path';
 import { compact, compactWithEnv, dropSuperseded, isOpenItem, openItem, openItemsOf, openMaxAgeFromEnv, openStateOf, renderOpenItems, renderStack,
   validateBlocks, OPEN_HEADING } from '../src/compactor.mjs';
 import { AGED_HEADING, agedOutNote, renderAgedSection } from '../src/archive.mjs';
-import { RuleStore, Trigger, latestOpenItems, latestOpenState } from '../src/trigger.mjs';
+import { RuleStore, Trigger, latestOpenItems, latestOpenState, ruleIdOf } from '../src/trigger.mjs';
 
 const msg = (role, content) => ({ role, content });
 const ARCH = { path: '/arch/s1/000010-000020-aaaaaaaaaaaa.md', turns: 'T10-T19' };
@@ -200,7 +200,8 @@ function rig({ answers, maxAge = 3, logs = [] }) {
   const base = quiet('t');
   const body = (n) => { const m = [...base]; for (let i = 0; i < n; i++) m.push(msg('assistant', [{ type: 'text', text: `step ${i} ${'z'.repeat(1500)}` }]), msg('user', [{ type: 'text', text: `next ${i}` }]));
     return { metadata: { user_id: JSON.stringify({ session_id: 'age-1' }) }, tools: [{}], messages: m }; };
-  return { t, dir, asked, logs, body, round: (n) => t.onUsage('age-1', { cache_read_input_tokens: 1e6 }, body(n)) };
+  return { t, dir, asked, logs, body, // `seen`: the rule this request was answered under, as the proxy reports it
+    round: (n, seen) => t.onUsage('age-1', { cache_read_input_tokens: 1e6 }, body(n), 0, seen ? ruleIdOf(seen) : undefined) };
 }
 const archiveOf = (rule) => rule.blocks.at(-1).attrs.archive;
 // every index row's line number points at its own turn heading
@@ -232,11 +233,13 @@ test('trigger: an item untouched for three compactions moves, word for word, to 
   for (const r of rules.slice(0, -1)) assert.ok(!fs.readFileSync(archiveOf(r), 'utf8').includes(AGED_HEADING));
   assert.ok(g.logs.some((l) => / 3 aged out \(age >= 3\) to [\w-]+\.md\)$/.test(l)));
   // the next round carries the record and the note
-  const next = await g.round(600);
+  const next = await g.round(600, last);
   assert.ok(next);
   assert.deepEqual(g.asked.at(-1).agedOut, [{ path: file, count: 3, after: 3 }]);
   assert.deepEqual(latestOpenState(next.blocks).agedOut, [{ path: file, count: 3, after: 3 }]);
   assert.ok(next.summary.includes(`moved to ${file} under`));
+  assert.ok(last.summary.includes(`## Open items leaving the list\n`) && last.summary.includes(`\n- ${A}\n- ${B}\n- ${C}`), 'shown in full once');
+  assert.ok(!next.summary.includes('## Open items leaving the list'), 'and gone the round after');
 });
 
 test('trigger: when the archive cannot be written with the section, nothing ages out; the archive is still written', async (t) => {
@@ -257,6 +260,7 @@ test('trigger: when the archive cannot be written with the section, nothing ages
   assert.deepEqual(st.ages, [3, 3, 3], 'still old: they age out the next round');
   assert.deepEqual(st.agedOut, []);
   assert.ok(!r.summary.includes(AGED_HEADING));
+  assert.ok(!r.summary.includes('## Open items leaving the list'), 'nothing left, so nothing is shown as leaving');
   const text = fs.readFileSync(archiveOf(r), 'utf8');
   assert.ok(!text.includes(AGED_HEADING));
   assertIndex(text);
@@ -416,4 +420,33 @@ test('Codex r2 #5: a pointer note that alone would grow the request makes nothin
   assert.ok(!r.summary.includes('pppppppppp'));
   assert.ok(!fs.readFileSync(archiveOf(r), 'utf8').includes(AGED_HEADING), 'nothing aged out, so no section');
   assert.ok(logs.some((l) => /open items: the list with the pointer note would grow the request; the 3 item\(s\) that would age out stay on the list this round/.test(l)));
+});
+
+const LEAVING = '## Open items leaving the list';
+test('audit r1 P1: a section no request was answered with yet goes on to the next summary; once answered with, it goes', async () => {
+  const g = rig({ answers: [OPEN3, NOTHING] });
+  let last = null;
+  for (const n of [4, 30, 90, 250]) last = await g.round(n, last);
+  assert.ok(last.summary.includes(LEAVING));
+  const second = await g.round(600);   // compacted again before any request went out with `last`
+  assert.ok(second.summary.includes(LEAVING), 'the agent has not seen it: shown still');
+  assert.equal(second.blocks.filter((b) => b.items.some((it) => it.leaving)).length, 1, 'in the newest block only');
+  assert.deepEqual(second.blocks.at(-1).items.find((it) => it.leaving).leaving, [A, B, C]);
+  assert.equal(renderStack(second.blocks).split(A).length, 2, 'once');
+  const third = await g.round(1300, second);
+  assert.ok(third && !third.summary.includes(LEAVING), 'answered with: gone');
+});
+
+test('audit r1 P1: several compactions inside one held request lose nothing', async () => {
+  const g = rig({ answers: [OPEN3, NOTHING] });
+  let last = null;
+  for (const n of [4, 30]) last = await g.round(n, last);   // the items are one compaction old when the request is held
+  const before = g.asked.length, body = g.body(600);
+  g.t.hardCap = 1;
+  const r = await g.t.ensureUnder('age-1', body, () => 1e6 - g.asked.length, Infinity);
+  assert.ok(r, g.logs.slice(-5).join(' / '));
+  assert.ok(g.asked.length - before >= 3, `${g.asked.length - before} compactions in the hold`);
+  assert.deepEqual(latestOpenState(r.blocks).open, [], 'all left the list before the last of them');
+  assert.deepEqual(g.asked.at(-1).open, []);
+  for (const t of [A, B, C]) assert.ok(renderStack(r.blocks).includes(t), t);
 });
