@@ -253,24 +253,61 @@ test('two rules of one conversation whose histories differ only in a stripped im
   assert.equal(matchRule(stripOldest(one, 1), [rule1, rule2]), rule2);
 });
 
-test('a resumed client chooses again which images to remove: the newest rule still matches, and so does the one after it', async () => {
+test('a resumed client chooses again which images to remove: the newest rule still matches, and so does the next compaction\'s', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-media-'));
   const store = new RuleStore(dir, () => {});
-  const M = conv(12);
-  // the running client: images 1-2 were gone at the first compaction, 3-5 stayed until then, 6-7 were gone at the second
-  const r1 = store.publish('abc-1', { ...newRule(stripOldest(M, 2), 12) });
-  const live = stripOldest(M, 7);
-  const media = [...r1.media, ...mediaDigests(live, 12, 18)];
-  const r2 = store.publish('abc-1', { ...newRule(live, 18), media });
-  assert.equal(media.map((x) => x[0]).join(''), 'xxmmmxxmm'.slice(0, media.length), 'the shape of the live case');
+  let n = 0;
+  const calls = [];
+  const t = new Trigger({ store, trigger: 1000, fraction: 0.5, log: () => {}, compact: async (o) => { calls.push(o); return { summary: `S${++n}` }; } });
+  const meta = { metadata: { user_id: JSON.stringify({ session_id: 'abc-1' }) }, tools: [{ name: 'Read' }] };
+  const compactOn = async (messages) => { t.onRequest('abc-1', { ...meta, messages }); return t.onUsage('abc-1', { cache_read_input_tokens: 500000 }); };
+  // the running client had removed two images at the first compaction, and later ones by the second
+  const r1 = await compactOn(stripOldest(conv(12), 2));
+  assert.equal(r1.prefixCanon, RESUME2_CANON);
+  const all = conv(30), live = stripOldest(all, r1.media.length + 2);
+  const r2 = await compactOn(live);
+  const kinds = r2.media.map((x) => x[0]).join('');
+  assert.match(kinds, /^x{2}m+x{2}m+$/, 'the shape of the live case');
   assert.equal(store.matchAny(live, 'abc-1')?.rule, r2);
-  for (const n of [0, 1, 2, 4, 6, 9]) {
-    const back = stripOldest(M, n);
-    assert.equal(store.matchAny(back, 'abc-1')?.rule, r2, `${n} removed after the resume`);
+  // the resumed client: any other number removed, none included
+  const total = r2.media.length;
+  for (let k = 0; k <= total; k++) {
+    const back = stripOldest(all, k);
+    assert.equal(store.matchAny(back, 'abc-1')?.rule, r2, `${k} removed after the resume`);
     assert.deepEqual(applyRule(back, r2, () => false).slice(0, 2), applyRule(live, r2, () => false).slice(0, 2), 'the same summary is sent');
   }
-  // after a restart of the proxy too, and never for another conversation or the shared key
+  // an image the rules know is still never accepted as another one
+  const other = structuredClone(all), at = kinds.indexOf('m');
+  let seen = 0;
+  for (const m of other.slice(2)) {
+    if (m.role !== 'user') continue;
+    m.content = m.content.map((b) => (b.type === 'image' || b.type === 'document' ? (seen++ === at ? img('OTHER') : b)
+      : b.type === 'tool_result' ? { ...b, content: b.content.map((x) => (seen++ === at ? img('OTHER') : x)) } : b));
+  }
+  assert.notEqual(store.matchAny(other, 'abc-1')?.rule, r2);
+  // the next compaction, on the resumed client's request, carries the stack on and matches whatever is removed later
+  const longer = conv(60);
+  const r3 = await compactOn(stripOldest(longer, 1));
+  assert.ok(r3.prefixLen > r2.prefixLen);
+  assert.equal(calls.length, 3);
+  assert.deepEqual(r3.media.slice(0, total), r2.media, 'the digests of the replaced span are carried');
+  for (const k of [0, 1, total - 1, total + 2, r3.media.length]) assert.equal(store.matchAny(stripOldest(longer, k), 'abc-1')?.rule, r3, `${k} removed later`);
+  // after a restart of the proxy too, never for another conversation
   const again = new RuleStore(dir, () => {});
-  assert.equal(again.matchAny(M, 'abc-1')?.rule.prefixLen, 18);
-  assert.equal(again.matchAny(M, 'other-2'), null);
+  assert.equal(again.matchAny(longer, 'abc-1')?.rule.prefixLen, r3.prefixLen);
+  assert.equal(again.matchAny(longer, 'other-2'), null);
+});
+
+test('a marker is matched by the other marker text and by an image, never under the shared key', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-media-'));
+  const M = conv(8), rejected = structuredClone(M);
+  rejected[3].content[0].content[0] = { type: 'text', text: REJECTED };
+  const rule = newRule(rejected, 10);
+  assert.equal(matchRule(stripOldest(M, 1), [rule]), rule, 'removed for the request limit after it was rejected');
+  assert.equal(matchRule(M, [rule]), rule);
+  assert.equal(matchRule(stripOldest(M, 1), [rule], { exactMedia: true }), null);
+  const store = new RuleStore(dir, () => {});
+  store.publish('default-0123456789', newRule(rejected, 10));
+  assert.equal(store.matchAny(rejected, 'default-0123456789')?.rule.prefixLen, 10);
+  assert.equal(store.matchAny(M, 'default-0123456789'), null);
 });
