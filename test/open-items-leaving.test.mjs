@@ -88,6 +88,8 @@ test('past 40 items the newest gates are still shown, up to half the places, and
   const shown = it.text.split('\n').filter((l) => /^- (GATE|OWES)/.test(l));
   assert.equal(shown.filter((l) => l.startsWith('- GATE')).length, 20);
   assert.ok(shown.includes(`- ${gates[24]}`) && shown.includes(`- ${owes[44]}`));
+  const off = await run('Closed: none\n- none', { openItems: [...gates, ...owes], openMaxAge: 0 });
+  assert.deepEqual(listOf(off.blocks[0]).open, [...gates, ...owes], 'age-out off: the order is the stored one');
 });
 
 test('folding never outlines the section; age-out off has none', async () => {

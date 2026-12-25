@@ -3850,8 +3850,8 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
     }
     const agedOut = aged.length ? [...prevAgedOut, { path: openItems.archivePath, count: aged.length, after: maxAge }] : prevAgedOut;
     // Past MAX_OPEN_ITEMS only the newest are rendered, and a gate that never ages out would be the first to go unseen:
-    // up to half the places go to the newest gates. The order is the stored one otherwise.
-    if (list.length > MAX_OPEN_ITEMS) {
+    // up to half the places go to the newest gates. The order is the stored one otherwise, and with age-out off.
+    if (maxAge > 0 && list.length > MAX_OPEN_ITEMS) {
       const up = new Set(list.map((t, i) => (isGate(t) ? i : -1)).filter((i) => i >= 0).slice(-MAX_OPEN_ITEMS / 2));
       const order = [...list.keys()].sort((a, b) => up.has(a) - up.has(b) || a - b);
       list = order.map((i) => list[i]); ages = order.map((i) => ages[i]);
