@@ -86,9 +86,9 @@ function messageMedia(msg) {
 }
 export const mediaDigests = (messages, from, to) => messages.slice(from, to).flatMap(messageMedia);
 // A stored entry is matched by the same entry, or (unless `exact`) an image or document by a marker, or a marker by an
-// image or document. In the last case nothing says it is the image the marker replaced; what does is the rest of the
+// image, a document or the other marker text. In the last case nothing says it is the image the marker replaced; the evidence is the rest of the
 // prefix, which must be equal in the same conversation (`exact` is set for every other one and for the shared key).
-export const mediaCompatible = (stored, now, exact) => stored.length === now.length && stored.every((s, i) => s === now[i] || (!exact && s.startsWith('m:') !== now[i].startsWith('m:')));
+export const mediaCompatible = (stored, now, exact) => stored.length === now.length && stored.every((s, i) => s === now[i] || (!exact && (s.startsWith('x:') || now[i].startsWith('x:'))));
 
 // The environment a thinking block was signed under: the system prompt and the tool set (name-sorted). A resume or
 // any rebuild of either invalidates every earlier thinking block, so provenance is recorded per environment.
@@ -545,7 +545,7 @@ export function matchesPrefixDigests(messages, len, digests) {
 const isThinking = (b) => b.type === 'thinking' || b.type === 'redacted_thinking';
 
 // Two media-tolerant rules that both match one request can disagree only where the request has a marker (elsewhere
-// both equal the request's own media); an image or document stored there by both means two different histories unless
+// each holds the request's own media or a marker); an image or document stored there by both means two different histories unless
 // it is the same one. A rule's entries are in the resume form (a resume rule, or a fingerprint) or in the older form
 // (a media-tolerant rule not fingerprinted), and the older form has no entry for a marker sent as a whole string
 // message, so its positions are mapped through the request (`mediaSlots`). The same form compares by digest; two forms
