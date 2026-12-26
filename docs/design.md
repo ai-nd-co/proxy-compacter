@@ -341,9 +341,10 @@ and does not count as a failure of the block for its back-off.
 and makes no digest call itself. Once the rule is saved, the digests its folded blocks still owe are asked for in the
 background and kept in memory; the next compaction puts them in. The saved rule is never changed (its text is the
 caller's cached prefix). Until then those messages stay as they are and are not turned into pointers. A failure or a
-restart costs one more round of the longer text, never a message. The background call has a queue of its own
+restart costs one more round of the longer text, never a message. Over the hard cap room comes first: the messages
+become pointers at once, and their digest is made from the archive. The background call has a queue of its own
 (`withSummariserSlot`): it starts only when no compaction waits, and with `COMPACT_MAX_PARALLEL` of 2 or more it leaves
-one slot free.
+one slot free. A compaction that makes two calls at once can still wait with the second one.
 
 Part size follows the model that answers. Layout 3 and the merge plan their calls for the window of the model the chain
 would call first now (`answerChunkTokens`), not the smallest one; layouts 1 and 2 and the re-compaction keep their

@@ -2312,7 +2312,9 @@ export class Trigger {
     const headerNow = () => compactionHeader(times, unrecorded) + (blocks.some(isGrafted) ? `\n${GRAFT_HEADER}` : '');
     const renderAll = () => [headerNow(), legacy, ...blocks.length ? [this.render(blocks)] : []].filter(Boolean).join('\n\n');
     // one compaction's state for the hook (the owner digest's per-compaction cap, and the deadline of a blocking one)
-    const ownerState = { digestLater: !!this.digestLater, deadlineAt: Number.isFinite(deadline) ? Date.now() + (deadline - performance.now()) : null };
+    // over the hard cap room comes first: the messages whose digest is still due become pointers now, as they would
+    // without it (the digest reads them back from the archive)
+    const ownerState = { digestLater: !!this.digestLater, needRoom: blocking && total > this.hardCap, deadlineAt: Number.isFinite(deadline) ? Date.now() + (deadline - performance.now()) : null };
     const point = async () => {
       if (!this.pointers || !blocks.length) return;
       try {
@@ -2579,7 +2581,8 @@ export class Trigger {
     state.compactionMs = rule.made.ms;
     // not awaited: the caller goes on with the saved rule while the digests for the next compaction are made
     if (this.digestLater && Array.isArray(rule.blocks) && rule.blocks.length) {
-      Promise.resolve().then(() => this.digestLater({ blocks: rule.blocks, log: (m) => this.log(`[compact] ${session}: after the save: ${m}`), archiveDir: this.archiveDir ?? undefined, key: session }))
+      // (setImmediate: its file reads and prompts come after the caller's own next steps)
+      new Promise((resolve) => setImmediate(resolve)).then(() => this.digestLater({ blocks: rule.blocks, log: (m) => this.log(`[compact] ${session}: after the save: ${m}`), archiveDir: this.archiveDir ?? undefined, key: session }))
         .catch((e) => this.log(`[compact] ${session}: owner digest after the save failed (${e?.message ?? String(e)}); tried again at the next compaction`));
     }
     if (graft) {

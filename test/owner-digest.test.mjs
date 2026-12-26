@@ -1083,6 +1083,9 @@ const digestEnv = async (fn) => {
     Object.assign(process.env, { COMPACT_FOLD_KEEP_NEWEST: '1', COMPACT_OWNER_POINTERS: '1', COMPACT_OWNER_DIGEST: '1', COMPACT_OWNER_DIGEST_MAX_BLOCKS: '8', COMPACT_OWNER_MATCH: OWNER,
       GLM_API_KEY: 'k', GLM_BASE_URL: 'https://stub.invalid', GLM_FALLBACK_MODEL: '' });
     await fn();
+    // the digests started after the last save end before the next test
+    await new Promise((r) => setTimeout(r, 10));
+    await until(() => summariserSlots().active === 0 && summariserSlots().background === 0, 'nothing left running');
   } finally {
     resetDigestFailures();
     globalThis.fetch = savedFetch;
@@ -1179,3 +1182,40 @@ test('after the save: the digest call itself is background work: it does not sta
   await until(() => sent.sent.length >= 1, 'it runs when it is quiet');
   await until(() => summariserSlots().active === 0 && summariserSlots().background === 0, 'all done');
 }));
+
+test('after the save: over the hard cap a block whose digest is due is pointed at once; a digest that is ready is used however little time is left', () => digestEnv(async () => {
+  const dir = tmp(), logs = [];
+  const sent = stubGlm(() => ({ text: '- He asked questions (typed)' }));
+  globalThis.fetch = sent.fetch;
+  // folded blocks with the messages word for word, no digest asked for yet
+  const { rule } = await chain({ dir, rounds: [10, 20, 30], pointers: ownerMessagesWithEnv, digestLater: async () => null });
+  const archiveDir = path.join(dir, 'archive');
+  const has = (out, what) => out.blocks.some((b) => b.items.some(what));
+  const pointer = (it) => it.pointer === true, digest = (it) => it.kind === 'owner-digest';
+  const kept = await ownerMessagesWithEnv({ blocks: rule.blocks, archiveDir, state: { digestLater: true } });
+  assert.ok(!has(kept, pointer) && !has(kept, digest), 'word for word while there is room');
+  const tight = await ownerMessagesWithEnv({ blocks: rule.blocks, archiveDir, state: { digestLater: true, needRoom: true } });
+  assert.ok(has(tight, pointer), 'pointed when room is needed');
+  assert.equal(sent.sent.length, 0);
+  await ownerDigestLaterWithEnv({ blocks: rule.blocks, archiveDir, log: (m) => logs.push(m) });
+  assert.ok(sent.sent.length >= 1, logs.join('\n'));
+  const calls = sent.sent.length;
+  const late = await ownerMessagesWithEnv({ blocks: rule.blocks, archiveDir, state: { digestLater: true, deadlineAt: Date.now() + 1000 } });
+  assert.ok(has(late, digest) && !has(late, pointer), 'used with 1 s left');
+  assert.equal(sent.sent.length, calls);
+}));
+
+test('after the save: the trigger asks for room only over the hard cap', async () => {
+  const seen = [];
+  const pointers = async ({ blocks, state }) => { seen.push(state.needRoom); return { blocks }; };
+  const make = (hardCap) => new Trigger({ store: new RuleStore(path.join(tmp(), 'store'), () => {}), archiveDir: path.join(tmp(), 'archive'), trigger: 10, fraction: 0.5, hardCap, retryMs: 0, log: () => {},
+    compact: (a) => compact({ ...a, layout: 3, log: () => {}, glm: { baseUrl: 'https://stub.invalid', apiKey: 'k', model: 'm', attempts: 1,
+      fetch: async () => ({ ok: true, status: 200, async json() { return { content: [{ type: 'text', text: NOTE }], stop_reason: 'end_turn', usage: {} }; } }) } }),
+    pointers, digestLater: async () => null, render: renderStack, summaryBudget: 1e6 });
+  const body = { metadata: { user_id: JSON.stringify({ session_id: 'abc-1' }) }, tools: [{}], messages: [] };
+  for (let i = 0; i < 12; i++) body.messages.push({ role: 'user', content: `question ${i}` }, { role: 'assistant', content: `answer ${i} ${'x'.repeat(2000)}` });
+  assert.ok(await make(1000).run('abc-1', body, 5000, true));
+  assert.ok(await make(1e9).run('abc-1', body, 5000, true));
+  assert.ok(await make(1000).run('abc-1', body, 5000, false));
+  assert.deepEqual([seen[0], seen.at(-2), seen.at(-1)], [true, false, false]);
+});
