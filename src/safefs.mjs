@@ -45,23 +45,23 @@ async function writeFileAtomicAsync(file, data, { mode = 0o600 } = {}) {
   }
 }
 
-// A small state file rewritten whole and often. `write(data)` returns at once; one write runs at a time, and of the
-// versions that arrive meanwhile only the newest is written. `onDone(error or null)` follows each write. `settled()`
-// is the running work, or null when there is none: a stop waits for it before its own last write, so an older version
-// can never land over a newer one.
+// A small state file rewritten whole and often. `write(data, version)` returns at once; one write runs at a time, and of
+// the versions that arrive meanwhile only the newest is written. `onDone(error or null, version)` follows each write.
+// `settled()` is the running work (it never rejects), or null when there is none: a stop waits for it to end before its
+// own last write, so an older version cannot land over a newer one.
 export class BackgroundFile {
   constructor(file, onDone) { this.file = file; this.onDone = onDone; this.next = null; this.work = null; }
-  write(data) { this.next = data; this.work ??= this.run(); }
+  write(data, version) { this.next = { data, version }; this.work ??= this.run(); }
   settled() { return this.work; }
   async run() {
     while (this.next !== null) {
-      const data = this.next; this.next = null;
+      const { data, version } = this.next; this.next = null;
       let error = null;
       try {
         await fs.promises.mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
         await writeFileAtomicAsync(this.file, data);
       } catch (e) { error = e; }
-      this.onDone(error);
+      try { this.onDone(error, version); } catch { /* a reporter that throws must not end the writing */ }
     }
     this.work = null;
   }

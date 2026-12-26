@@ -110,7 +110,8 @@ const cachedCanon = (m) => {
 // array and form: a scan asks for the same prefix once per stored rule of every conversation (hundreds of rules, megabytes
 // each), and hashing it from the start each time blocked the process for seconds per request. A copy of the running state
 // is kept every HASH_STEP messages, so a shorter length asked for later starts at the nearest one. The messages hashed are
-// compared by identity first: an array whose entries were replaced is hashed again from the start.
+// compared by identity first: an array whose entries were replaced is hashed again from the start. A message object itself
+// must not be changed in place after it was hashed (no caller does; the per-message forms are cached the same way).
 const HASH_STEP = 64;
 const running = new WeakMap(); // request array -> Map(form -> { refs, states, at })
 function runningHash(messages, len, form, line) {

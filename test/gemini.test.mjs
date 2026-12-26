@@ -878,6 +878,7 @@ test('Gemini conversations inherit skills without role pins and persist trusted 
     assert.deepEqual(rule1.skills?.map((k) => k.name), ['deploy-check']);
     assert.equal(rule1.pinned, undefined, 'precondition: no role pin on first rule');
     assert.equal(rule1.hubName, 'sample-track-agy');
+    await tr1.settled();
 
     // Simulate proxy restart + native AGY <CONTEXT_SUMMARY> checkpoint (changes m0Hash -> new session key, same cascade_id)
     const logs2 = [];

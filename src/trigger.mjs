@@ -2162,7 +2162,7 @@ export class Trigger {
     const m = this.calibration(), old = m.get(session);
     const keepHub = hubName !== undefined ? (typeof hubName === 'string' && VALID_HUB_NAME.test(hubName) ? hubName : null) : (old?.hubName ?? null);
     m.set(session, { scale, applied, at, ...(usage ? { usage: { ...usage } } : {}), ...(keepHub ? { hubName: keepHub } : {}) });
-    this.calibDirty = true;
+    this.calibDirty = true; this.calibVersion = (this.calibVersion ?? 0) + 1;
     // a failed write is tried again on the next answer
     const urgent = (old?.applied ?? null) !== applied || (old?.hubName ?? null) !== keepHub || this.calibFailed;
     if (!urgent && at - (this.calibWrittenAt ?? 0) < CALIBRATION_WRITE_MS) return;
@@ -2175,13 +2175,14 @@ export class Trigger {
     if (!this.store?.dir) return;
     for (const [k, v] of m) if (at - v.at > CALIBRATION_KEEP_MS) m.delete(k);
     const file = this.calibrationFile(), data = JSON.stringify(Object.fromEntries(m));
-    const done = (e) => {
+    const version = this.calibVersion;
+    const done = (e, written = version) => {
       this.calibFailed = Boolean(e);
-      if (e) { this.calibDirty = true; this.log(`calibration: ${file} not written (${e.message}); tried again on the next answer`); }
+      this.calibDirty = Boolean(e) || written !== this.calibVersion;   // changed since this version was taken
+      if (e) { this.log(`calibration: ${file} not written (${e.message}); tried again on the next answer`); }
     };
-    this.calibDirty = false;   // what changes from here on is not in `data`
     if (sync) this.writeNow(file, data, done);
-    else (this.calibFile ??= new BackgroundFile(file, done)).write(data);
+    else (this.calibFile ??= new BackgroundFile(file, done)).write(data, version);
   }
   writeNow(file, data, done) {
     try {
