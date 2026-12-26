@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compactWithEnv, resetGlmFallback } from '../src/compactor.mjs';
-import { agyCliBackend, agyInput, parseAgyEvents, parseBackendSpec, cliBackendFromEnv, quotaResetAt, quotaScope, resetHelpCache } from '../src/backends.mjs';
+import { agyCliBackend, agyInput, parseAgyEvents, parseBackendSpec, cliBackendFromEnv, quotaResetAt, quotaScope, resetHelpCache, runChild } from '../src/backends.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url)), ID = '11111111-2222-4333-8444-555555555555', OTHER = '99999999-2222-4333-8444-555555555555';
 let root, bin, record, home, store;
@@ -98,6 +98,8 @@ test('agy-cli: a used-up allowance, stated in the log of the call or on stderr, 
   // said first, with a long trail after it
   await assert.rejects(call({ FAKE_AGY_MODE: 'quota-stderr-long' }), (e) => e.code === 'CLI_QUOTA' && Math.abs(e.resetAt - Date.now() - 3 * 3600000) < 15000 && !/SECRET/.test(e.message));
   await gone();
+  await assert.rejects(call({ FAKE_AGY_MODE: 'quota-error-long' }), (e) => e.code === 'CLI_QUOTA' && !/SECRET/.test(e.message));
+  await gone();
   await assert.rejects(call({ FAKE_AGY_MODE: 'auth-stderr-long' }), (e) => e.code === 'CLI_AUTH');
   await gone();
   // an answer about quotas is an answer
@@ -139,7 +141,23 @@ test('agy-cli: a run that stays open after its result is stopped and its answer 
   const [rec] = records('agy-');
   assert.equal(alive(rec.pid), false);
   assert.deepEqual(await gone(), [false, false]);
-  await assert.rejects(call({ FAKE_AGY_MODE: 'okexit1' }, { leaveMs: 20000 }), (e) => e.code === 'CLI_EXIT');
+  await assert.rejects(call({ FAKE_AGY_MODE: 'latefail' }, { leaveMs: 20000 }), (e) => e.code === 'CLI_EXIT');
+  await gone();
+  await assert.rejects(call({ FAKE_AGY_MODE: 'linger' }, { leaveMs: 60000 }, { timeoutMs: 4000 }), (e) => e.code === 'CLI_TIMEOUT');
+  await gone();
+});
+
+test('runChild: the last text is found across chunks; a child over the output limit is refused as before', async () => {
+  const run = (js, o) => runChild({ command: process.execPath, args: ['-e', js], env: process.env, timeoutMs: 30000, ...o });
+  const parts = (list, after) => `const l=${JSON.stringify(list)};let i=0;const t=setInterval(()=>{if(i<l.length)process.stdout.write(l[i++]);else{clearInterval(t);${after}}},60)`;
+  const stay = 'setInterval(()=>{},1000)';
+  const r = await run(parts(['{"a":1}\n{"eve', 'nt":"res', 'ult"}\n'], stay), { lastText: '"event":"result"', leaveMs: 500 });
+  assert.deepEqual([r.code, r.timedOut, r.stdout], [0, false, '{"a":1}\n{"event":"result"}\n']);
+  // the words inside a JSON text are not the event
+  const q = await run(parts([JSON.stringify({ x: '{"event":"result"}' })], stay), { lastText: '"event":"result"', leaveMs: 100, timeoutMs: 3000 });
+  assert.equal(q.timedOut, true);
+  const big = await run(`const b=Buffer.alloc(1<<20,120);let n=0;(function w(){while(n++<80)if(!process.stdout.write(b))return process.stdout.once('drain',w)})()`, { lastText: '"event":"result"' });
+  assert.equal(big.tooBig, true);
 });
 
 test('agyInput: what is the message and what is material', () => {
@@ -175,6 +193,12 @@ test('parseAgyEvents: one run, one result; an id only as an exact string', () =>
     const x = parseAgyEvents(lines.join('\n'));
     assert.deepEqual([x.broken, x.id], [true, ID], what);
   }
+  // shapes that are not names: broken, never a throw, the id still known
+  for (const odd of ['{"event":{"toString":1}}', '{"event":"step_update","step_update":{"step_type":{"toString":1}}}', '{"event":"step_update","step_update":7}', '{"event":"result","result":"x"}']) {
+    const x = parseAgyEvents([i, p, a, odd, done].join('\n'));
+    assert.deepEqual([x.broken || x.tools, x.id], [odd !== '{"event":{"toString":1}}', ID], odd);
+  }
+  assert.equal(parseAgyEvents([i, '{"event":"user_input"}', '{"event":"agent_response"}', done].join('\n')).broken, true, 'steps only as steps');
   assert.equal(parseAgyEvents([i, p, p, a, a, result({ conversation_id: ID, error: '' })].join('\n')).broken, false);
 });
 
@@ -183,7 +207,7 @@ test('agy-cli in a compaction: first by spare usage it writes the summary; out o
   for (const f of [claude, codex]) { fs.copyFileSync(path.join(here, 'fixtures', path.basename(f)), f); fs.chmodSync(f, 0o755); }
   fs.writeFileSync(file, JSON.stringify({ at: s, plans: { 'agy-cli': { left: 90, reset: s + 86400 }, 'claude-cli': { left: 50, reset: s + 86400 }, 'codex-cli': { left: 40, reset: s + 86400 } } }));
   // its own temporary directory: another test file lists the shared one
-  const set = { ...env(), TMPDIR: home, COMPACT_LAYOUT: '1', COMPACT_BACKEND: 'claude-cli:s', COMPACT_BACKEND_FALLBACK: 'codex-cli:c,agy-cli:gem-x', COMPACT_CLAUDE_BIN: claude, COMPACT_CODEX_BIN: codex, COMPACT_AGY_BIN: bin,
+  const set = { ...env(), TMPDIR: home, TEMP: home, TMP: home, COMPACT_LAYOUT: '1', COMPACT_BACKEND: 'claude-cli:s', COMPACT_BACKEND_FALLBACK: 'codex-cli:c,agy-cli:gem-x', COMPACT_CLAUDE_BIN: claude, COMPACT_CODEX_BIN: codex, COMPACT_AGY_BIN: bin,
     COMPACT_GLM_FALLBACK_MINUTES: '0' /* no busy window: only "out of usage" skips a provider here */, COMPACT_SPARE_FILE: file, FAKE_AGY_MODE: 'ok' };
   const old = { ...process.env };
   t.after(() => { for (const k of Object.keys(process.env)) if (!(k in old)) delete process.env[k]; Object.assign(process.env, old); resetGlmFallback(); });

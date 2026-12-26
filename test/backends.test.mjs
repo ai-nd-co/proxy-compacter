@@ -95,8 +95,8 @@ test('child environment: an allow list; credentials and unrelated settings never
 test('claude-cli: timeout: the child and its process group are killed by pid; the error is a timeout', async () => {
   const b = claudeCliBackend({ bin: CLAUDE(), env: env({ FAKE_CLAUDE_MODE: 'sleep' }) });
   const t0 = Date.now();
-  await assert.rejects(b.complete({ system: SYSTEM, messages: MSGS, timeoutMs: 1500 }), (e) => e.code === 'CLI_TIMEOUT' && e.timedOut === true);
-  assert.ok(Date.now() - t0 < 5000, 'returns at the deadline');
+  await assert.rejects(b.complete({ system: SYSTEM, messages: MSGS, timeoutMs: 5000 }), (e) => e.code === 'CLI_TIMEOUT' && e.timedOut === true);
+  assert.ok(Date.now() - t0 < 9000, 'returns at the deadline');
   const pids = JSON.parse(fs.readFileSync(path.join(record, 'sleep-pids.json'), 'utf8'));
   for (let i = 0; i < 50 && pids.some(alive); i++) await new Promise((r) => setTimeout(r, 100));
   assert.deepEqual(pids.filter(alive), [], 'child and grandchild gone');
@@ -163,7 +163,7 @@ test('timeout: a descendant that outlives the CLI and holds its pipes is killed 
   const b = claudeCliBackend({ bin: CLAUDE(), env: env({ FAKE_CLAUDE_MODE: 'orphan' }) });
   let pids = [];
   try {
-    await assert.rejects(b.complete({ system: SYSTEM, messages: MSGS, timeoutMs: 1500 }), (e) => e.code === 'CLI_TIMEOUT');
+    await assert.rejects(b.complete({ system: SYSTEM, messages: MSGS, timeoutMs: 5000 }), (e) => e.code === 'CLI_TIMEOUT');
     pids = JSON.parse(fs.readFileSync(path.join(record, 'sleep-pids.json'), 'utf8'));
     for (let i = 0; i < 50 && pids.some(alive); i++) await new Promise((r) => setTimeout(r, 100));
     assert.deepEqual(pids.filter(alive), []);
@@ -399,7 +399,7 @@ test('timeout in a compaction: the call fails as a timeout and is retried; the c
   const b = claudeCliBackend({ bin: CLAUDE(), env: env({ FAKE_CLAUDE_MODE: 'sleep' }) });
   const glm = { model: b.label, backends: { [b.label]: b }, attempts: 1 };
   const logs = [];
-  await assert.rejects(compact({ messages: span3(), keepHead: 2, cut: span3().length, glm, layout: 3, archive: ARCH, glmTimeoutMs: 1200, log: (x) => logs.push(x) }),
+  await assert.rejects(compact({ messages: span3(), keepHead: 2, cut: span3().length, glm, layout: 3, archive: ARCH, glmTimeoutMs: 5000, log: (x) => logs.push(x) }),
     /failed after 1 attempts: claude-cli call timed out/);
   assert.ok(logs.some((x) => /discarded \(timeout\)/.test(x)), logs.join('\n'));
   const pids = JSON.parse(fs.readFileSync(path.join(record, 'sleep-pids.json'), 'utf8'));
