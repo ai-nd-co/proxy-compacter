@@ -3398,16 +3398,11 @@ export function closedEntries(v) {
 // what was owed would be lost. Only the whole phrase counts, alone or with one remark in parentheses; anything else is an
 // update. Returns the remark ('' for none), or null for an update.
 const SAME = String.raw`(?:(?:still|carried|kept|remains?)\s+)*(?:unchanged|no change|(?:same )?as before)`;
-const SAME_ONLY = new RegExp(String.raw`^${SAME}(?:\s*\(((?:[^()]|\([^()]*\))+)\))?\.?$`, 'i');
+const SAME_ONLY = new RegExp(String.raw`^${SAME}\.?(?:\s*\(((?:[^()]|\([^()]*\))+)\))?\.?$`, 'i');
 export function noChangeRemark(text) {
   const m = String(text).trim().match(SAME_ONLY);
   return m ? (m[1] || '').trim() : null;
 }
-// "- E12, E13: unchanged." or "- Carried unchanged: E1, E2.": a list of labels and that phrase, the whole line. The items
-// are carried anyway ("E3-27" is a name, not a range), and labels are numbered anew at each compaction, so as an item of its own it would point at nothing.
-const LABEL = String.raw`E\d+(?:\s*[–—-]\s*E\d+)?`, LABELS = String.raw`${LABEL}(?:(?:\s*[,/&]\s*(?:and\s+)?|\s+and\s+)${LABEL})*`;
-const LABELS_SAME = new RegExp(String.raw`^(?:${LABELS}(?:\s*:\s*|\s+[–—-]\s+|\s+)${SAME}|${SAME}\s*:\s*${LABELS})\.?$`, 'i');
-export const onlyNoChangeLabels = (text) => LABELS_SAME.test(String(text).trim());
 export function takeOpenItems(note, prevCount = 0) {
   const lines = String(note).split('\n');
   const at = lines.findIndex((l) => OPEN_AT.test(l.trim()));
@@ -3843,7 +3838,7 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
         rule.closed.forEach((n) => { if (!same.has(n)) closed.add(n); });   // named as closed and as unchanged: it stays open
         if (same.size) say(`open items: ${[...same.keys()].map((n) => `E${n}`).join(', ')} written as "unchanged"; the carried text is kept`);
         remarks = [...same].filter(([, r]) => r).map(([n, r]) => `- About the open item "${prevOpen[n - 1]}": ${r}`);
-        added.push(...o.items.filter((t) => !onlyNoChangeLabels(t)));
+        added.push(...o.items);
         if (o.unknown.length) say(`open items: the Closed line names ${o.unknown.join(', ')}, which no carried item has; ignored`);
         if (o.annotated && !o.malformed) say(`open items: Closed line had ${o.annotated.length} annotated label(s) (${o.annotated.join(', ')}); kept open`);
         if (prevOpen.length && !o.closedLine) say(`open items: no Closed line; all ${prevOpen.length} carried item(s) kept`);
@@ -3859,7 +3854,7 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
   // INVARIANT 2: a new item an earlier answer validated is carried even if the returned list left it out (Codex r12)
   const fallback = new Set();   // those, for the merge below: an earlier answer's text, older than the returned list's
   if (openItems) for (const c of toCall) for (const v of c.validated || []) {
-    if (!added.includes(v) && !onlyNoChangeLabels(v)) { added.push(v); fallback.add(v); say(`open items: kept an item an earlier answer validated and the last one left out${process.env.COMPACT_LOG_SAMPLES === '1' ? `: ${v.slice(0, 80)}` : ''}`); }
+    if (!added.includes(v)) { added.push(v); fallback.add(v); say(`open items: kept an item an earlier answer validated and the last one left out${process.env.COMPACT_LOG_SAMPLES === '1' ? `: ${v.slice(0, 80)}` : ''}`); }
   }
   // Earlier items not closed, word for word, then the new ones; a new bullet that repeats a carried one is not added
   // twice. Missing section (after its correction): nothing is closed and nothing added — the compaction goes on.
