@@ -165,10 +165,12 @@ test('a compaction that would drop the applied stack is refused with an ALARM, a
   const m1 = conversation(20);
   assert.ok(await p.compactNow(m1));
   p.answered(m1);
+  await p.t.settled();
   const m2 = conversation(40);
   const r2 = await p.compactNow(m2);
   assert.equal(r2.blocks.length, 2);
   p.answered(m2);
+  await p.t.settled();
   // messages[1] changed in a way no form tolerates (a notice in place of the effort message): no rule matches
   const changed = (n) => { const m = conversation(n); m[1] = { role: 'system', content: [{ type: 'text', text: 'another notice' }] }; return m; };
   const m3 = changed(60);
@@ -181,6 +183,7 @@ test('a compaction that would drop the applied stack is refused with an ALARM, a
   assert.match(alarm, new RegExp(`not compacting: the stack this conversation was forwarded under \\(prefixLen=${r2.prefixLen} hash=[0-9a-f]{12}, 2 block\\(s\\)\\) matches no longer, and no rule matches, while the request still holds its history; a new rule would drop it`));
   // an answer forwarded under no rule does not clear what has to be carried, and a restart keeps it
   p.answered(m3);
+  await p.t.settled();
   assert.equal(p.t.st(p.key).applied, ruleIdOf(r2));
   p.logs.length = 0;
   assert.equal(await p.compactNow(m3), null);
@@ -203,6 +206,7 @@ test('a compaction that would drop the applied stack is refused with an ALARM, a
   assert.match(q.logs.find((l) => l.startsWith('ALARM')), /is not carried by the rule that matches now \(prefixLen=\d+/);
   // an answer under that older rule does not make it the stack to carry: refused again, also after a restart
   q.answered(m5);
+  await q.t.settled();
   assert.equal(q.t.st(q.key).applied, ruleIdOf(r2));
   assert.ok(q.logs.some((l) => /answered under a rule \(hash=[0-9a-f]{12}\) that does not carry the stack it was forwarded under before/.test(l)));
   q.logs.length = 0;
@@ -212,11 +216,13 @@ test('a compaction that would drop the applied stack is refused with an ALARM, a
   // a late answer under that older rule, to a request sent before the one that set the stack, never replaces it
   q.t.st(q.key).appliedAt = Date.now();
   q.t.onUsage(q.key, { input_tokens: 1500 }, body(m1), 1000, ruleIdOf(r1), { requestAt: Date.now() - 60_000 });
+  await q.t.settled();
   assert.equal(q.t.st(q.key).applied, ruleIdOf(r2), 'a shorter, earlier request is not a rewind');
   // a rewound request answered under the older rule within the minute is looked at again (another length): replaced
   const back = conversation(60).slice(0, r2.prefixLen - 6);
   assert.equal(q.matched(back)?.prefixLen, r1.prefixLen);
   q.t.onUsage(q.key, { input_tokens: 1500 }, body(back), 1000, ruleIdOf(r1), { requestAt: Date.now() + 1 });
+  await q.t.settled();
   assert.equal(q.t.st(q.key).applied, ruleIdOf(r1));
   q.t.st(q.key).applied = ruleIdOf(r2);
   // a conversation rewound to before the applied rule's cut no longer holds that history: it compacts
@@ -229,6 +235,7 @@ test('a compaction that would drop the applied stack is refused with an ALARM, a
   assert.ok(!q.logs.some((l) => l.startsWith('ALARM')));
   // and once answered under its new rule, that rule is the one to carry
   q.answered(rewound);
+  await q.t.settled();
   assert.equal(q.t.st(q.key).applied, ruleIdOf(r6));
 });
 
@@ -410,14 +417,17 @@ test('calibration: the scale and the applied rule survive a restart; written at 
   const m1 = conversation(20);
   const file = path.join(dir, 'store', CALIBRATION_FILE);
   p.answered(m1, { fwdEst: 1000, total: 1500 });
+  await p.t.settled();
   assert.ok(!fs.existsSync(file), 'nothing for a conversation never forwarded under a rule');
   const r1 = await p.compactNow(m1);
   p.answered(m1, { fwdEst: 1000, total: 2500 });
+  await p.t.settled();
   let saved = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.equal(saved[p.key].scale, 2.5);
   assert.equal(saved[p.key].applied, ruleIdOf(r1));
   // the same rule again within the minute: kept in memory, not written
   p.answered(m1, { fwdEst: 1000, total: 3000 });
+  await p.t.settled();
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))[p.key].scale, 2.5);
   assert.equal(p.t.st(p.key).scale, 3);
   // a restart starts from what was written
@@ -428,6 +438,7 @@ test('calibration: the scale and the applied rule survive a restart; written at 
   // a new applied rule is written at once
   const r2 = await q.compactNow(conversation(40));
   q.answered(conversation(40), { fwdEst: 1000, total: 1200 });
+  await q.t.settled();
   saved = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.equal(saved[q.key].applied, ruleIdOf(r2));
   assert.equal(saved[q.key].scale, 1.2);
@@ -438,10 +449,13 @@ test('calibration: the scale and the applied rule survive a restart; written at 
   fs.mkdirSync(file);
   q.t.calibWrittenAt = 0;   // the minute has passed
   q.answered(conversation(40), { fwdEst: 1000, total: 1300 });
+  await q.t.settled();
   q.answered(conversation(40), { fwdEst: 1000, total: 1300 });
+  await q.t.settled();
   assert.equal(qlogs.filter((l) => /calibration: .* not written .*tried again on the next answer/.test(l)).length, 2);
   fs.rmdirSync(file);
   q.answered(conversation(40), { fwdEst: 1000, total: 1400 });
+  await q.t.settled();
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))[q.key].scale, 1.4);
   // an unreadable file: logged, estimates unscaled
   fs.writeFileSync(file, '{not json');

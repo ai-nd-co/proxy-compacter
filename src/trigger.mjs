@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { appendPrivate, readArchiveFile, writeFileAtomic } from './safefs.mjs';
+import { BackgroundFile, appendPrivate, readArchiveFile, writeFileAtomic } from './safefs.mjs';
 import { agedOutNote, agedOutOf, renderAgedSection, renderArchive } from './archive.mjs';
 import { applyRule, canon, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isToolChange, matchesPrefixDigests, matchRule, mediaDigests, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking } from './substitute.mjs';
 
@@ -1794,19 +1794,29 @@ export class Trigger {
     // a failed write is tried again on the next answer
     const urgent = (old?.applied ?? null) !== applied || this.calibFailed;
     if (!urgent && at - (this.calibWrittenAt ?? 0) < CALIBRATION_WRITE_MS) return;
-    this.writeCalibration(at);
+    this.writeCalibration(at, false);
   }
-  writeCalibration(at = Date.now()) {
+  // `sync`: written before this returns (a stop); otherwise in the background, never holding up a request.
+  writeCalibration(at = Date.now(), sync = true) {
     const m = this.calibration();
     this.calibWrittenAt = at;
     if (!this.store?.dir) return;
     for (const [k, v] of m) if (at - v.at > CALIBRATION_KEEP_MS) m.delete(k);
-    const file = this.calibrationFile();
+    const file = this.calibrationFile(), data = JSON.stringify(Object.fromEntries(m));
+    const done = (e) => {
+      this.calibFailed = Boolean(e);
+      if (e) { this.calibDirty = true; this.log(`calibration: ${file} not written (${e.message}); tried again on the next answer`); }
+    };
+    this.calibDirty = false;   // what changes from here on is not in `data`
+    if (sync) this.writeNow(file, data, done);
+    else (this.calibFile ??= new BackgroundFile(file, done)).write(data);
+  }
+  writeNow(file, data, done) {
     try {
-      fs.mkdirSync(this.store.dir, { recursive: true, mode: 0o700 });
-      writeFileAtomic(file, JSON.stringify(Object.fromEntries(m)));
-      this.calibFailed = false; this.calibDirty = false;
-    } catch (e) { this.calibFailed = true; this.log(`calibration: ${file} not written (${e.message}); tried again on the next answer`); }
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      writeFileAtomic(file, data);
+      done(null);
+    } catch (e) { done(e); }
   }
   // The rule this conversation's last answered request was forwarded under, as stored, or null.
   appliedRule(session) {
@@ -2093,14 +2103,13 @@ export class Trigger {
       return new Map();
     }
   }
-  writeIdleSeen() {
+  writeIdleSeen(sync = true) {
     const file = this.idleSeenFile(), now = Date.now();
     for (const [k, v] of this.idleSeen) if (now - v > IDLE_SEEN_KEEP_MS) this.idleSeen.delete(k);
-    try {
-      fs.mkdirSync(this.store.dir, { recursive: true, mode: 0o700 });
-      writeFileAtomic(file, JSON.stringify(Object.fromEntries(this.idleSeen)));
-      this.idleSeenFailed = false;
-    } catch (e) { this.idleSeenFailed = true; this.log(`idle-wake: ${file} not written (${e.message})`); }
+    const data = JSON.stringify(Object.fromEntries(this.idleSeen));
+    const done = (e) => { this.idleSeenFailed = Boolean(e); if (e) this.log(`idle-wake: ${file} not written (${e.message})`); };
+    if (sync) this.writeNow(file, data, done);
+    else (this.idleSeenOut ??= new BackgroundFile(file, done)).write(data);
   }
   // Records a main-thread request of `session` arriving at `at` (in memory) and returns how long the conversation had
   // been quiet (ms), or null when nothing is known about it: its first request in this process with no persisted record
@@ -2120,7 +2129,13 @@ export class Trigger {
     this.idleSeen ??= this.readIdleSeen();
     const s = this.st(session);
     s.lastSeenAt = at; s.sentAt = Math.max(s.sentAt ?? 0, at);
-    if (!(at - (this.idleSeen.get(session) ?? 0) < IDLE_SEEN_WRITE_MS)) { this.idleSeen.set(session, at); this.writeIdleSeen(); }
+    if (!(at - (this.idleSeen.get(session) ?? 0) < IDLE_SEEN_WRITE_MS)) { this.idleSeen.set(session, at); this.writeIdleSeen(false); }
+  }
+
+  // The state files still being written in the background, or null: a stop waits for them before flush().
+  settled() {
+    const work = [this.calibFile?.settled(), this.idleSeenOut?.settled()].filter(Boolean);
+    return work.length ? Promise.all(work) : null;
   }
 
   // At a graceful stop: writes what the once-a-minute throttles still hold in memory, so the next process sees each

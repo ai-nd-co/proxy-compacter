@@ -37,7 +37,7 @@ test('off (no idleMinTokens): nothing is recorded, nothing is held', async () =>
   assert.ok(!fs.existsSync(path.join(dir, IDLE_SEEN_FILE)));
 });
 
-test('last-seen: unknown first, then the quiet time; persisted only on send, at most once a minute per key; read back after a restart', () => {
+test('last-seen: unknown first, then the quiet time; persisted only on send, at most once a minute per key; read back after a restart', async () => {
   const dir = tmp();
   const t = new Trigger({ store: new RuleStore(dir), idleMinTokens: 1000, log: () => {} });
   const file = path.join(dir, IDLE_SEEN_FILE);
@@ -45,12 +45,15 @@ test('last-seen: unknown first, then the quiet time; persisted only on send, at 
   assert.equal(t.touchSeen('k', T), null);
   assert.ok(!fs.existsSync(file), 'an arrival is never persisted');
   t.seenSent('k', T);
+  await t.settled();
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { k: T });
   assert.equal(t.touchSeen('k', T + 30_000), 30_000);
   t.seenSent('k', T + 30_000);
+  await t.settled();
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { k: T }, 'not rewritten within the minute');
   assert.equal(t.touchSeen('k', T + 70_000), 40_000);
   t.seenSent('k', T + 70_000);
+  await t.settled();
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { k: T + 70_000 });
   // a restarted proxy: the persisted time, never "unknown = idle"
   const t2 = new Trigger({ store: new RuleStore(dir), idleMinTokens: 1000, log: () => {} });
@@ -59,6 +62,7 @@ test('last-seen: unknown first, then the quiet time; persisted only on send, at 
   // entries older than 30 days are dropped at the next write
   t2.idleSeen.set('ancient', Date.now() - 31 * 86_400_000);
   t2.seenSent('third', Date.now());
+  await t2.settled();
   assert.ok(!('ancient' in JSON.parse(fs.readFileSync(file, 'utf8'))));
   // an unreadable file: nothing counts as idle, logged
   fs.writeFileSync(file, '{broken');
@@ -150,33 +154,40 @@ test('with a compaction running, a span too small for the preflight still waits 
   assert.equal(calls, 1);
 });
 
-test('neither an idle wake nor a request that joins its hold persists its arrival (a restart mid-hold keeps the retry idle)', () => {
+test('neither an idle wake nor a request that joins its hold persists its arrival (a restart mid-hold keeps the retry idle)', async () => {
   const dir = tmp(), file = path.join(dir, IDLE_SEEN_FILE);
   const t = new Trigger({ store: new RuleStore(dir), idleMinTokens: 1000, log: () => {} });
   const T = Date.now() - 86_400_000;
   t.touchSeen('k', T); t.seenSent('k', T);
+  await t.settled();
   assert.equal(t.touchSeen('k', T + 7_200_000), 7_200_000);         // the wake
   assert.equal(t.touchSeen('k', T + 7_260_000), 60_000);            // a retry joining it, a minute later
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { k: T });
   t.seenSent('k', T + 7_300_000);                                    // the request goes out
+  await t.settled();
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { k: T + 7_300_000 });
 });
 
 // A restart between a conversation's last request and its idle wake (live: every missed wake had one). The first
 // request after the restart is sized by the persisted real context of the last answer, not by the estimate alone.
-test('restart between requests: the last real context is persisted for a conversation never forwarded under a rule, and read back', () => {
+test('restart between requests: the last real context is persisted for a conversation never forwarded under a rule, and read back', async () => {
   const dir = tmp(), file = path.join(dir, CALIBRATION_FILE);
   const t = new Trigger({ store: new RuleStore(dir), idleMinTokens: 500_000, log: () => {} });
   const T = Date.now() - 3_600_000;
   // under half the threshold, no rule: nothing to keep
   t.seenSent('small', T);
+  await t.settled();
   t.onUsage('small', { input_tokens: 200_000 }, null, 130_000, null, { requestAt: T });
+  await t.settled();
   // big, but never sent as an idle-wake candidate (a subagent: no 1-hour cache): nothing to keep
   t.onUsage('worker', { input_tokens: 700_000 }, null, 450_000, null, { requestAt: T });
+  await t.settled();
   assert.ok(!fs.existsSync(file));
   // a big conversation that never reached the compaction trigger: its real context and calibration are kept
   t.seenSent('k', T);
+  await t.settled();
   t.onUsage('k', { input_tokens: 10_000, cache_read_input_tokens: 660_000 }, null, 450_000, null, { requestAt: T });
+  await t.settled();
   const saved = JSON.parse(fs.readFileSync(file, 'utf8')).k;
   assert.deepEqual(saved.usage, { at: T, total: 670_000, appliedHash: null });
   assert.ok(Math.abs(saved.scale - 670 / 450) < 1e-9);
@@ -189,19 +200,23 @@ test('restart between requests: the last real context is persisted for a convers
   assert.equal(t2.st('worker').usageSample, undefined);
   // after the restart a kept key stays kept, whatever request answers (a 5-minute-cache one included, no send here yet)
   t2.onUsage('k', { input_tokens: 690_000 }, null, 460_000, null, { requestAt: T + 1000 });
+  await t2.settled();
   t2.flush();
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).k.usage.total, 690_000);
   // a key with a last-seen record from an earlier process counts as a candidate before its first send here
   fs.writeFileSync(path.join(dir, IDLE_SEEN_FILE), JSON.stringify({ seenBefore: T }));
   const t4 = new Trigger({ store: new RuleStore(dir), idleMinTokens: 500_000, log: () => {} });
   t4.onUsage('seenBefore', { input_tokens: 600_000 }, null, 400_000, null, { requestAt: T + 2000 });
+  await t4.settled();
   t4.flush();
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).seenBefore.usage.total, 600_000);
   // negative control: with idle-wake compaction off nothing of a rule-less conversation is kept (as before)
   const dir2 = tmp();
   const off = new Trigger({ store: new RuleStore(dir2), log: () => {} });
   off.seenSent('k', T);
+  await off.settled();
   off.onUsage('k', { input_tokens: 670_000 }, null, 450_000, null, { requestAt: T });
+  await off.settled();
   assert.ok(!fs.existsSync(path.join(dir2, CALIBRATION_FILE)));
   assert.equal(new Trigger({ store: new RuleStore(dir2), idleMinTokens: 500_000, log: () => {} }).st('k').usageSample, undefined);
   // a malformed usage record is ignored, the rest of the entry is kept
@@ -211,14 +226,18 @@ test('restart between requests: the last real context is persisted for a convers
   assert.equal(t3.st('k').scale, 1.5);
 });
 
-test('flush at a stop: the last send and the last real context held back by the once-a-minute throttles are written; an arrival is not', () => {
+test('flush at a stop: the last send and the last real context held back by the once-a-minute throttles are written; an arrival is not', async () => {
   const dir = tmp(), seen = path.join(dir, IDLE_SEEN_FILE), calib = path.join(dir, CALIBRATION_FILE);
   const t = new Trigger({ store: new RuleStore(dir), idleMinTokens: 1000, log: () => {} });
   const T = Date.now() - 86_400_000;
   t.touchSeen('k', T); t.seenSent('k', T);
+  await t.settled();
   t.onUsage('k', { input_tokens: 5000 }, null, 3000, null, { requestAt: T });
+  await t.settled();
   t.touchSeen('k', T + 20_000); t.seenSent('k', T + 20_000);
+  await t.settled();
   t.onUsage('k', { input_tokens: 6000 }, null, 3000, null, { requestAt: T + 20_000 });
+  await t.settled();
   t.touchSeen('k', T + 40_000);                                     // arrived, not sent (held, then the stop)
   assert.deepEqual(JSON.parse(fs.readFileSync(seen, 'utf8')), { k: T }, 'throttled: the second send is in memory only');
   assert.equal(JSON.parse(fs.readFileSync(calib, 'utf8')).k.usage.total, 5000, 'throttled: the second answer is in memory only');
@@ -236,6 +255,7 @@ test('flush at a stop: the last send and the last real context held back by the 
   // a send whose write failed (the file could not be replaced) is written by the flush once it can be
   fs.rmSync(seen); fs.mkdirSync(seen);
   t2.seenSent('new', T + 9_000_000);
+  await t2.settled();
   fs.rmdirSync(seen);
   assert.ok(!fs.existsSync(seen));
   t2.flush();

@@ -384,6 +384,14 @@ function settle() {
 function exit(why) {
   if (exiting) return;
   exiting = true;
+  // a state file still being written in the background goes first (at most 2 s), so it cannot land over the last one
+  const writing = trigger?.settled();
+  if (!writing) { finish(why); return; }
+  let timer;
+  Promise.race([writing, new Promise((r) => { timer = setTimeout(r, 2000); })]).then(() => { clearTimeout(timer); finish(why); });
+}
+
+function finish(why) {
   // the last-seen times and real contexts still held back by the once-a-minute throttles: the next process needs them
   // to tell an idle wake and its size
   try { trigger?.flush(); } catch (e) { console.error(`flush at stop failed: ${e.message}`); }
