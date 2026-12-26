@@ -132,6 +132,16 @@ test('agy-cli: a timeout returns at the deadline; the process goes and its saved
   assert.deepEqual(tmpLeft(), left, 'the directory with the prompt goes too, on Windows a little later');
 });
 
+test('agy-cli: a run that stays open after its result is stopped and its answer used; one that then fails by itself is not', async () => {
+  const t0 = Date.now();
+  assert.match((await call({ FAKE_AGY_MODE: 'linger' }, { leaveMs: 300 })).text, /notes from fake agy/);
+  assert.ok(Date.now() - t0 < 15000, `${Date.now() - t0} ms`);
+  const [rec] = records('agy-');
+  assert.equal(alive(rec.pid), false);
+  assert.deepEqual(await gone(), [false, false]);
+  await assert.rejects(call({ FAKE_AGY_MODE: 'okexit1' }, { leaveMs: 20000 }), (e) => e.code === 'CLI_EXIT');
+});
+
 test('agyInput: what is the message and what is material', () => {
   const one = agyInput('S', [{ role: 'user', content: 'ask' }]);
   assert.equal(one.message, 'ask');

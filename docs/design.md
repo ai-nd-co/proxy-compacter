@@ -406,7 +406,8 @@ waited for them. Every other plan fills its parts up.
   refused. agy shortens a single message at about 190 KB without failing, but not the agent's own text: the system prompt
   and the conversation go into the agent file, and only the last text, what to write, is the message. An answer whose
   reported input is missing or under a sixth of the characters sent is refused as cut (a smaller cut is not seen), and so
-  is output that is not one run in order: its start, the prompt, the reply, one result without an error, nothing after it. agy saves every run: the saved conversation (`agy conversations clean
+  is output that is not one run in order: its start, the prompt, the reply, one result without an error, nothing after it. agy can stay open long after its
+  result: 10 s later it is stopped and the answer used. agy saves every run: the saved conversation (`agy conversations clean
   --yes <id>`) and the folder of its logs are removed by the run's own id, beside the answer, which does not wait for it.
   That is best effort: a run that failed before it named itself, or a proxy stopped at that moment, can leave one behind;
   a removal that failed is a WARNING with the id. Out of usage is read from the error, stderr and the end of the call's
