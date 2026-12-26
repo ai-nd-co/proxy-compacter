@@ -1624,7 +1624,8 @@ let summariserLimit = /^\d+$/.test(process.env.COMPACT_MAX_PARALLEL || '') ? Num
 let summariserActive = 0;
 const summariserQueue = [];
 // Background work (the owner digest after a save) has a queue of its own: it starts only when no compaction waits, and,
-// with a limit of 2 or more, leaves one slot free, so a compaction that starts meanwhile never waits for it.
+// with a limit of 2 or more, leaves one slot free, so a compaction that starts meanwhile gets a slot at once (its
+// second call at the same time can still wait for the digest in the other one).
 const backgroundQueue = [];
 const backgroundRoom = () => !summariserQueue.length && summariserActive < Math.max(1, summariserLimit - 1);
 export function setSummariserLimit(n) { summariserLimit = Number.isInteger(n) && n >= 0 ? n : 2; }
@@ -5232,7 +5233,8 @@ export async function ownerDigest({ blocks, keepNewest = 3, ownerMatch = null, r
   const unchanged = { ...(remarked.length ? { blocks: cur, stats: { ...none.stats, marked: remarked.length } } : none), ...owed };
   if (!chosen.length) return unchanged;
   const left = () => (deadlineAt ? deadlineAt - Date.now() : Infinity);
-  if (left() < 60000) { say(`owner digest: ${Math.round(left() / 1000)} s left of the compaction's deadline; not summarizing now`); return unchanged; }
+  // (answers already kept need no time)
+  if (!cachedOnly && left() < 60000) { say(`owner digest: ${Math.round(left() / 1000)} s left of the compaction's deadline; not summarizing now`); return unchanged; }
   for (const c of chosen) attempted?.add(c.b.attrs.archive);
   const failed = (c) => {
     const n = (digestFailures.get(c.b.attrs.archive)?.n ?? 0) + 1;
@@ -5346,7 +5348,7 @@ export async function ownerMessagesWithEnv({ blocks, log, state = null, archiveD
   } catch (e) {
     if (typeof log === 'function') log(`ALARM owner digest failed (${e?.message ?? String(e)}); blocks kept as they were`);
   }
-  const p = ownerPointersWithEnv({ blocks: cur, log, archiveDir, skip: new Set(pending) });
+  const p = ownerPointersWithEnv({ blocks: cur, log, archiveDir, skip: state?.needRoom ? null : new Set(pending) });
   return { blocks: p.blocks, stats: { digest, pointers: p.stats } };
 }
 
