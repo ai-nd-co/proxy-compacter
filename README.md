@@ -103,6 +103,8 @@ model on the same plan (a limit that names one model skips only that model), for
 shorter when it states a sooner reset); a busy one, or a CLI in the chain that is not logged in or cannot start, for
 15 minutes. In a chain of CLIs, set each one's window with
 `COMPACT_CLAUDE_CONTEXT_TOKENS` / `COMPACT_CODEX_CONTEXT_TOKENS` (they override `COMPACT_BACKEND_CONTEXT_TOKENS`).
+`COMPACT_SPARE_FILE` lets each compaction start with the provider whose weekly allowance is used slowest, from a small
+file of figures you keep up to date yourself (the form is in `docs/design.md`).
 When none can answer, the log says so once and requests are forwarded without waiting for a compaction. When the proxy
 runs as a service, set `COMPACT_CLAUDE_BIN` / `COMPACT_CODEX_BIN` to full paths if the service `PATH` lacks them, and
 make sure `node` is on that `PATH` for an npm-installed `codex`; the proxy names a CLI it cannot find at start.
