@@ -694,3 +694,6 @@ keep-alive connections, lets every open request finish (streams included) and ex
 retry. A background compaction still running is not waited for: it is logged, and starts again on that conversation's
 next response over `COMPACT_TRIGGER` (or its next request over the hard cap). Its archive and rule are written only
 after its last GLM call, so an exit never leaves them half-written.
+`idle-seen.json` and `calibration.json` are written in the background (one write at a time, the newest version last; a
+busy disk must not hold up requests). A stop waits for a write that is running, then writes what is newer in memory. A
+hard kill can lose the version being written.
