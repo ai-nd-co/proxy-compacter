@@ -373,12 +373,13 @@ test('a stop while a state file is still being written on a slow disk: the newes
   const a = await proxy(t, up.port, store, { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TEST_DELAY_MS: '10', COMPACT_TEST_MARK: mark,
     NODE_OPTIONS: `--import ${slow}`, TEST_RENAME_DELAY_MS: '3000' });
   await post(a.port, body({ turns: 20 }));
+  await sleep(500);                                                      // the two sends apart in time
   await post(a.port, body({ turns: 21 }));                               // within the minute: kept in memory
   assert.ok(!fs.existsSync(path.join(store, 'idle-seen.json')) && !fs.existsSync(path.join(store, 'calibration.json')), 'both answers came before any file');
   a.proc.kill('SIGTERM'); await a.exited;
   assert.match(a.log, /stopped: /);
   const read = (f) => Object.values(JSON.parse(fs.readFileSync(path.join(store, f), 'utf8')))[0];
   assert.equal(read('calibration.json').usage.total, 7000);
-  assert.ok(read('idle-seen.json') >= up.seen[1].at - 150, 'the last send');
+  assert.ok(read('idle-seen.json') >= up.seen[1].at - 150 && read('idle-seen.json') > up.seen[0].at + 150, 'the last send, not the first');
   assert.deepEqual(fs.readdirSync(store).filter((f) => f.endsWith('.tmp')), [], 'no temporary file left');
 });
