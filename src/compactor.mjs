@@ -3384,6 +3384,25 @@ export function closedEntries(v) {
 }
 // Split the open-items section off the notes. items is null when the section is missing, [] for "- none". `closed`:
 // the E numbers (1-based, of the `prevCount` carried items) the "Closed:" line names; numbers out of range in `unknown`.
+// "- E3: unchanged." restates nothing: taken as an update it would put the word "unchanged" where the item's text was, and
+// what was owed would be lost. null: a real update. Otherwise the remark written with it ('' for none).
+const NO_CHANGE = /^(?:(?:still|carried|remains?|kept)\s+)*(?:unchanged|no change|as before|same as before)(?![\w-])/i;
+export function noChangeRemark(text) {
+  const t = String(text).trim();
+  if (/^(?:(?:still|remains?)\s+)?(?:open|pending|carried)\.?$/i.test(t)) return '';
+  const m = t.match(NO_CHANGE);
+  return m ? t.slice(m[0].length).replace(/^[\s.,;:–—-]+/, '').replace(/^\(([^()]*)\)\.?$/, '$1').trim() : null;
+}
+// The carried text with the remark behind it; a later remark takes the place of the one before, so the item cannot grow
+// with every compaction.
+const withRemark = (text, remark) => (remark ? `${text.replace(/ \[later: .*\]$/s, '')} [later: ${remark}]` : text);
+// "- E12, E13: unchanged" or "- Carried unchanged: E1, E2.": labels and a no-change word, nothing else. The labels are
+// numbered anew at each compaction, so as an item of its own it would point at nothing.
+export function onlyNoChangeLabels(text) {
+  const t = String(text);
+  return /\bE\d+\b/.test(t) && /\b(?:unchanged|no change|as before)\b/i.test(t)
+    && !t.replace(/\bE\d+\b/g, '').replace(/\b(?:unchanged|no change|same|as before|still|carried|older|open|items?|remains?|and)\b/gi, '').replace(/[\s.,;:/&()–—-]+/g, '');
+}
 export function takeOpenItems(note, prevCount = 0) {
   const lines = String(note).split('\n');
   const at = lines.findIndex((l) => OPEN_AT.test(l.trim()));
@@ -3811,9 +3830,15 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
         if (o.malformed && (o.closed.length || o.replaced.size)) say(`open items: the section is not in the asked shape, so its Closed line and updates (${[...o.closed, ...o.replaced.keys()].map((n) => `E${n}`).join(', ')}) are ignored and every carried item kept as it was`);
         // the same directive rule as glmSummarize; every bullet is carried as GLM wrote it
         const rule = directiveRule(o);
-        rule.closed.forEach((n) => closed.add(n));
-        rule.replaced.forEach((t, n) => replaced.set(n, t));
-        added.push(...o.items);
+        const same = new Set();
+        rule.replaced.forEach((t, n) => {
+          const remark = noChangeRemark(t);
+          if (remark === null) replaced.set(n, t);
+          else { same.add(n); if (remark) replaced.set(n, withRemark(prevOpen[n - 1], remark)); }
+        });
+        rule.closed.forEach((n) => { if (!same.has(n)) closed.add(n); });   // named as closed and as unchanged: it stays open
+        if (same.size) say(`open items: ${[...same].map((n) => `E${n}`).join(', ')} written as "unchanged"; the carried text is kept`);
+        added.push(...o.items.filter((t) => !onlyNoChangeLabels(t)));
         if (o.unknown.length) say(`open items: the Closed line names ${o.unknown.join(', ')}, which no carried item has; ignored`);
         if (o.annotated && !o.malformed) say(`open items: Closed line had ${o.annotated.length} annotated label(s) (${o.annotated.join(', ')}); kept open`);
         if (prevOpen.length && !o.closedLine) say(`open items: no Closed line; all ${prevOpen.length} carried item(s) kept`);
@@ -3828,7 +3853,7 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
   // INVARIANT 2: a new item an earlier answer validated is carried even if the returned list left it out (Codex r12)
   const fallback = new Set();   // those, for the merge below: an earlier answer's text, older than the returned list's
   if (openItems) for (const c of toCall) for (const v of c.validated || []) {
-    if (!added.includes(v)) { added.push(v); fallback.add(v); say(`open items: kept an item an earlier answer validated and the last one left out${process.env.COMPACT_LOG_SAMPLES === '1' ? `: ${v.slice(0, 80)}` : ''}`); }
+    if (!added.includes(v) && !onlyNoChangeLabels(v)) { added.push(v); fallback.add(v); say(`open items: kept an item an earlier answer validated and the last one left out${process.env.COMPACT_LOG_SAMPLES === '1' ? `: ${v.slice(0, 80)}` : ''}`); }
   }
   // Earlier items not closed, word for word, then the new ones; a new bullet that repeats a carried one is not added
   // twice. Missing section (after its correction): nothing is closed and nothing added — the compaction goes on.
