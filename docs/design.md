@@ -677,7 +677,8 @@ the role-file cue, plus "before" anywhere in the sentence ("Before sending any m
 "always", "then" and the like), and "; " ends a sentence. Only the paths after the verb count ("Before editing `a`,
 read `b`" names `b`), and an instruction ending in ":" takes the list items right under it. A relative path resolves
 against the workspace holding the skill's `.claude/skills` (a skill in the home `~/.claude` has none), a bare name
-missing there against the skill's own directory; the guards, the per-file cap and the total cap are those of a role's
+missing there against the skill's own directory, and a name starting with `./` or `../` against that directory first
+(for a role file: the role file's directory); the guards, the per-file cap and the total cap are those of a role's
 read-first files (the `.claude/skills` exception only under a pinned role file's workspace or a named root, never
 because the skill's text names a directory), and these files
 share a 60k-character budget of their own. A file already pinned is not repeated. They are derived from the skill's

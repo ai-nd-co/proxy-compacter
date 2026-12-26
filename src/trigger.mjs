@@ -669,13 +669,16 @@ const readFirstWhere = (root, roots, extra = []) => {
   return { root, realRoots, skillRoots: [...written, ...realRoots] };
 };
 // One read-first name ({ raw, workspace }, readFirstNames) written in `from`: relative to `root` (or to the named
-// workspace's root), a bare name missing there relative to `near`; absolute as is. The real path must be a regular
+// workspace's root), a bare name missing there relative to `near`, "./" and "../" relative to `near` first; absolute as is. The real path must be a regular
 // file inside the read roots that passes the path exclusions (or a workspace skill file, readFirstSkill). Returns
 // { real, skill } (`skill`: it needed that exception), or null after logging why (`label` starts the line).
 function resolveReadFirst({ raw, workspace }, { root, realRoots, skillRoots, near, roots, readRoots, label, from, note }) {
   const dir = workspace ? (Object.hasOwn(roots, workspace) && typeof roots[workspace] === 'string' ? roots[workspace] : null) : root;
   let named = path.isAbsolute(raw) ? path.normalize(raw) : dir ? path.resolve(dir, raw) : null;
-  // a bare name with no workspace root behind it may be written relative to the file itself, as a Markdown link is
+  // "./x" and "../x" are written relative to the file itself, as a Markdown link is; missing there, as any other name
+  const beside = !workspace && near && /^\.\.?\//.test(raw) ? path.resolve(near, raw) : null;
+  if (beside && isFileAt(realOf(beside))) named = beside;
+  // a bare name with no workspace root behind it may be written that way too
   if (!workspace && !path.isAbsolute(raw) && !raw.includes('/') && !isFileAt(named && realOf(named)) && near) named = path.resolve(near, raw);
   if (named && secretPath(named) && !readFirstSkill(named, skillRoots)) { note(`${label} refused (credential-like path): ${raw} (from ${from})`); return null; }
   const real = named && realOf(named);
@@ -736,7 +739,7 @@ export function expandPinned(pinned, { pin, roots = {}, exclude = [], log = () =
 // judging" is no read-first instruction), and the verb must be an instruction (IMPERATIVE_BEFORE: "codex read the
 // root `x`, whose ... FIRST section" is not). A relative path
 // resolves against the skill's workspace (the directory holding its `.claude/skills`; none for the home `.claude`), a
-// bare name missing there against the skill's own directory; the guards are those of a role's read-first files
+// bare name missing there against the skill's own directory, "./" and "../" against that directory first; the guards are those of a role's read-first files
 // (resolveReadFirst), the `.claude/skills` exception only under `workspaces` (the pinned role files') and named roots. Not listed again: a file already in `files` (pinned, or read first by a role), the skill's own
 // SKILL.md, another copy of a pinned role file, a pin collapsed away (`exclude`). Derived from the skills' text at each
 // compaction, never stored: a skill no longer replayed takes its files with it. Returns { files, from, skills }: `from`
