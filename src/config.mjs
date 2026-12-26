@@ -11,6 +11,7 @@ import { checkTrustedFile, createPrivate, readSecretFile, writeFileAtomic } from
 export const APP = 'proxy-compacter';
 export const DEFAULT_PORT = 8790;
 export const DEFAULT_BACKEND = 'claude-cli';
+// what the installer offers; agy-cli (src/backends.mjs) is set by hand, in COMPACT_BACKEND or COMPACT_BACKEND_FALLBACK
 export const BACKENDS = ['claude-cli', 'codex-cli', 'glm'];
 export const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const BUILTIN_COMPACTOR = path.join(PKG_ROOT, 'src', 'compactor.mjs');

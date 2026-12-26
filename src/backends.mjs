@@ -4,12 +4,14 @@
 //   backend.{ name, model, label, contextTokens, supportsThinking }
 //
 // `glm` is the HTTP Messages call in compactor.mjs (fetchJson), unchanged: its complete() is built there
-// (glmBackend). The two here run the person's own CLI, with their own login, in print mode:
+// (glmBackend). The others here run the person's own CLI, with their own login, in print mode:
 //
 //   claude-cli  `claude -p --output-format json`, system prompt from a file, no tools, no MCP servers, no settings
 //               files (which could route it back through this proxy), no session saved
 //   codex-cli   `codex exec --sandbox read-only --json -o <file> --ephemeral --disable shell_tool --disable
 //               unified_exec` in an empty directory: no command tool, no session saved
+//   agy-cli     Google Antigravity's `agy --print` with an agent of its own that has no tools; agy always saves the
+//               run, so what it saved is removed after each call
 //
 // Each call gets its own empty working directory (mode 700, removed afterwards: it holds the prompt), the prompt on
 // stdin, a minimal environment (childEnv: what the CLI needs to start and find its own login, no credentials of this
@@ -23,11 +25,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const CLI_BACKENDS = ['claude-cli', 'codex-cli'];
+export const CLI_BACKENDS = ['claude-cli', 'codex-cli', 'agy-cli'];
 export const BACKEND_NAMES = ['glm', ...CLI_BACKENDS];
 // the context window assumed when none is configured: a Sonnet-class or GPT-5-class model's
-export const DEFAULT_CONTEXT_TOKENS = { 'claude-cli': 200000, 'codex-cli': 200000 };
-export const DEFAULT_MODEL = { 'claude-cli': 'sonnet', 'codex-cli': null };
+export const DEFAULT_CONTEXT_TOKENS = { 'claude-cli': 200000, 'codex-cli': 200000, 'agy-cli': 200000 };
+export const DEFAULT_MODEL = { 'claude-cli': 'sonnet', 'codex-cli': null, 'agy-cli': null };
 const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 const KILL_GRACE_MS = 3000;
 
@@ -94,7 +96,7 @@ export function shimScript(cmdPath) {
   return isFile(script) ? script : null;
 }
 // A batch file that is not an npm shim would need cmd.exe, a shell: it is refused, and the binary is set to the .exe or
-// the script itself (COMPACT_CLAUDE_BIN, COMPACT_CODEX_BIN).
+// the script itself (COMPACT_CLAUDE_BIN, COMPACT_CODEX_BIN, COMPACT_AGY_BIN).
 export function resolveCommand(bin, args, { env = process.env, platform = process.platform } = {}) {
   const found = findOnPath(bin, { env, platform });
   if (!found) throw backendError('CLI_SPAWN', `${bin}: not found on PATH`);
@@ -110,7 +112,7 @@ export function resolveCommand(bin, args, { env = process.env, platform = proces
 // Whether a CLI backend can start here, checked once at startup without running it: its binary on the PATH the child gets
 // (or the path set), and for a script with an `env node` shebang (an npm-installed codex) node on that PATH too. A line
 // naming what is missing, or null.
-const BIN_ENV = { 'claude-cli': 'COMPACT_CLAUDE_BIN', 'codex-cli': 'COMPACT_CODEX_BIN' };
+const BIN_ENV = { 'claude-cli': 'COMPACT_CLAUDE_BIN', 'codex-cli': 'COMPACT_CODEX_BIN', 'agy-cli': 'COMPACT_AGY_BIN' };
 export function cliProblem(name, bin, { env = process.env, platform = process.platform } = {}) {
   const cenv = childEnv(env);
   const found = findOnPath(bin, { env: cenv, platform });
@@ -191,7 +193,7 @@ export function runChild({ command, args, windowsVerbatimArguments, stdin = '', 
       timedOut = true;
       killTree(child, platform);
       // the deadline is the caller's: it does not wait for the child to go
-      finish({ code: null, signal: 'SIGTERM', timedOut: true, tooBig, stdout: '', stderr: '' });
+      finish({ code: null, signal: 'SIGTERM', timedOut: true, tooBig, stdout: Buffer.concat(out).toString('utf8'), stderr: '' });
     }, Math.max(1, timeoutMs));
     child.stdin.end(stdin);
   });
@@ -201,9 +203,9 @@ export function runChild({ command, args, windowsVerbatimArguments, stdin = '', 
 // list), never this process's credentials or the rest of its environment. COMPACT_BACKEND_ENV adds names (comma
 // separated; `PREFIX_*` for a prefix), e.g. OPENAI_API_KEY for a Codex that logs in with a key. STRIPPED_ENV never passes,
 // even when named: ANTHROPIC_BASE_URL may point at this very proxy (a recursion: the summary call would be compacted by
-// the proxy it serves); ANTHROPIC_CUSTOM_HEADERS can carry the client key; GLM_API_KEY and the client key are not the
-// child's.
-export const STRIPPED_ENV = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'GLM_API_KEY', 'COMPACT_CLIENT_KEY', 'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT'];
+// the proxy it serves), as ANTIGRAVITY_CLOUD_CODE_ENDPOINT may; ANTHROPIC_CUSTOM_HEADERS can carry the client key;
+// GLM_API_KEY and the client key are not the child's.
+export const STRIPPED_ENV = ['ANTHROPIC_BASE_URL', 'ANTIGRAVITY_CLOUD_CODE_ENDPOINT', 'ANTHROPIC_CUSTOM_HEADERS', 'GLM_API_KEY', 'COMPACT_CLIENT_KEY', 'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT'];
 export const CHILD_ENV = [
   // POSIX
   'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LANGUAGE', 'TZ', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
@@ -286,7 +288,8 @@ function numericUsage(u) {
 const AUTH = /not logged in|please run \/login|\blogin\b.*required|invalid api key|authentication|unauthori[sz]ed|\b401\b/i;
 // The CLI's own answer that its plan is used up (wording read from the installed CLIs, 2026-12: Claude Code "You've hit
 // your limit", "usage limit reached", "credit balance is too low", "out of extra usage"; Codex "You've hit your usage
-// limit", usage_limit_reached, "quota exceeded", "credits depleted", "out of credits", "You hit your spend cap"). Read only from the CLI's error text (stderr, an
+// limit", usage_limit_reached, "quota exceeded", "credits depleted", "out of credits", "You hit your spend cap"; agy
+// "Individual quota reached", "exhausted your capacity"). Read only from the CLI's error text (stderr, an
 // error result, an error event), never from an answer, which may quote a conversation about limits. CLI_QUOTA carries
 // the reset time when the text states one, never the text itself.
 // "hit your <up to three words> limit": none, a plan's ("5-hour", "weekly"), a model's ("Fable", "Opus 4.5"), or both
@@ -294,7 +297,7 @@ const AUTH = /not logged in|please run \/login|\blogin\b.*required|invalid api k
 // end of an earlier sentence ("Request failed. Weekly limit reached") is not read as a name.
 const HIT = /hit your ((?:[\w-]+(?:\.[\w-]+)* ){0,3})limit/i;
 const REACHED = /\b((?:[\w-]+(?:\.[\w-]+)* ){0,2})(?:(?:5|five)[- ]hour|weekly|session|daily|monthly|hourly) limit reached/i;
-const QUOTA = new RegExp(`${HIT.source}|${REACHED.source}|usage limit|usage_limit_reached|credit balance (?:is )?too low|out of (?:extra )?usage|out of usage credits|quota exceeded|insufficient_quota|credits depleted|out of credits|spend limit|hit your spend cap`, 'i');
+const QUOTA = new RegExp(`${HIT.source}|${REACHED.source}|usage limit|usage_limit_reached|credit balance (?:is )?too low|out of (?:extra )?usage|out of usage credits|quota exceeded|quota reached|exhausted your capacity|insufficient_quota|credits depleted|out of credits|spend limit|hit your spend cap`, 'i');
 const UNIT_MS = { s: 1000, m: 60000, h: 3600000, d: 86400000 };
 // "You've hit your Fable limit" (Claude Code, seen live 2026-12-23) is one model's limit, not the login's: the other
 // models may still answer. A word before "limit" other than these (a plan's period, a plan's or the CLI's name) names a
@@ -308,14 +311,15 @@ export function quotaScope(text) {
   const words = (m?.[1] || '').trim().split(/\s+/).filter(Boolean);
   return words.some((w) => !PLAN_LIMIT_WORDS.has(w.toLowerCase())) ? 'model' : 'plan';
 }
-// "…usage limit reached|1767225600" (Claude Code, unix seconds) or "try again in 2 days 3 hours 5 minutes" (Codex);
+// "…usage limit reached|1767225600" (Claude Code, unix seconds) or "try again in 2 days 3 hours 5 minutes" (Codex)
+// or "Resets in 69h8m59s" (agy);
 // any other wording (Claude Code's "resets Dec 28, 3am (<zone>)", a clock time) gives null, and the caller's default
 // window applies: the window is capped at COMPACT_QUOTA_MINUTES anyway, so a far reset would not change it
 export function quotaResetAt(text, now = Date.now()) {
   const t = String(text || '');
   const epoch = /limit reached\|(\d{10})\b/i.exec(t);
   if (epoch) return Number(epoch[1]) * 1000;
-  const inPart = /try again in ((?:\s*(?:,|and)?\s*\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b)+)/i.exec(t);
+  const inPart = /(?:try again|resets) in ((?:\s*(?:,|and)?\s*\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z]))+)/i.exec(t);
   if (!inPart) return null;
   let ms = 0;
   for (const [, n, u] of inPart[1].matchAll(/(\d+(?:\.\d+)?)\s*([a-z]+)/gi)) ms += Number(n) * (UNIT_MS[u[0].toLowerCase()] ?? 0);
@@ -503,6 +507,111 @@ export function parseCodexEvents(stdout) {
   return res;
 }
 
+// --- agy-cli (Google Antigravity) ----------------------------------------------------------------------------------
+// agy has no "no tools" flag: the call runs under an agent of its own, a file in the empty working directory, that
+// declares no tools and inherits none of the person's customizations (agy exits 1 on an agent it does not find, so the
+// default agent, which has tools, never answers). The deny rules are a second lock, and an answer from a run with any
+// step but the prompt and the reply is refused. agy cuts one message at about 190 KB without failing, but not the
+// agent's own text: the conversation goes there, and only the last text (what to write) is the message.
+const AGY_AGENT = 'proxy-compacter-notes', AGY_MESSAGE_MAX = 100000;
+const AGY_DENY = JSON.stringify({ permissions: { deny: ['command(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'mcp(*)', 'browser(*)'] } });
+const RUN_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+export function agyInput(system, messages) {
+  const list = Array.isArray(messages) ? messages : [], last = list.at(-1);
+  const blocks = typeof last?.content === 'string' ? [{ type: 'text', text: last.content }] : Array.isArray(last?.content) ? last.content : [];
+  const ask = blocks.at(-1);
+  const own = last?.role === 'user' && ask?.type === 'text' && Buffer.byteLength(ask.text) <= AGY_MESSAGE_MAX;
+  const before = own ? [...list.slice(0, -1), ...(blocks.length > 1 ? [{ ...last, content: blocks.slice(0, -1) }] : [])] : list;
+  const agent = `---\nname: ${AGY_AGENT}\ndescription: writes the requested notes\nexcludeDefaultComponents: true\ninheritCustomizations: false\ntools: []\n---\n`
+    + `${system}\n${before.length ? `\n# THE MATERIAL\n\n${renderMessages(before)}\n\n# END OF THE MATERIAL\n` : ''}`;
+  return { agent, message: own ? ask.text : 'Write what the end of the material asks for.' };
+}
+export function agyCliBackend({ model = DEFAULT_MODEL['agy-cli'], bin = 'agy', contextTokens = DEFAULT_CONTEXT_TOKENS['agy-cli'],
+  effort = null, env = process.env, platform = process.platform } = {}) {
+  if (model != null && !MODEL_OK.test(model)) throw new Error(`agy-cli: model name not accepted: ${String(model).slice(0, 40)}`);
+  if (effort != null && !EFFORT_OK.test(effort)) throw new Error('agy-cli: effort must be a word (low, medium, high, xhigh, max)');
+  const name = 'agy-cli';
+  return {
+    name, model, label: `${name}:${model || 'default'}`, contextTokens, supportsThinking: true,
+    check: () => cliProblem(name, bin, { env, platform }),
+    argsFor(logFile, help) {
+      const missing = ['--agent', '--settings', '--no-server', '--input-format', '--output-format', '--log-file', '--print'].filter((f) => !has(help, f));
+      if (missing.length) throw backendError('CLI_SETUP', `${name}: this agy version has no ${missing.join(', ')}; update Antigravity`);
+      // no shared server: one started elsewhere may be routed through this proxy
+      const a = ['--no-server', '--agent', AGY_AGENT, '--settings', AGY_DENY, '--log-file', logFile, '--input-format', 'stream-json', '--output-format', 'stream-json'];
+      if (has(help, '--disable-slash-commands')) a.push('--disable-slash-commands');
+      if (model) a.push('--model', model);
+      if (effort) a.push('--effort', effort);
+      a.push('--print=');   // with "=": a bare --print takes the next argument as its prompt
+      return a;
+    },
+    async complete({ system = '', messages, timeoutMs = 300000 }) {
+      const deadline = Date.now() + timeoutMs;
+      const cenv = childEnv(env);
+      const help = await helpText(bin, ['--help'], { env: cenv, platform, timeoutMs });
+      this.argsFor('-', help);   // refuses before anything is written or sent
+      return withScratch('agy', async (dir) => {
+        const agents = path.join(dir, '.agents', 'agents');
+        await fs.promises.mkdir(agents, { recursive: true, mode: 0o700 });
+        const { agent, message } = agyInput(system, messages);
+        await fs.promises.writeFile(path.join(agents, `${AGY_AGENT}.md`), agent, { mode: 0o600 });
+        const logFile = path.join(dir, 'agy.log');
+        const c = resolveCommand(bin, this.argsFor(logFile, help), { env: cenv, platform });
+        const r = await runChild({ ...c, stdin: `${JSON.stringify({ event: 'user', message: { content: message } })}\n`, cwd: dir, env: cenv, timeoutMs: remaining(deadline, name), platform });
+        const ev = parseAgyEvents(r.stdout);
+        // a run cut off at the deadline is removed once its process is surely gone, without holding the caller
+        const clean = () => removeAgyRun(ev.id, { bin, env: cenv, platform });
+        if (r.timedOut) setTimeout(clean, KILL_GRACE_MS + 1000).unref(); else await clean();
+        if (r.timedOut || r.tooBig || r.code !== 0 || ev.status !== 'SUCCESS') {
+          // the provider's own refusal ("... HTTP 429): Individual quota reached ... Resets in 69h8m59s") is in the call's log
+          const why = `${ev.errorText}\n${await agyRefusal(logFile)}`;
+          if (r.timedOut || r.tooBig || r.code !== 0 || QUOTA.test(why) || AUTH.test(why)) throw failed(name, r, why);
+          throw backendError('CLI_ERROR', `${name} answered with an error`);
+        }
+        if (ev.tools) throw backendError('CLI_BAD_OUTPUT', `${name} ran a tool; its answer is not used`);
+        if (!ev.text.trim()) throw backendError('CLI_BAD_OUTPUT', `${name} result has no text`);
+        // text is about 3 characters a token: a prompt this much smaller than what was sent was cut on the way
+        const read = (ev.usage.input_tokens ?? 0) + (ev.usage.cache_read_input_tokens ?? 0);
+        if (read && read < (agent.length + message.length) / 6) throw backendError('CLI_BAD_OUTPUT', `${name} read only ${read} tokens of a ${agent.length + message.length}-character prompt`);
+        return { text: ev.text, usage: ev.usage, stop: 'end_turn' };
+      });
+    },
+  };
+}
+async function agyRefusal(file) {
+  const log = await fs.promises.readFile(file, 'utf8').catch(() => '');
+  return /HTTP 4\d\d\): ([^\n]{0,400})/.exec(log.slice(-65536))?.[1] ?? '';
+}
+// `agy --output-format stream-json`, one JSON object per line: the run's id (init), its steps, the result
+export function parseAgyEvents(stdout) {
+  const res = { id: null, status: null, text: '', usage: {}, tools: false, errorText: '' };
+  for (const line of String(stdout || '').split('\n')) {
+    let ev;
+    try { ev = JSON.parse(line); } catch { continue; }
+    if (ev?.event === 'init' && RUN_ID.test(ev.conversation_id || '')) res.id = ev.conversation_id;
+    else if (ev?.event === 'step_update') { if (!['user_input', 'agent_response'].includes(ev.step_update?.step_type)) res.tools = true; }
+    else if (ev?.event === 'result' && ev.result) {
+      const u = numericUsage(ev.result.usage);
+      res.status = ev.result.status;
+      res.text = typeof ev.result.response === 'string' ? ev.result.response : '';
+      if (typeof ev.result.error === 'string') res.errorText = ev.result.error.slice(0, 2000);
+      res.usage = { ...(u.input_tokens != null ? { input_tokens: u.input_tokens } : {}),
+        ...(u.cache_read_tokens != null ? { cache_read_input_tokens: u.cache_read_tokens } : {}),
+        ...(u.output_tokens != null ? { output_tokens: u.output_tokens } : {}),
+        ...(u.thinking_tokens != null ? { output_tokens_details: { reasoning_tokens: u.thinking_tokens } } : {}) };
+    }
+  }
+  return res;
+}
+// Removes one saved run, by its exact id: agy's own command takes the conversation, the folder of its logs (they hold
+// the prompt) stays behind and is removed here. A failure leaves files, never fails the call.
+async function removeAgyRun(id, { bin, env, platform }) {
+  if (!RUN_ID.test(id || '')) return;
+  try { await runChild({ ...resolveCommand(bin, ['conversations', 'clean', '--yes', id], { env, platform }), cwd: os.tmpdir(), env, timeoutMs: 15000, platform }); } catch { /* the folder below still goes */ }
+  const home = (platform === 'win32' ? env.USERPROFILE : env.HOME) || os.homedir();
+  await fs.promises.rm(path.join(home, '.gemini', 'antigravity-cli', 'brain', id), { recursive: true, force: true }).catch(() => {});
+}
+
 // --- configuration -----------------------------------------------------------------------------------------------
 // "claude-cli", "claude-cli:haiku", "codex-cli:gpt-5.5" -> { name, model }
 export function parseBackendSpec(spec, fallbackModel = null) {
@@ -515,14 +624,15 @@ export function parseBackendSpec(spec, fallbackModel = null) {
 }
 const posInt = (v) => (/^\d{1,9}$/.test(String(v ?? '').trim()) && Number(v) > 0 ? Number(v) : null);
 // One CLI backend from the environment: COMPACT_BACKEND_CONTEXT_TOKENS (every CLI's window), overridden for one CLI by
-// COMPACT_CLAUDE_CONTEXT_TOKENS / COMPACT_CODEX_CONTEXT_TOKENS (in a chain their windows differ), COMPACT_BACKEND_EFFORT,
-// COMPACT_CLAUDE_BIN, COMPACT_CODEX_BIN, COMPACT_CODEX_USER_CONFIG
-const CONTEXT_ENV = { 'claude-cli': 'COMPACT_CLAUDE_CONTEXT_TOKENS', 'codex-cli': 'COMPACT_CODEX_CONTEXT_TOKENS' };
+// COMPACT_CLAUDE_CONTEXT_TOKENS / COMPACT_CODEX_CONTEXT_TOKENS / COMPACT_AGY_CONTEXT_TOKENS (in a chain their windows
+// differ), COMPACT_BACKEND_EFFORT, COMPACT_CLAUDE_BIN, COMPACT_CODEX_BIN, COMPACT_AGY_BIN, COMPACT_CODEX_USER_CONFIG
+const CONTEXT_ENV = { 'claude-cli': 'COMPACT_CLAUDE_CONTEXT_TOKENS', 'codex-cli': 'COMPACT_CODEX_CONTEXT_TOKENS', 'agy-cli': 'COMPACT_AGY_CONTEXT_TOKENS' };
 export function cliBackendFromEnv(name, model, env = process.env) {
   const ctx = posInt(env[CONTEXT_ENV[name]]) ?? posInt(env.COMPACT_BACKEND_CONTEXT_TOKENS) ?? DEFAULT_CONTEXT_TOKENS[name];
   const effort = (env.COMPACT_BACKEND_EFFORT || '').trim() || null;
   if (name === 'claude-cli') return claudeCliBackend({ model: model ?? DEFAULT_MODEL[name], bin: env.COMPACT_CLAUDE_BIN || 'claude', contextTokens: ctx, effort, env });
   if (name === 'codex-cli') return codexCliBackend({ model: model ?? DEFAULT_MODEL[name], bin: env.COMPACT_CODEX_BIN || 'codex', contextTokens: ctx, effort,
     userConfig: env.COMPACT_CODEX_USER_CONFIG === '1', env });
+  if (name === 'agy-cli') return agyCliBackend({ model: model ?? DEFAULT_MODEL[name], bin: env.COMPACT_AGY_BIN || 'agy', contextTokens: ctx, effort, env });
   throw new Error(`not a CLI backend: ${name}`);
 }
