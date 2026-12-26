@@ -21,7 +21,7 @@ import {
   validMediaOmit,
 } from '../src/substitute.mjs';
 import { renderStack } from '../src/compactor.mjs';
-import { RuleStore, Trigger, spanAttachments } from '../src/trigger.mjs';
+import { RuleStore, Trigger, spanAttachments, TOLERANT_TAIL } from '../src/trigger.mjs';
 
 const tmpDir = (prefix = 'pc-agy-evict-') => fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 const b64 = (tag) => Buffer.from(`fake-jpeg-payload-${tag}-${'x'.repeat(256)}`).toString('base64');
@@ -969,11 +969,11 @@ test('R2-H2 & R4-M2: end-to-end matchAny -> runOnce never selects a Gemini rule 
     const store = new RuleStore(path.join(dir, 'store'), () => {});
     const trigger = mkTrigger(store);
     const pad = 'e'.repeat(12_000);
-    // Place the assistant image at i === 3 (message index 9): strictly inside [max(keepHead, rShort.prefixLen), rA.prefixLen - 3)
+    // Place the assistant image at i === 3 (message index 9): strictly inside [max(keepHead, rShort.prefixLen), rA.prefixLen - TOLERANT_TAIL)
     const mk = (tag) => [
       { role: 'user', parts: [{ text: '<USER_REQUEST>\nStart.\n</USER_REQUEST>' }] },
       { role: 'model', parts: [{ text: 'Ready.' }] },
-      ...Array.from({ length: 14 }, (_, i) => [
+      ...Array.from({ length: 30 }, (_, i) => [
         { role: 'user', parts: [{ text: `<USER_REQUEST>\nTurn ${i}.\n</USER_REQUEST>` }] },
         { role: 'model', parts: i === 3 ? [{ text: `Img ${pad}` }, { inlineData: { mimeType: 'image/png', data: b64(tag) } }] : [{ text: `Reply ${i} ${pad}` }] },
       ]).flat(),
@@ -987,7 +987,7 @@ test('R2-H2 & R4-M2: end-to-end matchAny -> runOnce never selects a Gemini rule 
     const rA = await trigger.onUsage(sess, { input_tokens: 1e6 }, canonA);
     assert.ok(rA && rA.attachments.length === 1);
     const editedIdx = 9;
-    assert.ok(editedIdx >= 6 && editedIdx < rA.prefixLen - 3, `editedIdx=${editedIdx} must lie outside TOLERANT_TAIL (prefixLen=${rA.prefixLen})`);
+    assert.ok(editedIdx >= 6 && editedIdx < rA.prefixLen - TOLERANT_TAIL, `editedIdx=${editedIdx} must lie outside TOLERANT_TAIL (prefixLen=${rA.prefixLen})`);
 
     // Publish rShort + genuine pre-fix rPreFixA (NO mediaOmit) DIRECTLY into fresh store2 (no ruleId collision!)
     const store2 = new RuleStore(path.join(dir, 'store2'), () => {});

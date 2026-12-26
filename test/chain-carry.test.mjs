@@ -13,7 +13,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { compact, dropSuperseded, renderStack, validateBlocks, OPEN_HEADING } from '../src/compactor.mjs';
 import { alignedEnv, alignedMatch, applyRule, headControlsOf, resumeMediaDigests, isControlMessage, matchRule, prefixDigestsOf, resume2PrefixHash, RESUME2_CANON, sha, canon } from '../src/substitute.mjs';
-import { CALIBRATION_FILE, RuleStore, TOLERANT_MIN, TOLERANT_SHARE, Trigger, carriesStack, historyDiff, holdsHistoryOf, ruleIdOf, sessionKey } from '../src/trigger.mjs';
+import { CALIBRATION_FILE, RuleStore, TOLERANT_MIN, TOLERANT_SHARE, TOLERANT_TAIL, Trigger, carriesStack, historyDiff, holdsHistoryOf, ruleIdOf, sessionKey } from '../src/trigger.mjs';
 
 const msg = (role, content) => ({ role, content });
 const NOTES = `Task: fix the test.\n- ran npm test; it passed ${'and passed again '.repeat(50)}\n${OPEN_HEADING}\nClosed: none\n- none`;
@@ -162,7 +162,7 @@ test('live shape: compactions before and after a fallback that dropped the effor
 // One more message than tolerantMatch takes, changed in place between the cuts of `a` and `b`.
 function rewrite(m, a, b) {
   const n = Math.max(TOLERANT_MIN, Math.floor(b.prefixLen * TOLERANT_SHARE)) + 1;
-  assert.ok(a.prefixLen + n <= b.prefixLen - 3);
+  assert.ok(a.prefixLen + n <= b.prefixLen - TOLERANT_TAIL);
   for (let i = a.prefixLen; i < a.prefixLen + n; i++) m[i] = { ...m[i], content: [{ type: 'text', text: `edited after the first cut ${i}` }] };
 }
 test('a compaction that would drop the applied stack is refused with an ALARM, also after a restart; a rewind compacts', async () => {
@@ -601,8 +601,9 @@ test('a message changed in place inside the newest rule\'s span: that rule still
   assert.equal(p.matched(edit(run(most))), r2, 'the share allowed');
   // not taken: one more than the share, a change in the rule's last messages, one in the retained head, a message added
   assert.equal(p.matched(edit(run(most + 1))), r1, 'too many changed');
-  for (const back of [1, 2, 3]) assert.equal(p.matched(edit([r2.prefixLen - back])), r1, 'in the last messages');
+  for (const back of [1, 2, TOLERANT_TAIL]) assert.equal(p.matched(edit([r2.prefixLen - back])), r1, 'in the last messages');
   assert.equal(p.matched(edit([1])), null, 'the retained head');
+  assert.equal(p.matched(edit([user]).map((x, i) => (i === user ? { ...x, role: 'system' } : x))), r1, 'a system message');
   assert.equal(p.matched([...m2.slice(0, r1.prefixLen + 2), msg('assistant', 'x'), msg('user', 'y'), ...m2.slice(r1.prefixLen + 2)]), r1, 'moved by two');
   // gone back to an earlier message and edited it: everything after it is new, so the older rule is the right one
   const rewound = [...m2.slice(0, user), msg('user', [{ type: 'text', text: 'do it another way' }]), ...conversation(90).slice(user + 1).map((x) => (x.role === 'assistant' ? msg('assistant', [{ type: 'text', text: `other ${'w'.repeat(50)}` }]) : x))];
@@ -612,4 +613,39 @@ test('a message changed in place inside the newest rule\'s span: that rule still
   fs.cpSync(path.join(dir, 'store', p.key), path.join(dir, 'store', shared), { recursive: true });
   const st2 = new RuleStore(path.join(dir, 'store'), () => {});
   assert.equal(st2.matchAny(m3, shared)?.rule.prefixLen, r1.prefixLen, 'only the exact match under a default- key');
+});
+
+test('a changed old message after a model fallback: the newest rule is taken, though an older one matches lined up', async () => {
+  const p = proxy(tmp(), []);
+  const m1 = conversation(20);
+  const r1 = await p.compactNow(m1);
+  p.answered(m1);
+  // the fallback model takes no effort message: r1 matches lined up, r2 is made without that message
+  const m2 = fallback(conversation(60));
+  const r2 = await p.compactNow(m2);
+  assert.ok(r2 && carriesStack(r2, r1), p.logs.join('\n'));
+  p.answered(m2);
+  const at = r1.prefixLen + 4;
+  const m3 = [...m2.map((x, i) => (i === at ? { ...x, content: [{ type: 'text', text: 'a note' }] } : x)), ...fallback(conversation(90)).slice(m2.length)];
+  assert.equal(matchRule(m3, p.store.rules(p.key), { align: true })?.alignedFrom, r1, 'the exact match is the older rule');
+  assert.equal(p.matched(m3), r2);
+  p.answered(m3);
+  p.logs.length = 0;
+  const r3 = await p.compactNow(m3);
+  assert.ok(r3 && carriesStack(r3, r2) && !p.logs.some((l) => l.startsWith('ALARM')), p.logs.join('\n'));
+});
+test('another conversation\'s longer rule matches: a compaction still continues from this conversation\'s own changed rule', async () => {
+  const p = proxy(tmp(), []);
+  const m1 = conversation(20);
+  const r1 = await p.compactNow(m1);
+  p.answered(m1);
+  const at = r1.prefixLen - TOLERANT_TAIL - 4;
+  const m2 = conversation(60).map((x, i) => (i === at ? { ...x, content: [{ type: 'text', text: 'a note' }] } : x));
+  const other = '33333333-3333-4444-8555-666666666666' + p.key.slice(36);
+  p.store.publish(other, { ...r1, _file: undefined, prefixLen: r1.prefixLen + 20, prefixHash: resume2PrefixHash(m2, r1.prefixLen + 20, r1.keepHead),
+    media: [], prefixDigests: prefixDigestsOf(m2, r1.prefixLen + 20, r1.keepHead), compactedAt: ['2026-01-01T00:00:00.000Z'], made: { at: '2026-01-01T00:00:00.000Z' } });
+  assert.equal(p.matched(m2)?.prefixLen, r1.prefixLen + 20, 'the other conversation wins');
+  const r2 = await p.compactNow(m2);
+  assert.ok(r2 && carriesStack(r2, r1), p.logs.join('\n'));
+  assert.ok(!p.logs.some((l) => l.startsWith('ALARM')), p.logs.join('\n'));
 });
