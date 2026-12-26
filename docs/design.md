@@ -100,6 +100,18 @@ call(s), <in> in / <out> out[; usage unknown for <k> call(s)]`. A call whose out
 passes `COMPACT_GLM_OUTPUT_WARN_TOKENS` (default 64000), or that ends at `max_tokens`, also logs
 `WARNING glm-output …` with model, thinking, text and material size.
 
+Pairs for tuning (`COMPACT_PAIRS_DIR`, off by default, layout 3 only): each part's request is saved as it was built
+(`system`, `messages`, `tools`; a CLI backend gets the same request rendered as plain text, without the tools), with one
+entry per attempt in `calls` (model, status, usage, the `correction` block added to that attempt, the `answer`'s text
+blocks joined by newlines, and whether its text was `used`), and `notes`, the sections this step returned (null when it
+failed; a later check of the whole part can still refuse them). When a provider fails and the next one answers within the
+same attempt, only the answer is in the file; the failed try is in the log, and an attempt that ends with no provider or no
+fitting window is not in it at all. `archive` and `turns` name the archive file and the turns of the whole compaction. One gzipped JSON file
+per part, or per piece of a part that had to be split, under `<dir>/<date>/`, directories 0700 and files 0600; a directory
+that is a link or belongs to someone else is refused (on Windows its ACLs decide). The write is not waited for, and a failure is one log line
+(`pair not saved (<code>)`); a stop can lose the pair being written. Merges, re-compactions and the digests of the owner's messages are not saved. Nothing
+limits or deletes the files: watch the disk.
+
 GLM model and fallback (summary, merge and re-compaction alike): `GLM_MODEL` is the primary
 (default `glm-5.4`), `GLM_FALLBACK_MODEL` the model a call is retried on at once when the primary
 is unavailable (default `glm-5.3`; empty, or equal to `GLM_MODEL`, turns the fallback off).
