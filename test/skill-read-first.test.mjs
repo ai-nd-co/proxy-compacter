@@ -270,3 +270,39 @@ test('trigger: a file in the skill\'s own directory is pinned when the skill sit
   assert.ok(r, logs.join('\n'));
   assert.deepEqual(r.reads.map((x) => x.path), [t.role, t.base, t.runbook, style]);
 });
+
+test('expandSkillReadFirst: "../" and "./" are read from the skill\'s own directory, with the same guards', { skip: POSIX }, () => {
+  const t = ws();
+  const shared = t.w('work/.claude/skills/_shared/protocol.md', '# PROTOCOL\n'), style = t.w('work/.claude/skills/messenger/style.md', '# STYLE\n');
+  const first = (name, opts = {}, dir = t.skillDir) => { const logs = []; return { ...expandSkillReadFirst([skill(dir, `Before you start, read [\`${name}\`](${name}) in full.`)], { workspaces: [t.root], log: (m) => logs.push(m), ...opts }), logs: logs.join('\n') }; };
+  const got = first('../_shared/protocol.md');
+  assert.deepEqual([got.files, got.skills], [[shared], [shared]], got.logs);
+  assert.deepEqual(first('./style.md').files, [style]);
+  // two skills that name it: once
+  const two = ['messenger', 'mailer'].map((n) => skill(path.join(t.root, '.claude', 'skills', n), 'Read `../_shared/protocol.md` first.'));
+  assert.deepEqual(expandSkillReadFirst(two, { workspaces: [t.root] }).files, [shared]);
+  // missing beside the skill: from the workspace, as before
+  assert.deepEqual(first('./docs/people.md').files, [t.people]);
+  assert.match(first('../_shared/none.md').logs, /skill read-first not found: \.\.\/_shared\/none\.md/);
+  // the guards: no granted workspace, another `.claude` file, a wrong depth, a credential-like name, outside the read roots, a link
+  assert.match(first('../_shared/protocol.md', { workspaces: [] }).logs, /refused \(credential-like path\)/);
+  t.w('work/.claude/settings.md', '# S\n'); t.w('work/.claude/skills/_shared/deep/x.md', '# X\n'); t.w('work/.ssh/notes.md', '# K\n'); t.w('elsewhere/people.md', '# P\n');
+  fs.symlinkSync(path.join(t.root, '.ssh', 'notes.md'), path.join(t.root, '.claude', 'skills', '_shared', 'link.md'));
+  for (const name of ['../../settings.md', '../_shared/deep/x.md', '../../../.ssh/notes.md', '../_shared/link.md']) {
+    const r = first(name);
+    assert.deepEqual(r.files, [], name);
+    assert.match(r.logs, /refused \(credential-like path\)/, name);
+  }
+  const out = first('../../../../elsewhere/people.md', { readRoots: readRootsOf({ COMPACT_READ_ROOTS: t.root }) });
+  assert.deepEqual(out.files, []);
+  assert.match(out.logs, /refused \(outside the read roots\)/);
+});
+
+test('expandSkillReadFirst: "../" in a skill of the home directory\'s own .claude is refused', { skip: POSIX }, () => {
+  const t = ws(), home = path.join(t.dir, 'home'), was = process.env.HOME;
+  t.w('home/.claude/skills/_shared/protocol.md', '# P\n');
+  try {
+    process.env.HOME = home;
+    assert.deepEqual(expandSkillReadFirst([skill(path.join(home, '.claude', 'skills', 'messenger'), 'Read `../_shared/protocol.md` first.')], { workspaces: [home] }).files, []);
+  } finally { if (was === undefined) delete process.env.HOME; else process.env.HOME = was; }
+});
