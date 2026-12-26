@@ -106,11 +106,39 @@ const cachedCanon = (m) => {
   if (!canonCache.has(m)) canonCache.set(m, canon(m));
   return canonCache.get(m);
 };
-export const prefixHash = (messages, len) => sha(messages.slice(0, len).map(cachedCanon).join('\n'));
+// sha256 of the first `len` lines (`line(message, index)`) joined by newlines, taken in one running pass per request
+// array and form: a scan asks for the same prefix once per stored rule of every conversation (hundreds of rules, megabytes
+// each), and hashing it from the start each time blocked the process for seconds per request. A copy of the running state
+// is kept every HASH_STEP messages, so a shorter length asked for later starts at the nearest one. The messages hashed are
+// compared by identity first: an array whose entries were replaced is hashed again from the start. A message object itself
+// must not be changed in place after it was hashed (no caller does; the per-message forms are cached the same way).
+const HASH_STEP = 64;
+const running = new WeakMap(); // request array -> Map(form -> { refs, states, at })
+function runningHash(messages, len, form, line) {
+  const n = Math.max(0, Math.min(len, messages.length));
+  let forms = running.get(messages);
+  if (!forms) running.set(messages, (forms = new Map()));
+  let r = forms.get(form);
+  if (r) for (let i = Math.min(n, r.refs.length) - 1; i >= 0; i--) if (r.refs[i] !== messages[i]) { r = null; break; }
+  if (!r) forms.set(form, (r = { refs: [], states: [crypto.createHash('sha256')], at: new Map() }));
+  const known = r.at.get(n);
+  if (known !== undefined) return known;
+  const step = Math.min(Math.floor(n / HASH_STEP), r.states.length - 1);
+  const h = r.states[step].copy();
+  for (let i = step * HASH_STEP; i < n; i++) {
+    h.update(i ? `\n${line(messages[i], i)}` : line(messages[i], i));
+    if (i >= r.refs.length) r.refs.push(messages[i]);
+    if ((i + 1) % HASH_STEP === 0 && (i + 1) / HASH_STEP === r.states.length) r.states.push(h.copy());
+  }
+  const out = h.digest('hex');
+  r.at.set(n, out);
+  return out;
+}
+export const prefixHash = (messages, len) => runningHash(messages, len, 'exact', cachedCanon);
 // What new rules store (with `prefixCanon: PREFIX_CANON` and `media`). The retained head is sent verbatim, so it is
 // hashed exactly; only the span the summary replaces is media-tolerant. Over a prefix with no media it equals prefixHash.
 export const PREFIX_CANON = 'media';
-export const mediaPrefixHash = (messages, len, keepHead) => sha(messages.slice(0, len).map((m, i) => (i < keepHead ? canon(m) : mediaCanon(m))).join('\n'));
+export const mediaPrefixHash = (messages, len, keepHead) => runningHash(messages, len, `media:${keepHead}`, (m, i) => (i < keepHead ? canon(m) : mediaCanon(m)));
 // A resumed Claude Code session re-sends its history rebuilt from the transcript, and when the model changed it strips
 // every thinking block an assistant message got from another model (Claude Code 2.1.322: per message, by
 // `message.model`; measured 2026-12-06, after sessions were resumed on another model: 1367 of a rule's 15057 prefix messages lost
@@ -170,7 +198,7 @@ function resumeMessageMedia(msg) {
   return out;
 }
 export const resumeMediaDigests = (messages, from, to) => messages.slice(from, to).flatMap(resumeMessageMedia);
-export const resumePrefixHash = (messages, len, keepHead) => sha(messages.slice(0, len).map((m, i) => (i < keepHead ? canon(m) : resumeCanon(m))).join('\n'));
+export const resumePrefixHash = (messages, len, keepHead) => runningHash(messages, len, `resume:${keepHead}`, (m, i) => (i < keepHead ? canon(m) : resumeCanon(m)));
 
 // The second resume form (`prefixCanon: RESUME2_CANON`, measured 2026-12-06, sessions resumed on the first model again): Claude
 // Code puts "Tool loaded." after ALL the tool results of a user message that carries a ToolSearch result (after a
@@ -199,7 +227,7 @@ export function resume2Canon(msg) {
   return s;
 }
 const resume2Line = (m, i, keepHead) => (i < keepHead ? canon(m) : resume2Canon(m));
-export const resume2PrefixHash = (messages, len, keepHead) => sha(messages.slice(0, len).map((m, i) => resume2Line(m, i, keepHead)).join('\n'));
+export const resume2PrefixHash = (messages, len, keepHead) => runningHash(messages, len, `resume2:${keepHead}`, (m, i) => resume2Line(m, i, keepHead));
 
 // Gemini/AGY rolling media-eviction tolerance (`rule.mediaOmit`): unlike Claude Code (which replaces evicted media
 // in place with a fixed text marker, preserving block count and slot positions), AGY drops inlineData parts

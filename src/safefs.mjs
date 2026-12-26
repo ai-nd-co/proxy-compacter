@@ -27,6 +27,46 @@ export function writeFileAtomic(file, data, { mode = 0o600 } = {}) {
   }
 }
 
+// The same as writeFileAtomic without blocking the process: a rename over an existing file can take seconds on a busy
+// disk, and every request of every conversation would wait for it.
+async function writeFileAtomicAsync(file, data, { mode = 0o600 } = {}) {
+  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+  let fh = null;
+  try {
+    fh = await fs.promises.open(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | NOFOLLOW, mode);
+    if (POSIX) await fh.chmod(mode);
+    await fh.writeFile(data);
+    await fh.close(); fh = null;
+    await fs.promises.rename(tmp, file);
+  } catch (e) {
+    if (fh) await fh.close().catch(() => {});
+    await fs.promises.rm(tmp, { force: true }).catch(() => {});
+    throw e;
+  }
+}
+
+// A small state file rewritten whole and often. `write(data, version)` returns at once; one write runs at a time, and of
+// the versions that arrive meanwhile only the newest is written. `onDone(error or null, version)` follows each write.
+// `settled()` is the running work (it never rejects), or null when there is none: a stop waits for it to end before its
+// own last write, so an older version cannot land over a newer one.
+export class BackgroundFile {
+  constructor(file, onDone) { this.file = file; this.onDone = onDone; this.next = null; this.work = null; }
+  write(data, version) { this.next = { data, version }; this.work ??= this.run(); }
+  settled() { return this.work; }
+  async run() {
+    while (this.next !== null) {
+      const { data, version } = this.next; this.next = null;
+      let error = null;
+      try {
+        await fs.promises.mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
+        await writeFileAtomicAsync(this.file, data);
+      } catch (e) { error = e; }
+      try { this.onDone(error, version); } catch { /* a reporter that throws must not end the writing */ }
+    }
+    this.work = null;
+  }
+}
+
 // `data` appended to `file`, created mode 600; a link in its place is refused (ELOOP) instead of followed, and so is a
 // file that is not a regular file of this user's or that others can read (POSIX, checked on the opened descriptor).
 export function appendPrivate(file, data, { uid = process.getuid?.() } = {}) {

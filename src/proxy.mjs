@@ -509,9 +509,20 @@ function settle() {
 function exit(why) {
   if (exiting) return;
   exiting = true;
+  settleThenFinish(why);
+}
+
+// A state file still being written in the background ends first, so it cannot land over the last version written below.
+// Not bounded here, as that last write is not: the service manager's stop timeout is the limit on a disk that hangs.
+function settleThenFinish(why) {
+  const writing = trigger?.settled();
+  if (writing) writing.then(() => settleThenFinish(why)); else finish(why);
+}
+
+function finish(why) {
   // the last-seen times and real contexts still held back by the once-a-minute throttles: the next process needs them
   // to tell an idle wake and its size
-  try { trigger?.flush(); } catch (e) { console.error(`flush at stop failed: ${e.message}`); }
+  try { trigger?.flush({ stopped: true }); } catch (e) { console.error(`flush at stop failed: ${e.message}`); }
   const n = trigger?.inFlight() || 0;
   // A compaction writes its archive and rule synchronously after its last await, so exiting leaves nothing half-written.
   const msg = `${n ? `stopping with ${n} compaction(s) in flight; they will be retried after restart\n` : ''}stopped: ${why}\n`;
