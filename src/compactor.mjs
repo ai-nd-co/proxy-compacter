@@ -3388,15 +3388,15 @@ export function closedEntries(v) {
 // what was owed would be lost. Only the whole phrase counts, alone or with one remark in parentheses; anything else is an
 // update. Returns the remark ('' for none), or null for an update.
 const SAME = String.raw`(?:(?:still|carried|kept|remains?)\s+)*(?:unchanged|no change|(?:same )?as before)`;
-const SAME_ONLY = new RegExp(String.raw`^${SAME}(?:\s*\((.+)\))?\.?$`, 'is');
+const SAME_ONLY = new RegExp(String.raw`^${SAME}(?:\s*\(((?:[^()]|\([^()]*\))+)\))?\.?$`, 'i');
 export function noChangeRemark(text) {
   const m = String(text).trim().match(SAME_ONLY);
   return m ? (m[1] || '').trim() : null;
 }
 // "- E12, E13: unchanged." or "- Carried unchanged: E1, E2.": a list of labels and that phrase, the whole line. The items
-// are carried anyway, and labels are numbered anew at each compaction, so as an item of its own it would point at nothing.
-const LABEL = String.raw`E\d+(?:\s*[–—-]\s*E?\d+)?`, LABELS = String.raw`${LABEL}(?:(?:\s*[,/]\s*(?:and\s+)?|\s+and\s+)${LABEL})*`;
-const LABELS_SAME = new RegExp(String.raw`^(?:${LABELS}\s*:?\s+${SAME}|${SAME}\s*:\s*${LABELS})\.?$`, 'i');
+// are carried anyway ("E3-27" is a name, not a range), and labels are numbered anew at each compaction, so as an item of its own it would point at nothing.
+const LABEL = String.raw`E\d+(?:\s*[–—-]\s*E\d+)?`, LABELS = String.raw`${LABEL}(?:(?:\s*[,/&]\s*(?:and\s+)?|\s+and\s+)${LABEL})*`;
+const LABELS_SAME = new RegExp(String.raw`^(?:${LABELS}(?:\s*:\s*|\s+[–—-]\s+|\s+)${SAME}|${SAME}\s*:\s*${LABELS})\.?$`, 'i');
 export const onlyNoChangeLabels = (text) => LABELS_SAME.test(String(text).trim());
 export function takeOpenItems(note, prevCount = 0) {
   const lines = String(note).split('\n');

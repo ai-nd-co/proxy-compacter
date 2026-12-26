@@ -55,20 +55,21 @@ test('an "unchanged", with a remark or without, does not beat a newer state writ
 });
 
 test('a line of nothing but labels and "unchanged" is no item', async () => {
-  const lines = ['E1, E3: unchanged.', 'Carried unchanged: E1, E2 and E3.', 'E1–E3: still unchanged', 'E1, E2: kept unchanged', 'E1/E2: no change'];
+  const lines = ['E1, E3: unchanged.', 'Carried unchanged: E1, E2 and E3.', 'E1–E3: still unchanged', 'E1, E2: kept unchanged', 'E1/E2: no change', 'E1 & E2: unchanged', 'E1, E2 — unchanged', 'E1, E2:unchanged'];
   assert.deepEqual((await run(`Closed: none\n${lines.map((l) => `- ${l}`).join('\n')}`)).it.open, [A, B, C]);
 });
 
 test('a bullet that says anything more is kept', async () => {
   const lines = ['E1, E3: unchanged (E3 is met for the next release).', 'Open /items/E42/unchanged', 'E1, E2 unchanged. Open /items/E3.',
-    'E1: ask Bob whether the limit is unchanged', 'unchanged'];
+    'E3-27: unchanged', 'E1: ask Bob whether the limit is unchanged', 'unchanged'];
   for (const l of lines) assert.equal(onlyNoChangeLabels(l), false, l);
-  assert.deepEqual((await run(`Closed: none\n- ${lines[0]}\n- ${lines[1]}\n- ${lines[2]}`)).it.open, [A, B, C, ...lines.slice(0, 3)]);
+  assert.deepEqual((await run(`Closed: none\n- ${lines[0]}\n- ${lines[1]}\n- ${lines[2]}\n- ${lines[3]}`)).it.open, [A, B, C, ...lines.slice(0, 4)]);
 });
 
 test('a real update that begins with or mentions such a word still replaces the text', async () => {
   for (const upd of ['OWES: agent → Alice: the test report for PR #41, format unchanged. As of 12:00 UTC: half written.', 'No change is permitted before QA approves.',
-    'unchanged.json needs review', 'unchanged — --force is forbidden', 'still open: Alice needs the report before the release.', 'PENDING']) {
+    'unchanged.json needs review', 'unchanged — --force is forbidden', 'still open: Alice needs the report before the release.', 'PENDING',
+    'unchanged (staging), but production now requires sign-off (Alice).', 'unchanged (staging) but Bob must approve']) {
     assert.equal(noChangeRemark(upd), null, upd);
     assert.deepEqual((await run(`Closed: none\n- E1: ${upd}`)).it.open, [upd, B, C], upd);
   }
