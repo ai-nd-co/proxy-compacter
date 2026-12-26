@@ -2018,10 +2018,10 @@ export function glmFromEnv(extra = {}) {
   };
 }
 
-// The summariser the env entry points use. COMPACT_BACKEND (glm | claude-cli | codex-cli, optionally ":<model>") picks
-// the primary; unset or "glm" with no COMPACT_BACKEND_FALLBACK is glmFromEnv() exactly, so an existing GLM setup sends
+// The summariser the env entry points use. COMPACT_BACKEND (glm | claude-cli | codex-cli | agy-cli, optionally
+// ":<model>") picks the primary; unset or "glm" with no COMPACT_BACKEND_FALLBACK is glmFromEnv() exactly, so an existing GLM setup sends
 // the same requests. COMPACT_BACKEND_MODEL is the primary CLI backend's model (claude-cli default "sonnet", codex-cli
-// default the CLI's own). COMPACT_BACKEND_FALLBACK (backend specs, comma-separated and tried in that order, e.g.
+// and agy-cli default the CLI's own). COMPACT_BACKEND_FALLBACK (backend specs, comma-separated and tried in that order, e.g.
 // "claude-cli:sonnet,codex-cli"; or "none") replaces the fallback: by default a CLI primary has none and glm keeps
 // GLM_FALLBACK_MODEL. One entry is glm.fallbackModel, as before; more add glm.fallbackModels, the whole list. The shared
 // settings (output cap, warnings, checks, the fallback and out-of-usage windows, attempts) come from glmFromEnv for

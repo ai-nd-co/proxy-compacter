@@ -14,7 +14,7 @@ not routed through it.
 
 - Node.js 22 or later
 - Claude Code
-- One summariser: the Claude Code CLI (default), the Codex CLI, or a GLM API key
+- One summariser: the Claude Code CLI (default), the Codex CLI, Google's Antigravity CLI (set by hand, see below), or a GLM API key
 
 Linux (systemd user service), macOS (launchd agent) and Windows (Task Scheduler task at logon) are supported. No
 administrator rights are needed.
@@ -83,6 +83,7 @@ proxy-compacter run [--config FILE] [--port P] [--backend B] [--model M] [--log-
 |---|---|---|
 | `claude-cli` (default) | your own `claude` login | runs `claude -p` with no tools, no MCP servers, no settings files and no saved session; default model `sonnet` |
 | `codex-cli` | your own `codex` login | runs `codex exec` with its command tools turned off, a read-only sandbox, your config ignored and no saved session; never chosen by default |
+| `agy-cli` | your own Antigravity login | runs `agy --print` under an agent with no tools; Antigravity saves every run, so the proxy removes what it saved (best effort); not offered by `install`: set `COMPACT_BACKEND` or `COMPACT_BACKEND_FALLBACK`, with the model in it (`agy-cli:<model>`) |
 | `glm` | a GLM API key (Z.ai) | asked for at install, stored next to the config, readable by you only |
 
 Choose one with `--backend` and its model with `--model`, for example
@@ -91,8 +92,8 @@ Choose one with `--backend` and its model with `--model`, for example
 A CLI backend runs in an empty temporary directory with a minimal environment: what the CLI needs to start and find
 its own login (`PATH`, `HOME`, the locale, the temp directory, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, proxy and
 certificate settings, and on Windows the system variables), never the proxy's other variables. If your CLI signs in
-with a variable, name it in `COMPACT_BACKEND_ENV` (comma separated, `PREFIX_*` for a prefix), for example
-`OPENAI_API_KEY`. A CLI version that lacks the flags this isolation needs is refused with a message to update it.
+with a variable, name it in `COMPACT_BACKEND_ENV` (comma separated, `PREFIX_*` for a prefix; every CLI in the chain
+gets it), for example `OPENAI_API_KEY`. A CLI version that lacks the flags this isolation needs is refused with a message to update it.
 `COMPACT_CODEX_USER_CONFIG=1` loads your Codex configuration (for a custom provider); its MCP servers and tools are then
 available to the summariser, outside the guarantees above.
 
@@ -102,11 +103,11 @@ comma-separated list, tried in order, for example `COMPACT_BACKEND=glm` with
 model on the same plan (a limit that names one model skips only that model), for `COMPACT_QUOTA_MINUTES` (default 60,
 shorter when it states a sooner reset); a busy one, or a CLI in the chain that is not logged in or cannot start, for
 15 minutes. In a chain of CLIs, set each one's window with
-`COMPACT_CLAUDE_CONTEXT_TOKENS` / `COMPACT_CODEX_CONTEXT_TOKENS` (they override `COMPACT_BACKEND_CONTEXT_TOKENS`).
+`COMPACT_CLAUDE_CONTEXT_TOKENS` / `COMPACT_CODEX_CONTEXT_TOKENS` / `COMPACT_AGY_CONTEXT_TOKENS` (they override `COMPACT_BACKEND_CONTEXT_TOKENS`).
 `COMPACT_SPARE_FILE` lets each compaction start with the provider whose weekly allowance is used slowest, from a small
 file of figures you keep up to date yourself (the form is in `docs/design.md`).
 When none can answer, the log says so once and requests are forwarded without waiting for a compaction. When the proxy
-runs as a service, set `COMPACT_CLAUDE_BIN` / `COMPACT_CODEX_BIN` to full paths if the service `PATH` lacks them, and
+runs as a service, set `COMPACT_CLAUDE_BIN` / `COMPACT_CODEX_BIN` / `COMPACT_AGY_BIN` to full paths if the service `PATH` lacks them, and
 make sure `node` is on that `PATH` for an npm-installed `codex`; the proxy names a CLI it cannot find at start.
 
 ## Configuration
@@ -151,7 +152,7 @@ summariser checks' findings for debugging.
 
 What leaves your machine, and where to:
 
-- **To the summariser** (with `claude-cli` Anthropic, with `codex-cli` OpenAI, with `glm` Z.ai, each under your own
+- **To the summariser** (with `claude-cli` Anthropic, with `codex-cli` OpenAI, with `agy-cli` Google, with `glm` Z.ai, each under your own
   account or key): the conversation's opening context, excerpts of the part being compacted (your messages, the
   assistant's text, tool calls with their inputs, and tool results), the notes carried from earlier compactions and,
   in layout 3, archived messages it is asked to summarise again. Transcripts can contain secrets that appeared in the

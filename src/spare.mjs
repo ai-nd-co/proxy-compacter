@@ -1,7 +1,7 @@
 // COMPACT_SPARE_FILE: which provider of the chain writes a compaction's summary, by how much of its weekly allowance is
 // going spare. Off unless the variable names an absolute file. The file is written by something else (this process asks
 // no provider for figures) and holds, per plan, the share still left and when the week ends:
-//   { "at": <epoch s>, "plans": { "glm": { "left": <percent>, "reset": <epoch s> }, "claude-cli": ..., "codex-cli": ... } }
+//   { "at": <epoch s>, "plans": { "glm": { "left": <percent>, "reset": <epoch s> }, "claude-cli": ..., "codex-cli": ..., "agy-cli": ... } }
 // Spare = the share left minus the share of the week still to run: above 0 a provider is used slower than its week.
 // The chain is only re-sorted, so every model of it stays a fallback. A model without a usable figure, or with no more
 // than its floor left (COMPACT_SPARE_FLOOR, percent, "10" or "10,codex-cli=30"; default 10), goes behind the others in
