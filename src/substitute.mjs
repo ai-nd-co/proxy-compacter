@@ -212,34 +212,32 @@ export function changedInPrefix(messages, rule) {
   return out;
 }
 // The media list of `rule`'s prefix as `messages` hold it now, when the messages at `changed` (not empty, ascending)
-// differ from what the rule was made on: an image a changed message held may be ordinary text now, so the stored list no
-// longer lines up entry for entry. Entries before the first and after the last changed message keep their stored identity
-// (null when an image there is another one: that is another history). In between the position is not certain: an image is
-// recorded as itself, and must be one the rule held; a marker gets an identity no request has, so it stays compatible in
-// this conversation and never matches another one's.
+// differ from what the rule was made on: an image a changed message held may be ordinary text now, so the stored list can
+// be longer. Every image and marker of the request must stand, in order, for an entry the rule stored; null when one does
+// not (another image: another history). Entries before the first and after the last changed message line up one to one.
+// Between them an entry keeps the stored identity when only one place fits it, and is recorded as the request has it
+// otherwise.
 export function realignedMedia(messages, rule, changed) {
   const stored = rule.media || [];
   const first = changed[0], last = changed[changed.length - 1];
-  const front = resumeMediaDigests(messages, rule.keepHead, first), back = resumeMediaDigests(messages, last + 1, rule.prefixLen);
-  if (front.length + back.length > stored.length) return null;
+  const front = resumeMediaDigests(messages, rule.keepHead, first), mid = resumeMediaDigests(messages, first, last + 1);
+  const back = resumeMediaDigests(messages, last + 1, rule.prefixLen);
   const end = stored.length - back.length;
+  if (front.length + mid.length > end) return null;
   if (!mediaCompatible(stored.slice(0, front.length), front, false) || !mediaCompatible(stored.slice(end), back, false)) return null;
-  const mid = stored.slice(front.length, end);
-  const known = !mid.some((x) => x.startsWith('x:'));
-  const differs = new Set(changed);
-  const out = [];
-  let at = 0;
-  for (let i = first; i <= last; i++) {
-    for (const x of resumeMessageMedia(messages[i])) {
-      if (x.startsWith('x:')) { out.push(`x:${sha(`unplaced\n${rule.prefixHash}\n${i}\n${out.length}`).slice(0, 16)}`); continue; }
-      if (known && !differs.has(i)) {
-        at = mid.indexOf(x, at) + 1;
-        if (!at) return null;
-      }
-      out.push(x);
-    }
+  const fits = (s, x) => mediaCompatible([s], [x], false);
+  // the earliest and the latest stored place of each entry
+  const early = [], late = [];
+  for (let i = 0, at = front.length; i < mid.length; i++, at++) {
+    while (at < end && !fits(stored[at], mid[i])) at++;
+    if (at >= end) return null;
+    early.push(at);
   }
-  return [...stored.slice(0, front.length), ...out, ...stored.slice(end)];
+  for (let i = mid.length - 1, at = end - 1; i >= 0; i--, at--) {
+    while (!fits(stored[at], mid[i])) at--;
+    late[i] = at;
+  }
+  return [...stored.slice(0, front.length), ...mid.map((x, i) => (early[i] === late[i] ? stored[early[i]] : x)), ...stored.slice(end)];
 }
 
 // Hashes in the first resume form (rules with `prefixCanon: RESUME_CANON`, fingerprints in `<rule>.resume`) were taken on

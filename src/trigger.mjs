@@ -1105,7 +1105,7 @@ export function carriesStack(rule, ref, byId = () => null) {
 // rewound to before `ref`'s cut does not hold them. Without digests this cannot be told, and the answer is yes.
 // tolerantMatch: how many prefix messages may differ (a share of the prefix, and never fewer than TOLERANT_MIN), none of
 // the rule's last TOLERANT_TAIL
-export const TOLERANT_MIN = 3, TOLERANT_SHARE = 0.1, TOLERANT_TAIL = 3;
+export const TOLERANT_MIN = 3, TOLERANT_SHARE = 0.02, TOLERANT_TAIL = 10;
 export function holdsHistoryOf(messages, ref, n = 3) {
   const digests = typeof ref.prefixDigests === 'string' ? ref.prefixDigests : ref.resume2?.digests;
   if (typeof digests !== 'string' || digests.length !== ref.prefixLen * 8) return true;
@@ -1211,6 +1211,10 @@ function otherHistory(a, b) {
   if (s.keepHead !== l.keepHead || s.prefixDigests !== l.prefixDigests.slice(0, s.prefixDigests.length)) return true;
   return (s.media || []).some((x, i) => x.startsWith('m:') && l.media?.[i]?.startsWith('m:') && x !== l.media[i]);
 }
+// Whether the rule made after `prev` from this request is for this conversation only (`ownOnly`): `prev` was taken with
+// messages changed in place, so an image it replays may have no entry in the new rule's media list, and the check that
+// keeps an image out of other conversations could not see it. Every later rule of the stack inherits it.
+const ownOnlyAfter = (M, prev) => !!prev && (prev.ownOnly === true || (prev.prefixCanon === RESUME2_CANON && !!changedInPrefix(M, prev)?.length));
 // Media digests of a new rule. The span the previous media-tolerant rule replaced keeps that rule's digests: the
 // request matched them, and an image there that has since become a marker still stands for the original.
 function ruleMedia(M, prev, c) {
@@ -1357,7 +1361,7 @@ export class RuleStore {
     const ambiguous = new Set();
     for (const s of sessions) {
       // lined up in every conversation (a fork borrows another's rule), never under the shared `default-` key
-      const r = matchRule(messages, this.rules(s), { exactMedia: s !== session || s.startsWith('default-'), onAmbiguous: (a, b) => { ambiguous.add(s); this.noteAmbiguous(s, a, b); },
+      const r = matchRule(messages, s === session ? this.rules(s) : this.rules(s).filter((x) => !x.ownOnly), { exactMedia: s !== session || s.startsWith('default-'), onAmbiguous: (a, b) => { ambiguous.add(s); this.noteAmbiguous(s, a, b); },
         align: !s.startsWith('default-') && !session.startsWith('default-') });
       // longest wins; on a tie this conversation's own key (scanned first), which holds its own stack
       if (r && (!best || r.prefixLen > best.rule.prefixLen)) best = { session: s, rule: r };
@@ -1365,8 +1369,11 @@ export class RuleStore {
     // A longer rule of this conversation whose replaced span changed in place (see tolerantMatch).
     // never under the shared `default-` key: requests without a session id from different conversations share it
     // Never after an ambiguous match of its own rules: which history this is cannot be told.
-    if (!best?.rule.aligned && !session.startsWith('default-') && !ambiguous.has(session)) {
-      const t = this.tolerantMatch(messages, session, best?.session === session ? best.rule : null, best?.rule.prefixLen ?? 0);
+    if (!session.startsWith('default-') && !ambiguous.has(session)) {
+      const own = best?.session === session ? best.rule.alignedFrom ?? best.rule : null;
+      const t = this.tolerantMatch(messages, session, own, best?.rule.prefixLen ?? 0);
+      // the older rule matched by itself: this may be the last request it can be fingerprinted from (see recordResume)
+      if (t && own && needsResumeFingerprint(own)) this.recordResume(own, messages, true);
       if (t) best = { session, rule: t };
     }
     if (best?.rule.aligned && !(this.notedAligned ??= new WeakSet()).has(best.rule)) {
@@ -1406,11 +1413,13 @@ export class RuleStore {
   // Taken only on strong evidence that this is the same history, by the per-message digests stored with the rule:
   //  - the rule is this conversation's own (never the shared `default-` key, never a Gemini rule);
   //  - its last TOLERANT_TAIL messages are unchanged and at their places. Going back to an earlier message and editing it
-  //    replaces everything after it, so a request that still ends the span the same way was not rewound into it;
-  //  - at most TOLERANT_SHARE of its messages differ (or TOLERANT_MIN in a short one), none of them in the retained head;
-  //  - every image outside the changed messages is one the rule held (`realignedMedia`).
+  //    makes the client write everything after it anew, answers included, so such a request does not end the span with
+  //    the same run of messages;
+  //  - at most TOLERANT_SHARE of its messages differ (or TOLERANT_MIN in a short one), none in the retained head and no
+  //    system message (those can carry tool state, which the rule replays);
+  //  - every image in the request stands for one the rule held (`realignedMedia`).
   // `base` is the conversation's own rule that matched exactly, if any: the longer rule must carry its stack. `floor`: the
-  // length already matched. Two candidates of different histories: none is taken. Logged once per rule and process.
+  // length already matched. Two candidates of different histories: none is taken. The rule made after it serves this conversation only (`ownOnly`). Logged once per rule and process.
   tolerantMatch(messages, session, base, floor = 0) {
     const all = this.rules(session);
     const byId = (id) => all.find((r) => ruleId(r) === id) || null;
@@ -1422,14 +1431,17 @@ export class RuleStore {
       // the last messages first: cheap, and enough to pass over the rules of a history the request no longer holds
       if (prefixDigestsOf(messages.slice(tail, r.prefixLen), TOLERANT_TAIL, 0) !== r.prefixDigests.slice(tail * 8)) continue;
       const changed = changedInPrefix(messages, r);
-      if (!changed?.length || changed.length > Math.max(TOLERANT_MIN, Math.floor(r.prefixLen * TOLERANT_SHARE)) || changed[0] < r.keepHead) continue;
+      if (!changed?.length || changed.length > Math.max(TOLERANT_MIN, Math.floor(r.prefixLen * TOLERANT_SHARE)) || changed[0] < r.keepHead
+        || changed.some((i) => messages[i].role !== 'user' && messages[i].role !== 'assistant')) continue;
       if (realignedMedia(messages, r, changed)) found.push({ r, changed });
     }
     if (!found.length) return null;
     const { r: out, changed } = found.reduce((a, b) => (b.r.prefixLen > a.r.prefixLen ? b : a));
-    // a rule of the same stack is no rival (its own prefix may have been changed in place before the next one was made)
-    const rival = found.find(({ r }) => r !== out && !carriesStack(out, r, byId) && otherHistory(r, out));
-    if (rival) { this.noteAmbiguous(session, out, rival.r); return null; }
+    // every pair: the longest may hold a marker where two others hold different images. Two rules of one stack are no
+    // rivals (messages can have changed in place between them)
+    for (const [i, { r: x }] of found.entries()) for (const { r: y } of found.slice(i + 1)) {
+      if (!carriesStack(x, y, byId) && !carriesStack(y, x, byId) && otherHistory(x, y)) { this.noteAmbiguous(session, x, y); return null; }
+    }
     if (!(this.notedTolerant ??= new WeakSet()).has(out)) {
       this.notedTolerant.add(out);
       this.log(`[compact] rule store: ${session}: rule prefixLen=${out.prefixLen} hash=${out.prefixHash.slice(0, 12)} matched with ${changed.length} message(s) changed in place inside the span it replaces (${changed.slice(0, 10).join(', ')}${changed.length > 10 ? ', ...' : ''}); ${base ? `the exact match was the older rule prefixLen=${base.prefixLen} of its stack` : 'no rule of this conversation matched exactly'}`);
@@ -2276,7 +2288,8 @@ export class Trigger {
     const byId = (id) => this.ruleById(session, id);
     if (ref && !carriesStack(prev, ref, byId) && !session.startsWith('default-')) {
       // a longer rule of another conversation won the match, while one of this conversation's own carries the stack
-      const own = matchRule(M, this.store.rules(session), { align: true });
+      const exact = matchRule(M, this.store.rules(session), { align: true });
+      const own = exact && carriesStack(exact, ref, byId) ? exact : this.store.tolerantMatch(M, session, exact ? exact.alignedFrom ?? exact : null, exact?.prefixLen ?? 0);
       if (own && carriesStack(own, ref, byId)) {
         this.log(`[compact] ${session}: compacting from this conversation's own rule prefixLen=${own.prefixLen}, which carries its stack, not the longer match of another conversation (prefixLen=${prev?.prefixLen})`);
         prev = own;
@@ -2484,7 +2497,7 @@ export class Trigger {
     const headControls = headControlsOf(M, c.keepHead);
     if (toolAdds.length > MAX_TOOL_ADDS) throw new Error(`${toolAdds.length} mid-conversation tool blocks to replay, over ${MAX_TOOL_ADDS}; not compacting`);
     const rule = {
-      keepHead: c.keepHead, prefixLen: c.cut, ...rulePrefix(M, prev, c),
+      keepHead: c.keepHead, prefixLen: c.cut, ...(ownOnlyAfter(M, prev) ? { ownOnly: true } : {}), ...rulePrefix(M, prev, c),
       ...(headControls.length ? { headControls } : {}),
       summary: full,
       header: headerNow(),
