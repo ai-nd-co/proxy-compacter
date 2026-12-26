@@ -382,7 +382,7 @@ function renderToolInput(input) {
 // only — the same scan the proxy uses when it carries the originals forward.
 // `skillLoads`: a skill load in a user message (skillLoadBlocks) is material on its own, never part of the person's
 // message beside it (layout 3, where the proxy replays the skill itself).
-export function classify(messages, keepHead, cut, { attachmentOffset = 0, skillLoads = false } = {}) {
+export function classify(messages, keepHead, cut, { attachmentOffset = 0, skillLoads = false, deliveriesApart = false } = {}) {
   const items = [];
   let attachment = attachmentOffset;
   // `pos` names the block (and text segment) an item came from, so the native rendering for GLM can find it again
@@ -438,7 +438,7 @@ export function classify(messages, keepHead, cut, { attachmentOffset = 0, skillL
   let prevHarness = false;
   for (const it of items) {
     const prev = merged[merged.length - 1];
-    const itHarness = it.kind === 'user' ? isHarnessUserText(it.text) || deliveryOf(it.text) !== null : false;
+    const itHarness = it.kind === 'user' ? isHarnessUserText(it.text) || (deliveriesApart && deliveryBody(it.text) !== null) : false;
     if (prev && it.kind === 'user' && prev.kind === 'user' && prev.msg === it.msg && !prevHarness && !itHarness) {
       prev.text += `\n${it.text}`; prev.poss.push(it.pos);
     } else {
@@ -4028,7 +4028,7 @@ async function compactRun({ messages, keepHead, cut, fraction, glm, chunkTokens 
   // becomes several when the part is larger (its multi-chunk path), layouts 1 and 2 chunk no larger than that.
   const fit = contextChunkTokens(glm);
 
-  let items = classify(messages, head, end, { attachmentOffset, skillLoads: layout === 3 });
+  let items = classify(messages, head, end, { attachmentOffset, skillLoads: layout === 3, deliveriesApart: layout === 3 });
   if (layout === 3) {
     // Only the owner's own messages stay word for word; every other message is material for the one summary call
     // and stays complete in the archive. Without a usable archive the block would promise what is not there.
@@ -4058,7 +4058,7 @@ async function compactRun({ messages, keepHead, cut, fraction, glm, chunkTokens 
       agedOut: agedOutOf({ agedOut: openAgedOut ?? undefined }) || [],
       maxAge: Number.isInteger(openMaxAge) && openMaxAge > 0 ? openMaxAge : 0,
       archivePath: archive.path,
-      cues: openItemCues(items.filter((it) => it.kind !== 'verbatim' && !/^\[(?:this agent ran |output of call |injected |system message\]|(?:image|document|[\w-]+) block)/.test(it.text)).map((it) => it.text)),
+      cues: openItemCues(items.filter((it) => it.kind !== 'verbatim' && !/^\[(?:this agent ran |output of call |injected |system message\]|(?:image|document|[\w-]+) block)/.test(it.text)).map((it) => deliveryBody(it.text) ?? it.text)),
     } : null;
     // One call for the whole part whatever the layout-2 chunk setting, and every bit of material summarized: a short
     // stretch quoted as it is, or a failed one kept verbatim, would carry other people's messages word for word.
@@ -4321,7 +4321,11 @@ function isHarnessUserText(text) {
 // holds a message from a person (a relay's own header, or `ownerRe`: the owner as the relay labels them), so it stays
 // whole. null: not a delivery.
 const DELIVERY_WRAP = /^(?:The user sent a new message while you were working:\r?\n+|\[CURRENT AUDIENCE OVERRIDE: [^\n]*\]\s*\n)/;
-const DELIVERY_LEAD = /^(?:\[Batched \d+ (?:Agent Hub messages|watcher events) in arrival order\b[^\n]*\]\s*\n)?\[(?:Message from hub agent "|Watcher event from "|Watched Telegram conversation,|DM follow-up appended to the active turn\b|From the bridge, not a person:|Batched \d+ watcher events\. )|^\[Channel notification from MCP server "[^"\n]*"\]\s*\n<channel[\s>]|^\[Claude Code background task notification\]\s*\n<task-notification>/;
+const DELIVERY_LEAD = new RegExp([
+  String.raw`^(?:\[Batched \d+ (?:Agent Hub messages|watcher events) in arrival order\b[^\n]*\]\s*\n)?\[(?:Message from hub agent "[^"\n]+", hub message |Watcher event from "[^"\n]+"|Broadcast from hub agent "[^"\n]+", hub message |Watched Telegram conversation, chat |DM follow-up appended to the active turn\b|Batched \d+ watcher events\. |Retained Agent Hub broadcasts\. |Bridge restart: )[^\n]*\]\s*(?:\n|$)`,
+  String.raw`^\[From the bridge, not a person: `,
+  String.raw`^\[Channel notification from MCP server "[^"\n]*"\]\s*\n<channel[\s>]`,
+  String.raw`^\[Claude Code background task notification\]\s*\n<task-notification>`].join('|'));
 const PERSON_LINE = /(?:^|\n)\[(?:Owner follow-up |Message from (?!hub agent ")|call\] )/;
 // The delivery without the bridge's briefing and notices around it; null when the text is not one.
 function deliveryBody(text) {
@@ -4672,10 +4676,14 @@ function isPureLegacyHarnessText(text) {
 // Remove misattributed legacy harness `kind: 'user'` items from archived layout-3 blocks only when a readable archive
 // of that block confirms the exact (non-normalized) item text is safely preserved on disk. Existing item numbers are
 // never renumbered; work-summary placement (`first`/`last`/`after`) is repaired via removeUserItemsAndRepair().
-export function dropArchivedLegacyHarness({ blocks, archiveDir, readFile = archiveReader(archiveDir), log } = {}) {
+// A delivery kept because it holds a person's message (deliveryOf, with the owner pattern) stays: the block's notes were
+// written without it.
+export function dropArchivedLegacyHarness({ blocks, archiveDir, readFile = archiveReader(archiveDir), ownerMatch = process.env.COMPACT_OWNER_MATCH || null, log } = {}) {
+  const ownerRe = ownerMatch ? new RegExp(ownerMatch) : null;
   const say = typeof log === 'function' ? log : () => {};
   validateBlocks(blocks);
-  const isCandidate = (it) => it.kind === 'user' && it.pointer !== true && Number.isInteger(it.n) && isPureLegacyHarnessText(it.text);
+  const isCandidate = (it) => it.kind === 'user' && it.pointer !== true && Number.isInteger(it.n) && isPureLegacyHarnessText(it.text)
+    && deliveryOf(it.text, ownerRe) !== 'person';
   const cur = blocks.slice();
   let removedItems = 0, touchedBlocks = 0;
   for (let i = 0; i < cur.length; i++) {
@@ -4937,7 +4945,8 @@ function archivedTyped(body, wanted, work, spans = []) {
     const next = body.slice(p + 2, p + 2 + 400).trimStart();
     // a skill load's line or text (skillLoadBlocks: re-invocation, stand-in, a skill's own text) too (Codex r4 #1)
     // one end per blank run: the positions inside a longer run give the same text up to whitespace (Codex r5 #1)
-    if (body[p - 1] !== '\n' && (BLOCK_START.test(next) || prosePrefixKind(next) || isHarnessUserText(next) || mayBeLoad(next))) ends.push(p);
+    if (body[p - 1] !== '\n' && (BLOCK_START.test(next) || prosePrefixKind(next) || isHarnessUserText(next) || mayBeLoad(next)
+      || (next.startsWith('[') && deliveryBody(body.slice(p + 2, p + 2 + 4000)) !== null))) ends.push(p);
   }
   ends.push(body.length);
   // starts and ends are in order: the first end after each start moves forward only (r2 #3)
