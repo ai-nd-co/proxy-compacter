@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { RuleStore, Trigger, ruleIdOf } from '../src/trigger.mjs';
-import { applyRule, matchRule, mediaDigests, mediaPrefixHash, matchesPrefixDigests, messageDigest, prefixDigestsOf, prefixHash, PREFIX_CANON, realignedMedia, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, resumeMediaDigests, resumePrefixHash, ruleId, thinkingKey } from '../src/substitute.mjs';
+import { applyRule, matchRule, mediaDigests, mediaPrefixHash, matchesPrefixDigests, messageDigest, prefixDigestsOf, prefixHash, PREFIX_CANON, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, resumeMediaDigests, resumePrefixHash, ruleId, thinkingKey } from '../src/substitute.mjs';
 
 // The markers Claude Code writes, verbatim (2026-11 transcripts): the media request limit, and an image the API rejected.
 const MARK = '[media removed: request limit. You have already seen this, and what you concluded from it still stands. It made room for newer images and documents. Re-reading pushes out others and re-sends everything, so don\'t re-read them all.]';
@@ -338,11 +338,12 @@ test('an old image that became a wrapped note: the newest rule still matches in 
   assert.ok(logs.some((l) => /1 message\(s\) changed in place .*\(7\); no rule of this conversation matched exactly/.test(l)), logs.join('\n'));
   // the images around it became notes too, before and after
   assert.equal(store.matchAny(markAt(markAt(W, 3), 11), 'abc-1')?.rule, only);
-  // another image before or after the changed message, or between two changed ones: another history
-  for (const i of [3, 11]) { const X = structuredClone(W); X[i].content[0].content[0] = img('OTHER'); assert.equal(store.matchAny(X, 'abc-1'), null, `image at ${i}`); }
-  const two = (d) => { const X = structuredClone(W); X[9].content[0].content[0] = d; X[11] = { role: 'user', content: 'edited' }; return X; };
-  assert.equal(store.matchAny(two(img('OTHER')), 'abc-1'), null);
-  assert.equal(store.matchAny(two(M[9].content[0].content[0]), 'abc-1')?.rule, only);
+  // which old images the client still sends, and in what form, says nothing: only the messages around them count
+  const other = structuredClone(W); other[3].content[0].content[0] = img('ENCODED AGAIN');
+  assert.equal(store.matchAny(other, 'abc-1')?.rule, only);
+  // but in the last messages the text around an image counts like any other
+  const end = structuredClone(M); end[35] = queued('LATE');
+  assert.equal(store.matchAny(end, 'abc-1'), null);
   // never for another conversation, nor under the shared key
   assert.equal(store.matchAny(W, 'abc-2'), null);
   store.publish('default-1', rule(M, 40));
@@ -373,16 +374,11 @@ test('the next compaction after such a change: its rule matches the request it w
   const r2 = await t.run('abc-1', b(longer), 5000, true);
   assert.ok(r2.prefixLen > r1.prefixLen, logs.join('\n'));
   assert.equal(matchRule(longer, [r2]), r2, 'exactly, not through the net');
-  assert.equal(r2.media[0], resumeMediaDigests(M, 1, 4).at(0), 'the first image keeps its identity');
   assert.ok(!logs.some((l) => l.startsWith('ALARM')), logs.join('\n'));
   assert.deepEqual([r1.ownOnly, r2.ownOnly], [undefined, true]);
-  // the plain note between them stands for the image again; one before them keeps out any other image
-  const put = (i, x) => longer.map((m, k) => (k === i ? x : m));
-  assert.equal(store.matchAny(put(7, M[7]), 'abc-1')?.rule, r2);
-  assert.equal(store.matchAny(put(3, M[3]), 'abc-1')?.rule, r2);
-  assert.notEqual(store.matchAny(put(3, shot('toolu_0', img('OTHER'))), 'abc-1')?.rule, r2);
-  const pasted = (x) => ({ role: 'user', content: [{ type: 'text', text: 'see this' }, img(x)] });
-  for (const x of ['OTHER', 'FIVE', 'NINE']) assert.notEqual(store.matchAny(put(7, pasted(x)), 'abc-1')?.rule, r2, `${x} in place of the image between two changed messages`);
+  // any of the images put back, alone or together
+  const put = (is) => longer.map((m, k) => (is.includes(k) ? M[k] : m));
+  for (const is of [[3], [5], [7], [5, 7], [3, 5, 7, 9]]) assert.equal(store.matchAny(put(is), 'abc-1')?.rule, r2, `put back: ${is}`);
   assert.equal(new RuleStore(dir, () => {}).matchAny(longer, 'abc-1')?.rule.prefixLen, r2.prefixLen, 'after a restart');
 });
 test('after an image became ordinary text, the next rules are for their own conversation only', async () => {
@@ -405,43 +401,42 @@ test('after an image became ordinary text, the next rules are for their own conv
   const r3 = await t.run('abc-1', b(longer), 5000, true);
   assert.equal(r3.ownOnly, true, 'and every later one');
   assert.equal(new RuleStore(dir, () => {}).matchAny(longer, 'abc-2'), null, 'after a restart too');
-  // the client puts the image back (a resume chooses again): the newest rule, that image only, and a later rule too
-  const restored = (m, x) => m.map((y, i) => (i === 7 ? queued(x) : y));
-  for (const st of [store, new RuleStore(dir, () => {})]) {
-    assert.equal(st.matchAny(restored(longer, 'PRIVATE'), 'abc-1')?.rule.prefixLen, r3.prefixLen);
-    assert.equal(st.matchAny(restored(longer, 'OTHER'), 'abc-1'), null, 'another image');
-  }
-  const more = restored([...longer, ...plain(80).slice(longer.length)], 'PRIVATE');
+  // the client puts the image back (a resume chooses again): the newest rule, and a later rule too
+  const restored = (m) => m.map((y, i) => (i === 7 ? queued('PRIVATE') : y));
+  for (const st of [store, new RuleStore(dir, () => {})]) assert.equal(st.matchAny(restored(longer), 'abc-1')?.rule.prefixLen, r3.prefixLen);
+  const more = restored([...longer, ...plain(80).slice(longer.length)]);
   const r4 = await t.run('abc-1', b(more), 5000, true);
   assert.ok(r4.prefixLen > r3.prefixLen);
   assert.equal(matchRule(more, [r4]), r4, 'made with the image back: matches as it is');
   assert.equal(store.matchAny(wrapAt(more, 7), 'abc-1')?.rule, r4, 'and gone once more');
-  assert.equal(store.matchAny(restored(more, 'OTHER'), 'abc-1'), null);
+  assert.equal(store.matchAny(more, 'abc-2')?.rule, r1, 'another conversation that holds the image: the rule made with it, no later one');
 });
-test('realignedMedia: every image of the request stands, in order, for one the rule stored', () => {
-  // [head, changed, message with the images, changed]: the images lie between two changed messages
-  const X = { type: 'text', text: MARK };
-  const T = { type: 'text', text: 'a caption' };
-  const M = (...c) => [u('ctx'), { role: 'user', content: 'one' }, { role: 'user', content: c }, { role: 'user', content: 'two' }];
-  const list = (...c) => resumeMediaDigests(M(...c), 1, 4);
-  const [A, B, C] = ['A', 'B', 'C'].map(img);
-  const of = (stored, now) => realignedMedia(M(...now), { keepHead: 1, prefixLen: 4, media: list(...stored), prefixDigests: prefixDigestsOf(M(...stored), 4, 1) }, [1, 3]);
-  assert.equal(of([X, A], [X, B]), null, 'a stored marker excuses only its own place');
-  assert.equal(of([A, B], [X, A]), null, 'A cannot follow the note that stands for it');
-  assert.deepEqual(of([A], [X]).media, list(A), 'the only place it can stand for: the identity is kept');
-  assert.deepEqual(of([A, B], [B]).media, list(B));
-  assert.deepEqual(of([A, B, C], [X, C]).media, list(X, C), 'either of two: recorded as sent');
-  assert.equal(of([A], [A, B]), null, 'one image more');
-  // in a changed message too: the words around it and the image itself both changed
-  const one = (stored, now) => realignedMedia(M(...now), { keepHead: 1, prefixLen: 4, media: list(...stored), prefixDigests: prefixDigestsOf(M(...stored), 4, 1) }, [2]);
-  assert.equal(one([A], [T, B]), null);
-  assert.deepEqual(one([A], [T, T]), { media: [], was: [{ at: 2, digest: prefixDigestsOf(M(A), 4, 1).slice(16, 24), media: list(A) }] });
-  // with the places stored, images between changed messages are known by message
-  const three = (a, b, c) => [u('ctx'), ...[a, b, c].map((x) => ({ role: 'user', content: [x] }))];
-  const full = three(A, B, C);
-  const placed = { keepHead: 1, prefixLen: 4, media: resumeMediaDigests(full, 1, 4), mediaAt: [1, 2, 3], prefixDigests: prefixDigestsOf(full, 4, 1) };
-  assert.deepEqual(realignedMedia(three(T, X, T), placed, [1, 3]).media, list(B), 'the note between them is B');
-  assert.equal(realignedMedia(three(T, A, T), placed, [1, 3]), null, 'an image of another message');
+test('several images in one message, some removed and some put back: every generation keeps its newest rule', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-media-'));
+  const logs = [];
+  const store = new RuleStore(dir, (l) => logs.push(l));
+  const t = new Trigger({ store, trigger: 1000, fraction: 0.5, log: (l) => logs.push(l), compact: async () => ({ summary: 'S' }) });
+  const b = (messages) => ({ metadata: { user_id: JSON.stringify({ session_id: 'abc-1' }) }, tools: [{ name: 'Read' }], messages });
+  const note = { type: 'text', text: WRAPPED }, mark = { type: 'text', text: MARK };
+  const at7 = (n, x, y) => { const m = conv(n); m[7] = { role: 'user', content: [{ type: 'text', text: 'both' }, x, y] }; return m; };
+  const [A, B] = [img('A'), img('B')];
+  let prev = null, n = 24;
+  // compacted with each form in turn; under each new rule, applied, every form of the message still matches it
+  for (const [x, y] of [[A, B], [note, note], [note, B], [mark, note], [A, B], [note, mark]]) {
+    const M = at7(n, x, y);
+    if (prev) assert.equal(store.matchAny(M, 'abc-1')?.rule, prev, `before compaction at ${n}`);
+    const r = await t.run('abc-1', b(M), 5000, true);
+    assert.ok(r && (!prev || r.prefixLen > prev.prefixLen), logs.join('\n'));
+    t.st('abc-1').applied = ruleIdOf(r);
+    for (const [v, w] of [[A, B], [note, B], [A, note], [mark, B], [A, mark], [note, mark], [note, note], [mark, mark]]) {
+      const now = at7(n, v, w);
+      assert.equal(store.matchAny(now, 'abc-1')?.rule, r);
+      assert.equal(new RuleStore(dir, () => {}).matchAny(now, 'abc-1')?.rule.prefixLen, r.prefixLen, 'after a restart');
+      if (prev) assert.notEqual(store.matchAny(now, 'abc-2')?.rule, r, 'never another conversation');
+    }
+    prev = r; n += 16;
+  }
+  assert.ok(!logs.some((l) => l.startsWith('ALARM')), logs.join('\n'));
 });
 test('three rules pass and two of them hold different images: none is taken, though the longest holds only a note', () => {
   const { logs, store, rule } = changedStore();
@@ -470,11 +465,4 @@ test('compaction never chooses a history that matching found unclear', async () 
   assert.equal(store.matchAny(now, 'abc-1'), null);
   assert.equal(await t.run('abc-1', b(now), 5000, true), null);
   assert.equal(store.rules('abc-1').length, 3);
-});
-test('malformed places or forms of a stored rule are dropped, the rule stays', () => {
-  const { dir, store, rule } = changedStore();
-  const M = conv(24);
-  store.publish('abc-1', { ...rule(M, 40), mediaAt: [99], was: [{ at: 0, digest: 'x', media: [] }] });
-  const r = new RuleStore(dir, () => {}).matchAny(M, 'abc-1')?.rule;
-  assert.deepEqual([r?.prefixLen, r?.mediaAt, r?.was], [40, undefined, undefined]);
 });

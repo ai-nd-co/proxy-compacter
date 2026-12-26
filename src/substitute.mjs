@@ -211,65 +211,6 @@ export function changedInPrefix(messages, rule) {
   if (now !== d) for (let i = 0; i < rule.prefixLen; i++) if (now.slice(i * 8, i * 8 + 8) !== d.slice(i * 8, i * 8 + 8)) out.push(i);
   return out;
 }
-// For each media entry of a span, the message that holds it (stored with a rule as `mediaAt`, next to `media`).
-export const resumeMediaPlaces = (messages, from, to) => messages.slice(from, to).flatMap((m, i) => resumeMessageMedia(m).map(() => from + i));
-// `now`, the media of a message or span that may have lost some, against the `stored` ones: each must stand, in order,
-// for a stored entry. The list to record, with the stored identity wherever only one place fits, or null.
-function fitMedia(stored, now) {
-  const fits = (s, x) => mediaCompatible([s], [x], false);
-  const early = [], late = [];
-  for (let i = 0, at = 0; i < now.length; i++, at++) {
-    while (at < stored.length && !fits(stored[at], now[i])) at++;
-    if (at >= stored.length) return null;
-    early.push(at);
-  }
-  for (let i = now.length - 1, at = stored.length - 1; i >= 0; i--, at--) {
-    while (!fits(stored[at], now[i])) at--;
-    late[i] = at;
-  }
-  return now.map((x, i) => (early[i] === late[i] ? stored[early[i]] : x));
-}
-// A rule's prefix in a request whose messages at `changed` (not empty, ascending) differ from what the rule was made on:
-// { media, was }, or null when an image of the request is not one the rule held there (another history).
-//  - media: the list for the next rule, one entry per image or marker the request holds now;
-//  - was: the other forms of the changed messages, [{ at, digest, media }]: what the rule stored there, and the forms it
-//    had recorded itself. A client that puts an image back is recognised by them, with that image only.
-// A message in a form of `was` is held against that form's media, another changed message against what the rule has there.
-// A rule from before `mediaAt` tells only the order of its media: they are placed by the unchanged messages before the
-// first and after the last changed one, and what lies between is held against the entries that remain.
-export function realignedMedia(messages, rule, changed) {
-  const stored = rule.media || [], differs = new Set(changed), forms = rule.was || [];
-  const digestAt = (i) => rule.prefixDigests.slice(i * 8, i * 8 + 8);
-  const placed = Array.isArray(rule.mediaAt) && rule.mediaAt.length === stored.length;
-  const first = changed[0], last = changed[changed.length - 1];
-  const front = resumeMediaDigests(messages, rule.keepHead, first), back = resumeMediaDigests(messages, last + 1, rule.prefixLen);
-  const end = stored.length - back.length;
-  const was = [...forms];
-  const keep = (at, media) => { if (!was.some((w) => w.at === at && w.digest === digestAt(at))) was.push({ at, digest: digestAt(at), media }); };
-  if (!placed) {
-    if (front.length > end || !mediaCompatible(stored.slice(0, front.length), front, false) || !mediaCompatible(stored.slice(end), back, false)) return null;
-    const between = stored.slice(front.length, end);
-    const mid = fitMedia(between, resumeMediaDigests(messages, first, last + 1));
-    if (!mid) return null;
-    for (const i of changed) keep(i, between);
-    return { media: [...stored.slice(0, front.length), ...mid, ...stored.slice(end)], was };
-  }
-  const held = new Map();
-  stored.forEach((x, k) => { const i = rule.mediaAt[k]; if (!held.has(i)) held.set(i, []); held.get(i).push(x); });
-  const media = [];
-  for (let i = rule.keepHead; i < rule.prefixLen; i++) {
-    const now = resumeMessageMedia(messages[i]), own = held.get(i) || [];
-    let list = own;
-    if (differs.has(i)) {
-      const d = resume2Digest(messages[i]);
-      list = fitMedia(forms.find((w) => w.at === i && w.digest === d)?.media ?? own, now);
-      if (!list) return null;
-      keep(i, own);
-    } else if (!mediaCompatible(own, now, false)) return null;
-    media.push(...list);
-  }
-  return { media, was };
-}
 
 // Hashes in the first resume form (rules with `prefixCanon: RESUME_CANON`, fingerprints in `<rule>.resume`) were taken on
 // one model, with or without the trailing "Tool loaded." texts the request in hand may have the other way. They are
@@ -486,8 +427,7 @@ function viewOf(rule, d) {
   if (!m) views.set(rule, (m = new Map()));
   if (!m.has(d)) {
     const { prefixDigests: _digests, headControls: _controls, ...rest } = rule;
-    const v = { ...rest, keepHead: rule.keepHead + d, prefixLen: rule.prefixLen + d, aligned: d,
-      ...(rule.mediaAt ? { mediaAt: rule.mediaAt.map((i) => i + d) } : {}), ...(rule.was ? { was: rule.was.map((w) => ({ ...w, at: w.at + d })) } : {}) };
+    const v = { ...rest, keepHead: rule.keepHead + d, prefixLen: rule.prefixLen + d, aligned: d };
     Object.defineProperty(v, '_journalBroken', { get: () => rule._journalBroken, set: (x) => { rule._journalBroken = x; }, enumerable: true });
     Object.defineProperty(v, 'alignedFrom', { value: rule });
     m.set(d, v);
