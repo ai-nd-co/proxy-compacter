@@ -9,7 +9,7 @@ import path from 'node:path';
 import { BackgroundFile, appendPrivate, readArchiveFile, writeFileAtomic } from './safefs.mjs';
 import { agedOutNote, agedOutOf, renderAgedSection, renderArchive } from './archive.mjs';
 import { applyGeminiRule, compactAttachmentForRule, GEMINI_PROTOCOL, geminiToCanonical, isAnonymousGeminiSession, legacyGeminiMessages } from './gemini.mjs';
-import { applyRule, canon, changedInPrefix, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isIntactResume2, isToolChange, matchesPrefixDigests, matchRule, mediaCompatible, mediaDigests, mediaOmitConflict, mediaOmitEntries, mediaOmitFingerprint, mediaOmitPrefixHash, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, realignedMedia, resumeMediaPlaces, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking, validMediaOmit } from './substitute.mjs';
+import { applyRule, canon, changedInPrefix, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isIntactResume2, isToolChange, matchesPrefixDigests, matchRule, mediaCompatible, mediaDigests, mediaOmitConflict, mediaOmitEntries, mediaOmitFingerprint, mediaOmitPrefixHash, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking, validMediaOmit } from './substitute.mjs';
 
 // Conversation key: Claude Code's session id plus a hash of the client's first message. Subagents share the
 // parent's session id but start from a different first message, so each conversation gets its own state/rules.
@@ -1293,26 +1293,17 @@ function otherHistory(a, b) {
   if (s.keepHead !== l.keepHead || s.prefixDigests !== l.prefixDigests.slice(0, s.prefixDigests.length)) return true;
   return (s.media || []).some((x, i) => x.startsWith('m:') && l.media?.[i]?.startsWith('m:') && x !== l.media[i]);
 }
-// `prev`, taken by tolerantMatch, as this request holds it (`realignedMedia`); null when it matched as it is.
-function carriedForm(M, prev, c) {
-  if (prev?.prefixCanon !== RESUME2_CANON || prev.keepHead !== c.keepHead || prev.prefixLen > c.cut) return null;
-  const changed = changedInPrefix(M, prev);
-  return changed?.length ? realignedMedia(M, prev, changed) : null;
-}
-// Where the media of a new rule are, and the other forms of messages that changed in place under this stack.
-function mediaPlaces(M, prev, c) {
-  const was = carriedForm(M, prev, c)?.was ?? (prev?.keepHead === c.keepHead && prev.prefixLen <= c.cut ? prev.was : null);
-  return { mediaAt: resumeMediaPlaces(M, c.keepHead, c.cut), ...(was?.length ? { was } : {}) };
-}
-// Whether the rule made after `prev` from this request is for this conversation only (`ownOnly`): `prev` was taken with
-// messages changed in place, so an image it replays may have no entry in the new rule's media list, and the check that
-// keeps an image out of other conversations could not see it. Every later rule of the stack inherits it.
-const ownOnlyAfter = (M, prev) => !!prev && (prev.ownOnly === true || (prev.prefixCanon === RESUME2_CANON && !!changedInPrefix(M, prev)?.length));
+// Whether `prev` was taken by tolerantMatch: this request does not hold its prefix as it was stored.
+const changedUnder = (M, prev) => !!prev && prev.prefixCanon === RESUME2_CANON && typeof prev.prefixDigests === 'string' && !rulePrefixMatches(M, prev, false);
+// Whether the rule made after `prev` from this request is for this conversation only (`ownOnly`): with messages changed
+// in place, an image `prev` replays may have no entry in the new rule's media list, and the check that keeps an image out
+// of other conversations could not see it. Every later rule of the stack inherits it.
+const ownOnlyAfter = (M, prev) => !!prev && (prev.ownOnly === true || changedUnder(M, prev));
 // Media digests of a new rule. The span the previous media-tolerant rule replaced keeps that rule's digests: the
 // request matched them, and an image there that has since become a marker still stands for the original.
 function ruleMedia(M, prev, c, gemini = false) {
-  const own = gemini ? null : carriedForm(M, prev, c);
-  if (own) return [...own.media, ...resumeMediaDigests(M, prev.prefixLen, c.cut)];
+  // taken with messages changed in place: the images as this request holds them now (the rule is `ownOnly`)
+  if (!gemini && changedUnder(M, prev)) return resumeMediaDigests(M, c.keepHead, c.cut);
   // the previous rule matched this request, so an older one was fingerprinted by matchAny when its media were intact
   // (ruleMediaList); otherwise the new rule's digests are this request's own. Verify actual per-slot digest compatibility
   // (not merely length) so an alternative surviving media subset after Gemini eviction never corrupts ordinary `media`.
@@ -1352,14 +1343,11 @@ function rulePrefix(M, prev, c, isGemini = false) {
   return {
     prefixHash: resume2PrefixHash(M, c.cut, c.keepHead),
     prefixCanon: RESUME2_CANON,
-    media: ruleMedia(M, prev, c, isGemini), ...(isGemini ? {} : mediaPlaces(M, prev, c)),
+    media: ruleMedia(M, prev, c, isGemini),
     prefixDigests: prefixDigestsOf(M, c.cut, c.keepHead),
     ...(isGemini ? { mediaOmit: ruleMediaOmit(M, prev, c) } : {}),
   };
 }
-const inSpan = (r, i) => Number.isInteger(i) && i >= r.keepHead && i < r.prefixLen;
-const validPlaces = (r) => Array.isArray(r.mediaAt) && r.mediaAt.length === r.media?.length && r.mediaAt.every((x, k) => inSpan(r, x) && (!k || x >= r.mediaAt[k - 1]));
-const validForms = (r) => Array.isArray(r.was) && r.was.every((w) => w && inSpan(r, w.at) && /^[0-9a-f]{8}$/.test(w.digest) && validMedia(w.media));
 const validMedia = (m) => Array.isArray(m) && m.every((x) => typeof x === 'string' && /^[mx]:[0-9a-f]{16}$/.test(x));
 // The resume fingerprints recorded next to an older rule (see resumeFingerprint): `<rule file>.resume` (first form, read
 // only), `<rule file>.resume2`, and `<rule file>.media-omit` (for existing Gemini rules backfilled on intact match).
@@ -1528,8 +1516,6 @@ export class RuleStore {
           }
           delete r.resume; delete r.resume2;
           if (r.prefixDigests !== undefined && !validDigests(r.prefixDigests, r.prefixLen)) delete r.prefixDigests;   // only misses the tolerant match
-          if (r.mediaAt !== undefined && !validPlaces(r)) delete r.mediaAt;
-          if (r.was !== undefined && !validForms(r)) delete r.was;
           const rule = { ...r, ...(resume ? { resume } : {}), ...(resume2 ? { resume2 } : {}), ...(mediaOmit ? { mediaOmit } : {}), _file: file, _sigs: sigs, _journalBroken: broken };
           if (mediaOmitFromSidecar) setHidden(rule, '_mediaOmitFromSidecar', true);
           setHidden(rule, '_sigFile', sigFile);
@@ -1743,8 +1729,11 @@ export class RuleStore {
   //    makes the client write everything after it anew, answers included, so such a request does not end the span with
   //    the same run of messages, unless every one of them, answers included, came out the same again;
   //  - at most TOLERANT_SHARE of its messages differ (or TOLERANT_MIN in a short one), none in the retained head and no
-  //    system message (those can carry tool state, which the rule replays);
-  //  - every image in the request stands for one the rule held (`realignedMedia`).
+  //    system message (those can carry tool state, which the rule replays).
+  // Images are no evidence here: the client takes old ones out, words
+  // its note as it likes and puts some back, and the model sees none of them, only the summary and the images the rule
+  // replays. Another image pasted in an earlier message would have had other answers after it. (A request that differs in
+  // an image alone, with every text the same, stays a miss, as it was: no client is known to send that.)
   // `base` is the conversation's own rule that matched exactly, if any: the longer rule must carry its stack. `floor`: the
   // length already matched. Two candidates of different histories: none is taken. The rule made after it serves this conversation only (`ownOnly`). Logged once per rule and process.
   tolerantMatch(messages, session, base, floor = 0) {
@@ -1763,7 +1752,7 @@ export class RuleStore {
       const changed = changedInPrefix(messages, r);
       if (!changed?.length || changed.length > Math.max(TOLERANT_MIN, Math.floor(r.prefixLen * TOLERANT_SHARE)) || changed[0] < r.keepHead
         || changed.some((i) => messages[i].role !== 'user' && messages[i].role !== 'assistant')) continue;
-      if (realignedMedia(messages, r, changed)) found.push({ r, changed });
+      found.push({ r, changed });
     }
     if (!found.length) return null;
     const { r: out, changed } = found.reduce((a, b) => (b.r.prefixLen > a.r.prefixLen ? b : a));
