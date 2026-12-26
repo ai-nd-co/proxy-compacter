@@ -100,7 +100,8 @@ test('idle and over the threshold: the request is held, compacted, then forwarde
   assert.equal(up.seen.length, 1, 'nothing reached the upstream while the compaction ran');
   // the same conversation without the 1-hour breakpoint (any main request of the key) waits too
   const sameKey = post(p.port, body({ turns: 21, hour: false }));
-  await sleep(1000);
+  await until(() => p.log.includes('request joins the running compaction'));
+  await sleep(300);
   assert.equal(up.seen.length, 1, 'a same-key request does not bypass the hold');
   fs.writeFileSync(gate, '');
   const r = await pending;

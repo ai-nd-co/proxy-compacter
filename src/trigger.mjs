@@ -2617,6 +2617,7 @@ export class Trigger {
     if (s.idleWake) {
       // a request of the same conversation while its idle-wake compaction runs (a retry after a client timeout, a
       // parallel call): it waits for the same compaction instead of going out uncompacted or starting another
+      this.log(`idle-wake compaction: ${session} request joins the running compaction`);
       const outcome = await s.idleWake.catch(() => 'failed');
       const held = Math.round(performance.now() - t0);
       this.log(`idle-wake compaction: ${session} request waited ${(held / 1000).toFixed(1)} s for the running compaction (${outcome})`);
