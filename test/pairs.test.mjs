@@ -7,6 +7,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { compact, glmFromEnv, summarizerFromEnv } from '../src/compactor.mjs';
 import { recordPair } from '../src/pairs.mjs';
+import { removeAtEnd } from './fixtures/clean-up.mjs';
 
 const msg = (role, content) => ({ role, content });
 const ARCH = { path: '/x/000002-000005.md', turns: 'T2-T4' };
@@ -16,7 +17,7 @@ const span = () => [msg('user', 'opening: you run the support track'), msg('assi
   msg('user', [{ type: 'tool_result', tool_use_id: 'toolu_a', content: `state OPEN ${'log line '.repeat(300)}` }])];
 const NOTES = `Task: watch the login refusals.\n- checked PR #41; state OPEN ${'and the log said so '.repeat(30)}`;
 const GOOD = `${NOTES}\n\n## Open items\n- this agent owes Support a line when the refusals stop\nClosed: none`;
-const tmp = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-pairs-')); t.after(() => fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })); return d; };
+const tmp = (t) => removeAtEnd(t, fs.mkdtempSync(path.join(os.tmpdir(), 'pc-pairs-')));
 function stub(answers, extra = {}) {
   const sent = [];
   return { sent, glm: { baseUrl: 'https://stub.invalid', apiKey: 'k-invented', model: 'm', attempts: 3, retryBaseMs: 1, ...extra, async fetch(url, init) {
