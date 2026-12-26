@@ -100,6 +100,13 @@ call(s), <in> in / <out> out[; usage unknown for <k> call(s)]`. A call whose out
 passes `COMPACT_GLM_OUTPUT_WARN_TOKENS` (default 64000), or that ends at `max_tokens`, also logs
 `WARNING glm-output …` with model, thinking, text and material size.
 
+Pairs for tuning (`COMPACT_PAIRS_DIR`, off by default, layout 3 only): each part's request is saved as it was built
+(`system`, `messages`, `tools`), with every call made for it in `calls` (model, status, usage, the `correction` added to
+that call, the raw `answer`, and whether it was `used`), and `notes`, the sections the compaction went on with (null when
+the part failed). `archive` and `turns` name the archive file and the turns of the whole compaction. One gzipped JSON file
+per part under `<dir>/<date>/`, directories 0700 and files 0600. The write is not waited for, and a failure is one log line
+(`pair not saved (<code>)`). Merges and re-compactions are not saved: their input is notes, not a conversation.
+
 GLM model and fallback (summary, merge and re-compaction alike): `GLM_MODEL` is the primary
 (default `glm-5.4`), `GLM_FALLBACK_MODEL` the model a call is retried on at once when the primary
 is unavailable (default `glm-5.3`; empty, or equal to `GLM_MODEL`, turns the fallback off).

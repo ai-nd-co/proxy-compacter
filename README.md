@@ -166,6 +166,8 @@ What leaves your machine, and where to:
   readable by you only. Put custom locations under directories only you can write. On Windows the files rely on the
   ACLs of your profile directories and of the directories `install` creates; a key file in a custom directory that
   others can read is not checked there. `CAPTURE_DIR` (off by default) writes full request bodies, for debugging only.
+- On disk, only if you set `COMPACT_PAIRS_DIR` (layout 3): the exact text sent to the summariser and its raw answers, one
+  `.json.gz` file per part. They hold conversation text, secrets included, and are never deleted for you.
 - The proxy sends nothing anywhere else and has no telemetry.
 
 ## Development
