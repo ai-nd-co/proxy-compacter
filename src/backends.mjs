@@ -349,7 +349,9 @@ const EFFORT_OK = /^[a-z]{1,12}$/;
 
 async function withScratch(prefix, fn) {
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), `proxy-compacter-${prefix}-`));
-  try { return await fn(dir); } finally { await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {}); }
+  const rm = (opts = {}) => fs.promises.rm(dir, { recursive: true, force: true, ...opts }).then(() => true, () => false);
+  // Windows keeps the directory of a child that is still going (a timeout): removed later, it holds the prompt
+  try { return await fn(dir); } finally { if (!(await rm())) setTimeout(() => rm({ maxRetries: 10, retryDelay: 500 }), KILL_GRACE_MS + 1000).unref(); }
 }
 
 // --- claude-cli --------------------------------------------------------------------------------------------------
