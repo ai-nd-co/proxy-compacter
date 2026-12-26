@@ -576,6 +576,18 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    Which old images and documents Claude Code has replaced with its "media removed" text is state of the running client:
    within one conversation a rule matches with an image where it stored that text, and the other way round, never with
    one image in place of another.
+   A few old messages may differ in ways no form foresees (a client re-encodes an old tool call, or words the note for a
+   removed image another way). They sit inside the span the model sees only as the summary, so the rule still stands for
+   them (`tolerantMatch`): its last 10 messages must be unchanged and at their places, and at most 2 % of its messages
+   (or 3) may differ, none in the retained head and no system message. Going back to an earlier message writes everything
+   after it anew, so such a history ends the span with the same run only if every one of those messages, answers and
+   tool ids included, came out the same again. Old images are not compared here: which of them the client still sends, and
+   what it writes in their place, changes from request to request, and the model sees none of them in that span. Only a
+   conversation's own rules, never the shared `default-` key, never Gemini rules; two histories that both pass are refused as ambiguous. The
+   rule made next, and all later ones, serve this conversation only (`ownOnly`): an image that became ordinary text leaves
+   nothing to tell it from another conversation's. Still a miss: messages added
+   or removed inside the span, a change in its last 10, more than the share, a changed message together with a moved
+   effort message (6), and a rule that has only a `.resume2` sidecar. A build from before `ownOnly` ignores it.
 6. Line up the retained head when only Claude Code's effort message moved: a system message with no content and an
    `output_config`, sent after `messages[0]` only to models that take it. A fallback to another model drops it and every
    later message moves up one; going back brings it back. A rule in the current form (under any key but the shared

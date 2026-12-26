@@ -13,7 +13,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { compact, dropSuperseded, renderStack, validateBlocks, OPEN_HEADING } from '../src/compactor.mjs';
 import { alignedEnv, alignedMatch, applyRule, headControlsOf, resumeMediaDigests, isControlMessage, matchRule, prefixDigestsOf, resume2PrefixHash, RESUME2_CANON, sha, canon } from '../src/substitute.mjs';
-import { CALIBRATION_FILE, RuleStore, Trigger, carriesStack, historyDiff, holdsHistoryOf, ruleIdOf, sessionKey } from '../src/trigger.mjs';
+import { CALIBRATION_FILE, RuleStore, TOLERANT_MIN, TOLERANT_SHARE, TOLERANT_TAIL, Trigger, carriesStack, historyDiff, holdsHistoryOf, ruleIdOf, sessionKey } from '../src/trigger.mjs';
 
 const msg = (role, content) => ({ role, content });
 const NOTES = `Task: fix the test.\n- ran npm test; it passed ${'and passed again '.repeat(50)}\n${OPEN_HEADING}\nClosed: none\n- none`;
@@ -159,6 +159,12 @@ test('live shape: compactions before and after a fallback that dropped the effor
   assert.deepEqual(r4.headControls, [{ at: 1, message: effort() }]);
 });
 
+// One more message than tolerantMatch takes, changed in place between the cuts of `a` and `b`.
+function rewrite(m, a, b) {
+  const n = Math.max(TOLERANT_MIN, Math.floor(b.prefixLen * TOLERANT_SHARE)) + 1;
+  assert.ok(a.prefixLen + n <= b.prefixLen - TOLERANT_TAIL);
+  for (let i = a.prefixLen; i < a.prefixLen + n; i++) m[i] = { ...m[i], content: [{ type: 'text', text: `edited after the first cut ${i}` }] };
+}
 test('a compaction that would drop the applied stack is refused with an ALARM, also after a restart; a rewind compacts', async () => {
   const dir = tmp();
   const p = proxy(dir);
@@ -196,10 +202,8 @@ test('a compaction that would drop the applied stack is refused with an ALARM, a
   // only an older rule of the stack matches: refused too (it would drop the newer blocks)
   const r1 = q.store.rules(q.key).find((r) => r.prefixLen < r2.prefixLen);
   const m5 = conversation(60);
-  // edited between the two cuts, before the newer rule's last messages
-  const at = m5.findIndex((x, i) => i > r1.prefixLen && x.role === 'user');
-  assert.ok(at < r2.prefixLen - 3);
-  m5[at] = msg('user', [{ type: 'text', text: 'edited after the first cut' }]);
+  // more messages than tolerantMatch takes changed between the two cuts, before the newer rule's last messages
+  rewrite(m5, r1, r2);
   assert.equal(q.matched(m5)?.prefixLen, r1.prefixLen);
   q.logs.length = 0;
   assert.equal(await q.compactNow(m5), null);
@@ -248,7 +252,7 @@ test('a compaction does not publish when the stack to carry moved on while it ra
   const r2 = await p.compactNow(conversation(40));
   // the conversation was answered under r1 only so far; a request matching only r1 starts a compaction from it
   const m5 = conversation(60);
-  m5[m5.findIndex((x, i) => i > r1.prefixLen && x.role === 'user')] = msg('user', [{ type: 'text', text: 'edited after the first cut' }]);
+  rewrite(m5, r1, r2);
   assert.equal(p.matched(m5)?.prefixLen, r1.prefixLen);
   let open;
   const gate = new Promise((r) => { open = r; });
@@ -281,7 +285,7 @@ test('answers arriving out of order: the newest answer under the stack sets its 
   assert.equal(p.t.st(p.key).applied, ruleIdOf(r2));
   // a newer request answered under r1 that still holds r2's history keeps r2 and counts as its newest answer
   const m5 = conversation(60);
-  m5[m5.findIndex((x, i) => i > r1.prefixLen && x.role === 'user')] = msg('user', [{ type: 'text', text: 'edited after the first cut' }]);
+  rewrite(m5, r1, r2);
   at(36, m5, r1);
   at(34, m1, r1);                      // sent before that one: late
   assert.equal(p.t.st(p.key).applied, ruleIdOf(r2));
@@ -588,18 +592,60 @@ test('a message changed in place inside the newest rule\'s span: that rule still
   assert.ok(r3, logs.join('\n'));
   assert.ok(!logs.some((l) => l.startsWith('ALARM')), logs.join('\n'));
   assert.ok(carriesStack(r3, r2, (id) => p.store.rules(p.key).find((r) => ruleIdOf(r) === id)));
-  // not taken: a change in the rule's last messages, a change before the older rule's cut, or too many changes
   const edit = (idxs) => m2.map((x, i) => (idxs.includes(i) ? { ...x, content: [{ type: 'text', text: `edited ${i}` }] } : x)).concat([msg('assistant', [{ type: 'text', text: 'm' }]), msg('user', [{ type: 'text', text: 'g' }])]);
-  assert.notEqual(p.matched(edit([r2.prefixLen - 2])), r2, 'in the last messages');
-  const asst = (k) => { const out = []; for (let i = r1.prefixLen; out.length < k; i++) if (m2[i].role === 'assistant') out.push(i); return out; };
-  assert.notEqual(p.matched(edit(asst(4))), r2, 'four changed');
-  assert.equal(p.matched(edit(asst(3))), r2, 'three changed: still taken');
   const user = m2.findIndex((x, i) => i > r1.prefixLen && x.role === 'user');
-  assert.notEqual(p.matched(edit([user])), r2, 'a changed user message is an edit, never tolerated');
-  assert.equal(p.matched(edit([r1.prefixLen - 4]))?.prefixLen ?? 0, 0, 'before the older cut: neither matches');
+  assert.equal(p.matched(edit([user])), r2, 'a user message too: the model sees the summary in its place');
+  assert.equal(p.matched(edit([r1.prefixLen - 4])), r2, 'before the older cut, where no rule matches exactly');
+  const most = Math.max(TOLERANT_MIN, Math.floor(r2.prefixLen * TOLERANT_SHARE));
+  const run = (k) => Array.from({ length: k }, (_, i) => r1.prefixLen + i);
+  assert.equal(p.matched(edit(run(most))), r2, 'the share allowed');
+  // not taken: one more than the share, a change in the rule's last messages, one in the retained head, a message added
+  assert.equal(p.matched(edit(run(most + 1))), r1, 'too many changed');
+  for (const back of [1, 2, TOLERANT_TAIL]) assert.equal(p.matched(edit([r2.prefixLen - back])), r1, 'in the last messages');
+  assert.equal(p.matched(edit([1])), null, 'the retained head');
+  assert.equal(p.matched(edit([user]).map((x, i) => (i === user ? { ...x, role: 'system' } : x))), r1, 'a system message');
+  assert.equal(p.matched([...m2.slice(0, r1.prefixLen + 2), msg('assistant', 'x'), msg('user', 'y'), ...m2.slice(r1.prefixLen + 2)]), r1, 'moved by two');
+  // gone back to an earlier message and edited it: everything after it is new, so the older rule is the right one
+  const rewound = [...m2.slice(0, user), msg('user', [{ type: 'text', text: 'do it another way' }]), ...conversation(90).slice(user + 1).map((x) => (x.role === 'assistant' ? msg('assistant', [{ type: 'text', text: `other ${'w'.repeat(50)}` }]) : x))];
+  assert.equal(p.matched(rewound), r1, 'rewound');
   // never under the shared key of requests without a session id (two conversations can share it)
   const shared = 'default-' + p.key.split('-').at(-1);
   fs.cpSync(path.join(dir, 'store', p.key), path.join(dir, 'store', shared), { recursive: true });
   const st2 = new RuleStore(path.join(dir, 'store'), () => {});
   assert.equal(st2.matchAny(m3, shared)?.rule.prefixLen, r1.prefixLen, 'only the exact match under a default- key');
+});
+
+test('a changed old message after a model fallback: the newest rule is taken, though an older one matches lined up', async () => {
+  const p = proxy(tmp(), []);
+  const m1 = conversation(20);
+  const r1 = await p.compactNow(m1);
+  p.answered(m1);
+  // the fallback model takes no effort message: r1 matches lined up, r2 is made without that message
+  const m2 = fallback(conversation(60));
+  const r2 = await p.compactNow(m2);
+  assert.ok(r2 && carriesStack(r2, r1), p.logs.join('\n'));
+  p.answered(m2);
+  const at = r1.prefixLen + 4;
+  const m3 = [...m2.map((x, i) => (i === at ? { ...x, content: [{ type: 'text', text: 'a note' }] } : x)), ...fallback(conversation(90)).slice(m2.length)];
+  assert.equal(matchRule(m3, p.store.rules(p.key), { align: true })?.alignedFrom, r1, 'the exact match is the older rule');
+  assert.equal(p.matched(m3), r2);
+  p.answered(m3);
+  p.logs.length = 0;
+  const r3 = await p.compactNow(m3);
+  assert.ok(r3 && carriesStack(r3, r2) && !p.logs.some((l) => l.startsWith('ALARM')), p.logs.join('\n'));
+});
+test('another conversation\'s longer rule matches: a compaction still continues from this conversation\'s own changed rule', async () => {
+  const p = proxy(tmp(), []);
+  const m1 = conversation(20);
+  const r1 = await p.compactNow(m1);
+  p.answered(m1);
+  const at = r1.prefixLen - TOLERANT_TAIL - 4;
+  const m2 = conversation(60).map((x, i) => (i === at ? { ...x, content: [{ type: 'text', text: 'a note' }] } : x));
+  const other = '33333333-3333-4444-8555-666666666666' + p.key.slice(36);
+  p.store.publish(other, { ...r1, _file: undefined, prefixLen: r1.prefixLen + 20, prefixHash: resume2PrefixHash(m2, r1.prefixLen + 20, r1.keepHead),
+    media: [], prefixDigests: prefixDigestsOf(m2, r1.prefixLen + 20, r1.keepHead), compactedAt: ['2026-01-01T00:00:00.000Z'], made: { at: '2026-01-01T00:00:00.000Z' } });
+  assert.equal(p.matched(m2)?.prefixLen, r1.prefixLen + 20, 'the other conversation wins');
+  const r2 = await p.compactNow(m2);
+  assert.ok(r2 && carriesStack(r2, r1), p.logs.join('\n'));
+  assert.ok(!p.logs.some((l) => l.startsWith('ALARM')), p.logs.join('\n'));
 });
