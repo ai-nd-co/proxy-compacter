@@ -26,23 +26,25 @@ async function run(section, opts = {}) {
   return { open: open.open, ages: open.ages, notes: items.filter((i) => i.kind === 'work-summary' && i !== open).map((i) => i.text).join('\n'), logs };
 }
 
-test('tidyOpenItem: remarks on carried items are no items; items keep their text without numbers or NEW', () => {
-  for (const t of ['E1/E3: unchanged as stated.', 'E1/E3, E5–E9 and E12: all others stay as stated.', 'E2-E4: unchanged.', 'E4/E7: unchanged except: the load run is still owed.',
-    'E2 (state changed): the disk is back. As of 17:14: not given.', 'E5 remains as stated: nothing new.', 'Carried E-items unchanged unless named above: E3 partly done.',
-    'Carried older items (E1, E3–E9) remain as stated except: E4 delivered.']) assert.deepEqual(tidyOpenItem(t, 20), { about: t }, t);
+test('tidyOpenItem: only a bullet without any news is no item; an item loses at most a bare number group or NEW', () => {
+  for (const t of ['E1/E3: unchanged as stated.', 'E1/E3, E5–E9 and E12: all others stay as stated.', 'E2-E4: unchanged.', 'E5 remains as stated.', 'E3, E4, E6: unchanged, still open as written before.',
+    'E7/E8: unchanged as stated (first batch, 20 pairs).', 'Carried E-items unchanged.', 'Carried older items (E1, E3–E9) remain as stated.', 'E1, E2: unchanged from earlier parts; none touched in this excerpt.'])
+    assert.deepEqual(tidyOpenItem(t, 20), { about: t }, t);
   const owes = 'OWES: agent → Bob: the plan (E9). As of 10:00: not sent.';
-  for (const lead of ['', 'NEW ', 'E3: ', 'E1/E14: ', 'E5 (remaining): ', 'E2 kept open as stated: ']) assert.deepEqual(tidyOpenItem(lead + owes, 20), { item: owes }, lead);
-  // names of its own, numbers no carried item has, and any text without the form stay as written
-  for (const t of ['E12/E13 boards need a fan', 'E4 boards in the hall: order two', 'E3-27: Alice still owes sign-off', 'E21/E22: unchanged', 'E0/E1: unchanged',
-    'NEW laptops for the team: Bob decides', 'Carried luggage: ask the airline']) assert.deepEqual(tidyOpenItem(t, 20), { item: t }, t);
+  for (const lead of ['', 'NEW ', 'E3: ', 'E1/E14: ', 'E1/E2: NEW ']) assert.deepEqual(tidyOpenItem(lead + owes, 20), { item: owes }, lead);
+  // news, words of its own before the form, names of its own, numbers no carried item has: as written
+  for (const t of ['E4/E7: unchanged except: the load run is still owed.', 'E1/E7 (state changed): the folders are on disk (done); cleanup still owed.', 'E10/E12: unchanged (E12 met).',
+    'E5/E6: unchanged, not sent.', 'E5/E6: unchanged since 5 January.', 'E7 still blocked on the vendor until 5 January: GATE: the release needs the smoke test. As of 10:00: not run.', `E3 (Bob is on leave until Monday): ${owes}`,
+    'Carried E-items unchanged unless named above: E3 partly done.', 'E12/E13 boards need a fan', 'E4 boards in the hall: order two', 'E3-27: Alice still owes sign-off', 'E3–27: Alice still owes sign-off',
+    'E21/E22: unchanged', 'E0/E1: unchanged', 'NEW laptops for the team: Bob decides', 'WAITS: Dave → the plan. As of 10:00: unchanged.', 'still open']) assert.deepEqual(tidyOpenItem(t, 20), { item: t }, t);
   assert.deepEqual(tidyOpenItem('E1/E2: unchanged', 0), { item: 'E1/E2: unchanged' }, 'no carried list, no such numbers');
 });
 
 test('a list with such lines: the carried items stay, the real one is added, the remarks go to the notes', async () => {
-  const { open, notes, logs } = await run(`Closed: E4\n- E1/E2: unchanged as stated.\n- NEW ${NEW}\n- E3 (remaining): GATE: the release needs one more smoke test. As of 10:05: not run.`);
+  const { open, notes, logs } = await run(`Closed: E4\n- E1/E2: unchanged as stated.\n- NEW ${NEW}\n- E2/E3: GATE: the release needs one more smoke test. As of 10:05: not run.`);
   assert.deepEqual(open, [...PREV.slice(0, 3), NEW, 'GATE: the release needs one more smoke test. As of 10:05: not run.']);
   assert.ok(notes.includes(`${ABOUT_CARRIED}\n- E1/E2: unchanged as stated.`));
-  assert.ok(logs.some((l) => /1 line\(s\) only remark on carried items/.test(l)));
+  assert.ok(logs.some((l) => /1 line\(s\) only say that carried items are unchanged/.test(l)));
 });
 
 test('one an earlier compaction stored as an item leaves the list too; the ages of the others go on as before', async () => {
@@ -55,5 +57,20 @@ test('one an earlier compaction stored as an item leaves the list too; the ages 
 test('without such lines nothing changes', async () => {
   const { open, notes, logs } = await run(`Closed: E1\n- E2: OWES: agent → Erin: the export file. As of 10:00: half sent.\n- ${NEW}`);
   assert.deepEqual(open, ['OWES: agent → Erin: the export file. As of 10:00: half sent.', PREV[2], PREV[3], NEW]);
-  assert.ok(!notes.includes(ABOUT_CARRIED) && !logs.some((l) => /only remark/.test(l)));
+  assert.ok(!notes.includes(ABOUT_CARRIED) && !logs.some((l) => /are unchanged; moved/.test(l)));
+});
+
+test('"E n: unchanged" is no update: the item keeps its text and age, also when the Closed line names it', async () => {
+  const { open, ages, notes } = await run(`Closed: E1, E4\n- E1: unchanged as stated.\n- E2: unchanged (the job log was not read).\n- ${NEW}`, { openAges: [1, 0, 0, 0], openMaxAge: 3 });
+  assert.deepEqual(open, [...PREV.slice(0, 3), NEW]);
+  assert.deepEqual(ages, [2, 1, 1, 0]);
+  assert.ok(notes.includes('- E2: unchanged (the job log was not read).') && !notes.includes('- E1: unchanged'));
+});
+
+test('a remark with news stays in the list; a malformed section loses nothing', async () => {
+  const news = 'E1/E2 (state changed): the folders are on disk; cleanup still owed.';
+  assert.deepEqual((await run(`Closed: none\n- ${news}`)).open, [...PREV, news]);
+  const bad = await run(`Closed: E1 maybe\n- E1/E2: unchanged.\n- NEW ${NEW}`);
+  assert.deepEqual(bad.open, [...PREV, NEW]);
+  assert.ok(bad.notes.includes('- E1/E2: unchanged.'));
 });

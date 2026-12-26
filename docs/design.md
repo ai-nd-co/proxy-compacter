@@ -503,9 +503,10 @@ its text at the block's end (a rollback renders it the same, as one more work su
   `COMPACT_OPEN_MAX_AGE=0` and let each conversation compact once. That rewrites only each conversation's newest rule:
   an older stored rule with the note (one a fork could still match) stays unreadable as a list to the older proxy.
 
-The summariser sometimes writes a bullet that only remarks on carried items by number ("E1/E3: unchanged as stated").
-Such a bullet is no open item: it goes to the notes, so it takes no place among the 40 shown (`tidyOpenItem`). A leading
-number or "NEW" before one of the four forms is cut off, the item stays.
+The summariser sometimes writes a bullet that only says carried items are unchanged ("E1/E3: unchanged as stated"). It
+is no open item and goes to the notes, so it takes no place among the 40 shown (`tidyOpenItem`); written as an update
+("E3: unchanged"), it leaves E3 as it was. A remark with any news stays an item. A bare number group or "NEW" before one
+of the four forms is cut off.
 
 Three invariants hold whatever GLM answers (each has a property-style test in `test/open-items.test.mjs` sweeping the
 reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, unproven acts, HTTP 400 on retry):
@@ -515,6 +516,7 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
 2. A carried or validated item goes only when a reply explicitly closes it (`Closed: E1`) or updates it (`- E1: …`);
    never by omission, `- none` or a short reply. A malformed section closes and updates nothing. A new item an earlier
    answer validated is carried even if the returned list leaves it out (a new item has no label to close it by).
+   One exception: a bullet that only says carried items are unchanged is no item and goes to the notes (above).
 3. The identifier and attribution checks never change the list, for concise and full replies alike: a misspelled name
    or an act the agent's own write commands do not show is carried as GLM wrote it, and only logged.
 
