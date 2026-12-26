@@ -8,12 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { spareFloors, spareOrder, readSpare, spareOrderFromEnv } from '../src/spare.mjs';
 import { chainOf, compactWithEnv, resetGlmFallback, summarizerForCompaction, summarizerFromEnv } from '../src/compactor.mjs';
 import { resetHelpCache } from '../src/backends.mjs';
+import { removeAtEnd } from './fixtures/clean-up.mjs';
 
 const NOW = 1_800_000_000, DAY = 86400, CHAIN = ['glm-x', 'claude-cli:s', 'codex-cli'];
 const plan = (m) => (m.startsWith('glm') ? 'glm' : m.split(':')[0]);
 const at = (left, days) => ({ left, reset: NOW + days * DAY });
 const order = (figures, opts = {}) => spareOrder(CHAIN, plan, figures, { now: NOW, ...opts });
-const tmp = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-spare-')); t.after(() => fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })); return d; };
+const tmp = (t) => removeAtEnd(t, fs.mkdtempSync(path.join(os.tmpdir(), 'pc-spare-')));
 const write = (dir, plans, when = Date.now() / 1000) => { const f = path.join(dir, 'spare.json'); fs.writeFileSync(f, JSON.stringify({ at: when, plans })); return f; };
 
 test('spare: the provider used slowest against its week goes first, not the one with most left', () => {

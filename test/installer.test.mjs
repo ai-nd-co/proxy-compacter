@@ -12,10 +12,11 @@ import { fileURLToPath } from 'node:url';
 import { main, envLine, defaultShell, inPackageCache } from '../src/cli.mjs';
 import { appDirs, effectiveEnv, BUILTIN_COMPACTOR, mergeSettings, healthProof, keyFilesOf, readClientKey } from '../src/config.mjs';
 import { renderUnit, renderPlist, renderTaskXml, renderLauncher, systemdQuote, winQuote, utf16, launchdLabel, MARKER } from '../src/service.mjs';
+import { removeAtEnd, stopAtEnd } from './fixtures/clean-up.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const NODE = '/opt/node/bin/node', CLI = '/opt/pc/bin/proxy-compacter.mjs';
-const tmp = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-inst-')); t.after(() => fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })); return d; };
+const tmp = (t) => removeAtEnd(t, fs.mkdtempSync(path.join(os.tmpdir(), 'pc-inst-')));
 const freePort = () => new Promise((r) => { const s = http.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
 const mode = (f) => fs.statSync(f).mode & 0o777;
 // Windows has no POSIX modes (the installer sets a user-only ACL there, checked through the mocked icacls)
@@ -517,7 +518,7 @@ async function runProxy(t, args, env) {
   const p = { proc, log: '' };
   proc.stdout.on('data', (c) => (p.log += c)); proc.stderr.on('data', (c) => (p.log += c));
   p.exited = new Promise((r) => proc.on('close', (code) => { p.code = code; r(); }));
-  t.after(() => { if (p.code === undefined) proc.kill('SIGKILL'); });
+  stopAtEnd(t, p);
   return p;
 }
 const until = async (cond, ms = 10000) => { const end = Date.now() + ms; while (!(await cond())) { if (Date.now() > end) throw new Error('timed out'); await new Promise((r) => setTimeout(r, 50)); } };
@@ -1066,13 +1067,12 @@ test('uninstall --purge waits for a proxy that is draining (listener closed, pro
 
 test('uninstall --purge refuses while a draining proxy outlives the wait; nothing is deleted', async (t) => {
   const home = tmp(t);
-  const { p, ctx, configFile, dataDir, open } = await drainingProxy(t, home, 2500);
+  const { ctx, configFile, dataDir, open } = await drainingProxy(t, home, 2500);
   ctx.stopWaitMs = 300;
   assert.equal(await main(['uninstall', '--purge'], ctx), 1);
   assert.match(outText(ctx), /a proxy of this config still runs .* could not be stopped; stop it, then purge/);
   assert.ok(fs.existsSync(configFile) && fs.existsSync(path.join(dataDir, 'store')));
   await open;
-  await p.exited;   // Windows cannot delete the folder while the proxy still has its files open
 });
 
 test('start/restart/status: another config\'s proxy on this port is a conflict naming it, never "already running"', { skip: posixFlow }, async (t) => {

@@ -14,11 +14,12 @@ import { fileURLToPath } from 'node:url';
 import { captureReads, capturePinned, expandPinned, insideRoots, pinnedPaths, readRootsOf, roleByHubName } from '../src/trigger.mjs';
 import { glmBaseUrl, readArchiveFile, ownerDigestConsented } from '../src/compactor.mjs';
 import { appendPrivate, checkTrustedFile, ensurePrivate, writeFileAtomic } from '../src/safefs.mjs';
+import { remove, removeAtEnd, stopAtEnd } from './fixtures/clean-up.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const posix = process.platform === 'win32' && 'POSIX modes and links';
 const linux = process.platform !== 'linux' && 're-reads and pins are Linux only';
-const tmp = (t) => { const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-hard-'))); t.after(() => fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })); return d; };
+const tmp = (t) => removeAtEnd(t, fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-hard-'))));
 const freePort = () => new Promise((r) => { const s = http.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
 const req = (port, p, { method = 'GET', headers = {}, body, setHost = true } = {}) => new Promise((resolve) => {
   const r = http.request({ host: '127.0.0.1', port, path: p, method, headers, setHost }, (res) => {
@@ -44,7 +45,7 @@ async function proxy(t, env = () => ({}), { upstream = (q, s, body) => { s.write
   const p = { proc, port, dir: d, log: '', seen };
   proc.stderr.on('data', (c) => (p.log += c));
   p.exited = new Promise((r) => proc.on('exit', (code) => { p.code = code; r(code); }));
-  t.after(() => { if (p.code === undefined) proc.kill('SIGKILL'); });
+  stopAtEnd(t, p);
   await Promise.race([until(() => p.log.includes('proxy on')), p.exited]);
   return p;
 }
@@ -163,7 +164,7 @@ test('start-up refusals: cleartext remote upstream or GLM endpoint, a required k
   const store = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-hard-gs-'));
   try {
     await refused({ STORE_DIR: store, COMPACTOR: path.join(here, '..', 'src', 'compactor.mjs'), GLM_BASE_URL: 'http://glm.example.com/api' }, /GLM_BASE_URL must be https:\/\//);
-  } finally { fs.rmSync(store, { recursive: true, force: true }); }
+  } finally { remove(store); }
   assert.throws(() => glmBaseUrl('http://10.1.2.3/x'), /must be https/);
   assert.equal(glmBaseUrl('http://127.0.0.1:9/x'), 'http://127.0.0.1:9/x', 'loopback http is allowed (tests, a local relay)');
   assert.equal(glmBaseUrl(''), 'https://api.z.ai/api/anthropic');
