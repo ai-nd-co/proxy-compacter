@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { RuleStore, Trigger, ruleIdOf } from '../src/trigger.mjs';
-import { applyRule, matchRule, mediaDigests, mediaPrefixHash, matchesPrefixDigests, messageDigest, prefixHash, PREFIX_CANON, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, resumeMediaDigests, resumePrefixHash, ruleId, thinkingKey } from '../src/substitute.mjs';
+import { applyRule, matchRule, mediaDigests, mediaPrefixHash, matchesPrefixDigests, messageDigest, prefixDigestsOf, prefixHash, PREFIX_CANON, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, resumeMediaDigests, resumePrefixHash, ruleId, thinkingKey } from '../src/substitute.mjs';
 
 // The markers Claude Code writes, verbatim (2026-11 transcripts): the media request limit, and an image the API rejected.
 const MARK = '[media removed: request limit. You have already seen this, and what you concluded from it still stands. It made room for newer images and documents. Re-reading pushes out others and re-sends everything, so don\'t re-read them all.]';
@@ -310,4 +310,74 @@ test('a marker is matched by the other marker text and by an image, never under 
   store.publish('default-0123456789', newRule(rejected, 10));
   assert.equal(store.matchAny(rejected, 'default-0123456789')?.rule.prefixLen, 10);
   assert.equal(store.matchAny(M, 'default-0123456789'), null);
+});
+
+// Live 2026-12-26: an image in a message sent while the agent was working went out next to its text; when Claude Code
+// removed it, its note came wrapped, which is ordinary text here. One old message of thousands differed, the newest rule
+// stopped matching, and the request went out over the context limit.
+const WRAPPED = `<system-reminder>\n${MARK}\n</system-reminder>`;
+const queued = (data) => ({ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'q', content: 'ok' }, { type: 'text', text: 'see this' }, img(data)] });
+const wrapAt = (m, i) => m.map((x, k) => (k === i ? { ...x, content: x.content.map((b) => (b.type === 'image' ? { type: 'text', text: WRAPPED } : b)) } : x));
+const markAt = (m, i) => m.map((x, k) => (k === i ? { ...x, content: x.content.map((b) => (b.type === 'tool_result' && Array.isArray(b.content) ? { ...b, content: [{ type: 'text', text: MARK }] } : b)) } : x));
+function changedStore() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-media-'));
+  const logs = [];
+  const store = new RuleStore(dir, (l) => logs.push(l));
+  const rule = (M, cut, prev = null) => ({ keepHead: 1, prefixLen: cut, prefixCanon: RESUME2_CANON, prefixHash: resume2PrefixHash(M, cut, 1), media: resumeMediaDigests(M, 1, cut),
+    prefixDigests: prefixDigestsOf(M, cut, 1), summary: 'S', attachments: [], compactedAt: [...(prev?.compactedAt || []), `2026-01-0${(prev?.compactedAt?.length || 0) + 1}T00:00:00.000Z`] });
+  return { dir, logs, store, rule };
+}
+test('an old image that became a wrapped note: the newest rule still matches in a conversation with images', () => {
+  const { logs, store, rule } = changedStore();
+  const M = conv(12);
+  M[7] = queued('SEVEN');
+  const only = store.publish('abc-1', rule(M, 20));
+  const W = wrapAt(M, 7);
+  assert.equal(matchRule(W, [only]), null, 'negative control: not an exact match');
+  assert.equal(store.matchAny(W, 'abc-1')?.rule, only, 'with no older rule either');
+  assert.ok(logs.some((l) => /1 message\(s\) changed in place .*\(7\); no rule of this conversation matched exactly/.test(l)), logs.join('\n'));
+  // the images around it became notes too, before and after
+  assert.equal(store.matchAny(markAt(markAt(W, 3), 11), 'abc-1')?.rule, only);
+  // another image before or after the changed message, or between two changed ones: another history
+  for (const i of [3, 11]) { const X = structuredClone(W); X[i].content[0].content[0] = img('OTHER'); assert.equal(store.matchAny(X, 'abc-1'), null, `image at ${i}`); }
+  const two = (d) => { const X = structuredClone(W); X[9].content[0].content[0] = d; X[11] = { role: 'user', content: 'edited' }; return X; };
+  assert.equal(store.matchAny(two(img('OTHER')), 'abc-1'), null);
+  assert.equal(store.matchAny(two(M[9].content[0].content[0]), 'abc-1')?.rule, only);
+  // never for another conversation, nor under the shared key
+  assert.equal(store.matchAny(W, 'abc-2'), null);
+  store.publish('default-1', rule(M, 20));
+  assert.equal(store.matchAny(W, 'default-1'), null);
+});
+test('two histories that differ only in the image that is gone: none is taken', () => {
+  const { logs, store, rule } = changedStore();
+  const A = conv(12), B = structuredClone(A);
+  A[7] = queued('A'); B[7] = queued('B');
+  store.publish('abc-1', rule(A, 20)); store.publish('abc-1', rule(B, 20));
+  assert.equal(store.matchAny(wrapAt(A, 7), 'abc-1'), null);
+  assert.ok(logs.some((l) => /ambiguous/.test(l)));
+});
+test('the next compaction after such a change: its rule matches the request it was made from, and only this conversation\'s', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-media-'));
+  const logs = [];
+  const store = new RuleStore(dir, (l) => logs.push(l));
+  let n = 0;
+  const t = new Trigger({ store, trigger: 1000, fraction: 0.5, log: (l) => logs.push(l), compact: async () => ({ summary: `S${++n}` }) });
+  const b = (messages) => ({ metadata: { user_id: JSON.stringify({ session_id: 'abc-1' }) }, tools: [{ name: 'Read' }], messages });
+  const M = conv(24); M[5] = queued('FIVE'); M[9] = queued('NINE');
+  const r1 = await t.run('abc-1', b(M), 5000, true);
+  assert.ok(r1.prefixLen > 14);
+  // two queued images gone, and between them and before them images of tool results became plain notes
+  const W = markAt(markAt(wrapAt(wrapAt(M, 5), 9), 7), 3);
+  assert.equal(store.matchAny(W, 'abc-1')?.rule, r1);
+  const longer = [...W, ...conv(40).slice(W.length)];
+  const r2 = await t.run('abc-1', b(longer), 5000, true);
+  assert.ok(r2.prefixLen > r1.prefixLen, logs.join('\n'));
+  assert.equal(matchRule(longer, [r2]), r2, 'exactly, not through the net');
+  assert.equal(r2.media[0], resumeMediaDigests(M, 1, 4).at(0), 'the first image keeps its identity');
+  assert.ok(!logs.some((l) => l.startsWith('ALARM')), logs.join('\n'));
+  // the plain note between them stands for the image again, or stays a note; another conversation never matches it
+  const back = longer.map((x, i) => (i === 7 ? M[7] : x));
+  assert.equal(store.matchAny(back, 'abc-1')?.rule, r2);
+  assert.equal(matchRule(longer, [r2], { exactMedia: true }), null);
+  assert.equal(new RuleStore(dir, () => {}).matchAny(longer, 'abc-1')?.rule.prefixLen, r2.prefixLen, 'after a restart');
 });
