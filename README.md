@@ -83,7 +83,7 @@ proxy-compacter run [--config FILE] [--port P] [--backend B] [--model M] [--log-
 |---|---|---|
 | `claude-cli` (default) | your own `claude` login | runs `claude -p` with no tools, no MCP servers, no settings files and no saved session; default model `sonnet` |
 | `codex-cli` | your own `codex` login | runs `codex exec` with its command tools turned off, a read-only sandbox, your config ignored and no saved session; never chosen by default |
-| `agy-cli` | your own Antigravity login | runs `agy --print` under an agent with no tools; Antigravity saves every run, so the proxy removes what it saved; not offered by `install`: set `COMPACT_BACKEND` or `COMPACT_BACKEND_FALLBACK` |
+| `agy-cli` | your own Antigravity login | runs `agy --print` under an agent with no tools; Antigravity saves every run, so the proxy removes what it saved (best effort); not offered by `install`: set `COMPACT_BACKEND` or `COMPACT_BACKEND_FALLBACK` |
 | `glm` | a GLM API key (Z.ai) | asked for at install, stored next to the config, readable by you only |
 
 Choose one with `--backend` and its model with `--model`, for example
@@ -92,8 +92,8 @@ Choose one with `--backend` and its model with `--model`, for example
 A CLI backend runs in an empty temporary directory with a minimal environment: what the CLI needs to start and find
 its own login (`PATH`, `HOME`, the locale, the temp directory, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, proxy and
 certificate settings, and on Windows the system variables), never the proxy's other variables. If your CLI signs in
-with a variable, name it in `COMPACT_BACKEND_ENV` (comma separated, `PREFIX_*` for a prefix), for example
-`OPENAI_API_KEY`. A CLI version that lacks the flags this isolation needs is refused with a message to update it.
+with a variable, name it in `COMPACT_BACKEND_ENV` (comma separated, `PREFIX_*` for a prefix; every CLI in the chain
+gets it), for example `OPENAI_API_KEY`. A CLI version that lacks the flags this isolation needs is refused with a message to update it.
 `COMPACT_CODEX_USER_CONFIG=1` loads your Codex configuration (for a custom provider); its MCP servers and tools are then
 available to the summariser, outside the guarantees above.
 
