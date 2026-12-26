@@ -29,7 +29,7 @@ export function writeFileAtomic(file, data, { mode = 0o600 } = {}) {
 
 // The same as writeFileAtomic without blocking the process: a rename over an existing file can take seconds on a busy
 // disk, and every request of every conversation would wait for it.
-async function writeFileAtomicAsync(file, data, { mode = 0o600 } = {}) {
+export async function writeFileAtomicAsync(file, data, { mode = 0o600 } = {}) {
   const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${crypto.randomBytes(6).toString('hex')}.tmp`);
   let fh = null;
   try {
