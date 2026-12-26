@@ -826,3 +826,18 @@ test('codex: a workspace out of credits or at its spend cap is out of usage, for
     await assert.rejects(b.complete({ system: 's', messages: [{ role: 'user', content: 'x' }], timeoutMs: 20000 }), (e) => e.code === 'CLI_QUOTA');
   }
 });
+
+test('a chain in another order for the next compaction: the model that is last now is asked, though it was busy when it was first', async () => {
+  const big = memBackend('claude-cli', (n) => { if (n === 1) throw backendError('CLI_EXIT', 'claude-cli exited with code 1'); return {}; }, { contextTokens: 100000, model: 'big' });
+  const small = memBackend('codex-cli', () => ({}), { contextTokens: 84000 });
+  const glm = (a, b) => ({ model: a.b.label, fallbackModel: b.b.label, backends: { [big.b.label]: big.b, [small.b.label]: small.b }, attempts: 1, retryBaseMs: 1 });
+  const run = async (msgs, g) => { const logs = []; const r = await compact({ messages: msgs, keepHead: 2, cut: msgs.length, glm: g, layout: 3, archive: ARCH, log: (x) => logs.push(x) }); return { r, logs }; };
+  assert.deepEqual((await run(span3(2, 300), glm(big, small))).r.stats.models, [small.b.label], 'the big one is busy');
+  // one round that only the big one holds, and that cannot be split
+  const ids = upTo(6).map((i) => `toolu_${i}`);
+  const one = [...span3(0, 0), { role: 'assistant', content: [{ type: 'text', text: 'checking PR #41, round 0' }, ...ids.map((id) => ({ type: 'tool_use', id, name: 'Bash', input: { command: `cat /srv/app/${id}.log` } }))] },
+    { role: 'user', content: ids.map((id) => ({ type: 'tool_result', tool_use_id: id, content: `log ${'line of the log '.repeat(400)}` })) }];
+  const { r, logs } = await run(one, glm(small, big));
+  assert.deepEqual(r.stats.models, [big.b.label], logs.join('\n'));
+  assert.ok(!logs.some((x) => /sent whole|not called for it/.test(x)), logs.join('\n'));
+});
