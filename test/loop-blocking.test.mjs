@@ -112,7 +112,6 @@ test('what changed while a state file was being written stays marked as unsaved,
   await Promise.resolve();
   t.saveCalibration('k', { scale: 4, applied: 'c'.repeat(64) });
   await t.settled();
-  if (t.calibDirty) t.flush();
   assert.equal(scaleOf('k'), 4);
   assert.equal(t.calibDirty, false);
   assert.equal(t.calibFailed, false);
