@@ -657,7 +657,7 @@ async function removeAgyRun(id, { bin, env, platform }) {
   if (!id) return;
   let done = false;
   try {
-    const r = await runChild({ ...resolveCommand(bin, ['conversations', 'clean', '--yes', id], { env, platform }), cwd: os.tmpdir(), env, timeoutMs: 15000, platform });
+    const r = await runChild({ ...resolveCommand(bin, ['conversations', 'clean', '--yes', id], { env, platform }), cwd: os.tmpdir(), env, timeoutMs: 60000, platform });
     const home = (platform === 'win32' ? env.USERPROFILE : env.HOME) || os.homedir();
     await fs.promises.rm(path.join(home, '.gemini', 'antigravity-cli', 'brain', id), { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
     done = r.code === 0;
