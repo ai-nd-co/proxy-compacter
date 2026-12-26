@@ -1,4 +1,4 @@
-// What every request does must not hold up the others: one hashing pass per request, state files written in the background.
+// What every request does must not hold up the others: a bounded number of hashing passes per request, state files written in the background.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { canon, mediaCanon, mediaPrefixHash, prefixHash, resume2Canon, resume2PrefixHash, resumeCanon, resumePrefixHash } from '../src/substitute.mjs';
 import { BackgroundFile } from '../src/safefs.mjs';
+import { CALIBRATION_FILE, RuleStore, Trigger } from '../src/trigger.mjs';
 
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'pc-loop-'));
@@ -80,4 +81,39 @@ test('a state file that cannot be written is reported, leaves nothing behind, an
   f.write('b'); await f.settled();
   assert.equal(done[1], null);
   assert.equal(fs.readFileSync(file, 'utf8'), 'b');
+});
+
+test('a reporter that throws does not end the writing, and each report names the version it is about', async () => {
+  const file = path.join(tmp(), 'state.json'), seen = [];
+  const f = new BackgroundFile(file, (e, version) => { seen.push(version); throw new Error('reporter'); });
+  f.write('a', 1); f.write('b', 2); await f.settled();
+  f.write('c', 3); await f.settled();
+  assert.equal(seen.at(-1), 3);
+  assert.ok(seen.includes(2), 'the newest queued version was written');
+  assert.equal(fs.readFileSync(file, 'utf8'), 'c');
+});
+
+test('what changed while a state file was being written stays marked as unsaved, and only that', async () => {
+  const dir = tmp();
+  const t = new Trigger({ store: new RuleStore(dir), idleMinTokens: 1000, log: () => {} });
+  const file = path.join(dir, CALIBRATION_FILE), scaleOf = (k) => JSON.parse(fs.readFileSync(file, 'utf8'))[k].scale;
+  t.saveCalibration('k', { scale: 1, applied: 'a'.repeat(64) });          // written
+  t.saveCalibration('k', { scale: 2, applied: 'a'.repeat(64) });          // within the minute: held back
+  await t.settled();
+  assert.equal(scaleOf('k'), 1);
+  assert.equal(t.calibDirty, true);
+  t.flush();
+  assert.equal(scaleOf('k'), 2);
+  assert.equal(t.calibDirty, false);
+  // a first write that fails and a queued one that lands: nothing is left to write
+  fs.rmSync(file); fs.mkdirSync(file);
+  t.log = () => fs.rmSync(file, { recursive: true, force: true });
+  t.saveCalibration('k', { scale: 3, applied: 'b'.repeat(64) });
+  await Promise.resolve();
+  t.saveCalibration('k', { scale: 4, applied: 'c'.repeat(64) });
+  await t.settled();
+  if (t.calibDirty) t.flush();
+  assert.equal(scaleOf('k'), 4);
+  assert.equal(t.calibDirty, false);
+  assert.equal(t.calibFailed, false);
 });

@@ -14,6 +14,8 @@ import { sessionKey } from '../src/trigger.mjs';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const listen = (srv) => new Promise((r) => srv.listen(0, '127.0.0.1', () => r(srv.address().port)));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// the state files are written in the background: there before the process is stopped (a hard kill on Windows) or read
+const stateWritten = (store) => until(() => ['idle-seen.json', 'calibration.json'].every((f) => fs.existsSync(path.join(store, f))));
 async function until(cond, ms = 15000) { const end = Date.now() + ms; while (!cond()) { if (Date.now() > end) throw new Error('timed out waiting'); await sleep(25); } }
 
 // A main-thread request; `hour`: its cache breakpoint asks for the 1-hour TTL (Claude Code's main threads do, its
@@ -199,6 +201,7 @@ test('restart: a persisted last-seen time keeps idle detection; with no record t
   const env = { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TEST_DELAY_MS: '10', COMPACT_TEST_MARK: mark };
   const a = await proxy(t, up.port, store, env);
   await post(a.port, body({ turns: 20 }));
+  await stateWritten(store);
   const seenFile = path.join(store, 'idle-seen.json');
   const rec = JSON.parse(fs.readFileSync(seenFile, 'utf8'));
   assert.equal(Object.keys(rec).length, 1);
@@ -288,6 +291,7 @@ test('restart between requests: the wake is sized by the persisted real context 
     const env = { COMPACT_IDLE_MIN_TOKENS: '20000', COMPACT_TEST_DELAY_MS: '10', COMPACT_TEST_MARK: mark };
     const a = await proxy(t, up.port, store, env);
     await post(a.port, body({ turns: 20 }));
+    await stateWritten(store);
     a.proc.kill('SIGTERM'); await a.exited;
     if (dropCalibration) fs.rmSync(path.join(store, 'calibration.json'));
     const b = await proxy(t, up.port, store, env);
@@ -316,7 +320,8 @@ test('a graceful stop writes the last send and real context held back by the thr
     const up = await upstream(t, mark, (n) => (n === 1 ? 5000 : 7000), (n) => (n === 2 ? gate : 0));
     const a = await proxy(t, up.port, store, { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TRIGGER: '6000', COMPACT_TEST_DELAY_MS: '10', COMPACT_TEST_MARK: mark });
     await post(a.port, body({ turns: 20 }));
-    await sleep(300);
+    await sleep(300);                                                    // the two sends apart in time
+    await stateWritten(store);
     const second = post(a.port, body({ turns: 21 }));                    // within the minute: kept in memory
     await until(() => up.seen.length === 2);
     a.proc.kill(signal);
@@ -359,4 +364,21 @@ test('the launcher\'s agent header, through the real proxy: the main conversatio
     assert.equal(p.log.includes(`[compact] ${key}: role file by agent header: greenleaf-release -> ${role}`), b === main);
     assert.equal(p.log.includes(`[compact] ${key}: WARNING no role file found`), b === sub);
   }
+});
+
+test('a stop while a state file is still being written on a slow disk: the newest versions are on disk, no older one lands later', posix, async (t) => {
+  const dir = tmp(), mark = path.join(dir, 'mark'), store = path.join(dir, 'store');
+  const up = await upstream(t, mark, (n) => (n === 1 ? 5000 : 7000));
+  const slow = new URL('./fixtures/slow-rename.mjs', import.meta.url).href;
+  const a = await proxy(t, up.port, store, { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TEST_DELAY_MS: '10', COMPACT_TEST_MARK: mark,
+    NODE_OPTIONS: `--import ${slow}`, TEST_RENAME_DELAY_MS: '3000' });
+  await post(a.port, body({ turns: 20 }));
+  await post(a.port, body({ turns: 21 }));                               // within the minute: kept in memory
+  assert.ok(!fs.existsSync(path.join(store, 'idle-seen.json')) && !fs.existsSync(path.join(store, 'calibration.json')), 'both answers came before any file');
+  a.proc.kill('SIGTERM'); await a.exited;
+  assert.match(a.log, /stopped: /);
+  const read = (f) => Object.values(JSON.parse(fs.readFileSync(path.join(store, f), 'utf8')))[0];
+  assert.equal(read('calibration.json').usage.total, 7000);
+  assert.ok(read('idle-seen.json') >= up.seen[1].at - 150, 'the last send');
+  assert.deepEqual(fs.readdirSync(store).filter((f) => f.endsWith('.tmp')), [], 'no temporary file left');
 });

@@ -384,11 +384,14 @@ function settle() {
 function exit(why) {
   if (exiting) return;
   exiting = true;
-  // a state file still being written in the background goes first (at most 2 s), so it cannot land over the last one
+  settleThenFinish(why);
+}
+
+// A state file still being written in the background ends first, so it cannot land over the last version written below.
+// Not bounded here, as that last write is not: the service manager's stop timeout is the limit on a disk that hangs.
+function settleThenFinish(why) {
   const writing = trigger?.settled();
-  if (!writing) { finish(why); return; }
-  let timer;
-  Promise.race([writing, new Promise((r) => { timer = setTimeout(r, 2000); })]).then(() => { clearTimeout(timer); finish(why); });
+  if (writing) writing.then(() => settleThenFinish(why)); else finish(why);
 }
 
 function finish(why) {
