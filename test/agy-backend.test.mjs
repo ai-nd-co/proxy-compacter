@@ -92,7 +92,9 @@ test('agy-cli: a version without one of the flags the isolation needs gets nothi
 test('agy-cli: a used-up allowance, stated in the log of the call or on stderr, is CLI_QUOTA with its reset time', async () => {
   const t0 = Date.now(), ms = ((69 * 60 + 8) * 60 + 59) * 1000;
   await assert.rejects(call({ FAKE_AGY_MODE: 'quota' }), (e) => e.code === 'CLI_QUOTA' && !e.scope && Math.abs(e.resetAt - t0 - ms) < 15000 && !/SECRET/.test(e.message));
+  await gone();
   await assert.rejects(call({ FAKE_AGY_MODE: 'quota-stderr' }), (e) => e.code === 'CLI_QUOTA' && !/SECRET/.test(e.message));
+  await gone();   // the fake has one id: the next run must not meet the removal of the last
   // an answer about quotas is an answer
   assert.match((await call({ FAKE_TEXT: 'Individual quota reached was the error they fixed.' })).text, /they fixed/);
   assert.equal(quotaResetAt('Resets in 1h5s.', 0), 3605000);
@@ -115,13 +117,14 @@ test('agy-cli: the answer does not wait for the removal, and a removal that fail
 
 test('agy-cli: a timeout returns at the deadline; the process goes and its saved run is removed after it', async () => {
   const left = tmpLeft(), t0 = Date.now();
-  await assert.rejects(call({ FAKE_AGY_MODE: 'sleep' }, {}, { timeoutMs: 2500 }), (e) => e.code === 'CLI_TIMEOUT' && e.timedOut === true);
+  await assert.rejects(call({ FAKE_AGY_MODE: 'sleep' }, {}, { timeoutMs: 5000 }), (e) => e.code === 'CLI_TIMEOUT' && e.timedOut === true);
   const took = Date.now() - t0;
-  assert.ok(took < 10000, `${took} ms`);
+  assert.ok(took < 12000, `${took} ms`);
   const [rec] = records('agy-');
   assert.deepEqual(await gone(), [false, false]);
   assert.equal(alive(rec.pid), false);
-  assert.deepEqual(tmpLeft(), left);
+  for (let i = 0; i < 150 && tmpLeft().length > left.length; i++) await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(tmpLeft(), left, 'the directory with the prompt goes too, on Windows a little later');
 });
 
 test('agyInput: what is the message and what is material', () => {
@@ -155,12 +158,13 @@ test('agy-cli in a compaction: first by spare usage it writes the summary; out o
   const s = Date.now() / 1000, file = path.join(home, 'spare.json'), claude = path.join(root, 'fake-claude.mjs');
   fs.copyFileSync(path.join(here, 'fixtures', 'fake-claude.mjs'), claude); fs.chmodSync(claude, 0o755);
   fs.writeFileSync(file, JSON.stringify({ at: s, plans: { 'agy-cli': { left: 90, reset: s + 86400 }, 'claude-cli': { left: 50, reset: s + 86400 } } }));
-  const set = { ...env(), COMPACT_LAYOUT: '1', COMPACT_BACKEND: 'claude-cli:s', COMPACT_BACKEND_FALLBACK: 'agy-cli:gem-x', COMPACT_CLAUDE_BIN: claude, COMPACT_AGY_BIN: bin, COMPACT_SPARE_FILE: file, FAKE_AGY_MODE: 'ok' };
+  // its own temporary directory: another test file lists the shared one
+  const set = { ...env(), TMPDIR: home, COMPACT_LAYOUT: '1', COMPACT_BACKEND: 'claude-cli:s', COMPACT_BACKEND_FALLBACK: 'agy-cli:gem-x', COMPACT_CLAUDE_BIN: claude, COMPACT_AGY_BIN: bin, COMPACT_SPARE_FILE: file, FAKE_AGY_MODE: 'ok' };
   const old = { ...process.env };
   t.after(() => { for (const k of Object.keys(process.env)) if (!(k in old)) delete process.env[k]; Object.assign(process.env, old); resetGlmFallback(); });
   Object.assign(process.env, set); delete process.env.COMPACT_SPARE_FLOOR; resetGlmFallback();
   const messages = [{ role: 'user', content: 'head' }, { role: 'user', content: 'ask' }, { role: 'assistant', content: [{ type: 'text', text: 'd'.repeat(3000) }] }];
-  const go = async () => { const logs = []; return { r: await compactWithEnv({ messages, keepHead: 1, cut: 3, log: (m) => logs.push(m) }), logs }; };
+  const go = async () => { await gone(); const logs = []; return { r: await compactWithEnv({ messages, keepHead: 1, cut: 3, log: (m) => logs.push(m) }), logs }; };
   const a = await go();
   assert.deepEqual(a.r.stats.models, ['agy-cli:gem-x'], a.logs.join('\n'));
   assert.match(a.r.summary, /notes from fake agy/);
