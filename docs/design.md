@@ -576,6 +576,13 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    Which old images and documents Claude Code has replaced with its "media removed" text is state of the running client:
    within one conversation a rule matches with an image where it stored that text, and the other way round, never with
    one image in place of another.
+   A few old messages may differ in ways no form foresees (a client re-encodes an old tool call, or words the note for a
+   removed image another way). They sit inside the span the model sees only as the summary, so the rule still stands for
+   them (`tolerantMatch`): its last 3 messages must be unchanged and at their places, at most a tenth of its messages (or
+   3) may differ, none in the retained head, and every image outside them must be one the rule held. Going back to an
+   earlier message replaces everything after it, so such a history does not pass. Only a conversation's own rules, never
+   the shared `default-` key, never Gemini rules; two histories that both pass are refused as ambiguous. The next rule's image list is lined up with
+   the request it is made from. Messages added or removed inside the span, or a change in its last 3, still miss.
 6. Line up the retained head when only Claude Code's effort message moved: a system message with no content and an
    `output_config`, sent after `messages[0]` only to models that take it. A fallback to another model drops it and every
    later message moves up one; going back brings it back. A rule in the current form (under any key but the shared

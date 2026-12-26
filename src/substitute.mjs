@@ -440,7 +440,52 @@ export const isIntactResume2 = (messages, rule) => rule.prefixCanon === RESUME2_
 // Per message of a prefix, 8 hex digits of its line in the second resume form: stored with a rule (and a fingerprint) so
 // a miss can name the first message that differs even after a restart, and so `unbackfilledForkConflict` can exclude
 // competitors whose retained head demonstrably differs (never used to accept a match on its own).
-export const prefixDigestsOf = (messages, len, keepHead) => messages.slice(0, len).map((m, i) => sha(resume2Line(m, i, keepHead)).slice(0, 8)).join('');
+const digestCache = new WeakMap(); // per message object, as resume2Cache
+const resume2Digest = (m) => {
+  if (!m || typeof m !== 'object') return sha(resume2Canon(m)).slice(0, 8);
+  if (!digestCache.has(m)) digestCache.set(m, sha(resume2Canon(m)).slice(0, 8));
+  return digestCache.get(m);
+};
+export const prefixDigestsOf = (messages, len, keepHead) => messages.slice(0, len).map((m, i) => (i < keepHead ? sha(canon(m)).slice(0, 8) : resume2Digest(m))).join('');
+// Positions of a rule's prefix whose message differs from the digests stored with the rule (null: no usable digests).
+export function changedInPrefix(messages, rule) {
+  const d = rule.prefixDigests;
+  if (typeof d !== 'string' || d.length !== rule.prefixLen * 8 || messages.length < rule.prefixLen) return null;
+  const now = prefixDigestsOf(messages, rule.prefixLen, rule.keepHead);
+  const out = [];
+  if (now !== d) for (let i = 0; i < rule.prefixLen; i++) if (now.slice(i * 8, i * 8 + 8) !== d.slice(i * 8, i * 8 + 8)) out.push(i);
+  return out;
+}
+// The media list of `rule`'s prefix as `messages` hold it now, when the messages at `changed` (not empty, ascending)
+// differ from what the rule was made on: an image a changed message held may be ordinary text now, so the stored list no
+// longer lines up entry for entry. Entries before the first and after the last changed message keep their stored identity
+// (null when an image there is another one: that is another history). In between the position is not certain: an image is
+// recorded as itself, and must be one the rule held; a marker gets an identity no request has, so it stays compatible in
+// this conversation and never matches another one's.
+export function realignedMedia(messages, rule, changed) {
+  const stored = rule.media || [];
+  const first = changed[0], last = changed[changed.length - 1];
+  const front = resumeMediaDigests(messages, rule.keepHead, first), back = resumeMediaDigests(messages, last + 1, rule.prefixLen);
+  if (front.length + back.length > stored.length) return null;
+  const end = stored.length - back.length;
+  if (!mediaCompatible(stored.slice(0, front.length), front, false) || !mediaCompatible(stored.slice(end), back, false)) return null;
+  const mid = stored.slice(front.length, end);
+  const known = !mid.some((x) => x.startsWith('x:'));
+  const differs = new Set(changed);
+  const out = [];
+  let at = 0;
+  for (let i = first; i <= last; i++) {
+    for (const x of resumeMessageMedia(messages[i])) {
+      if (x.startsWith('x:')) { out.push(`x:${sha(`unplaced\n${rule.prefixHash}\n${i}\n${out.length}`).slice(0, 16)}`); continue; }
+      if (known && !differs.has(i)) {
+        at = mid.indexOf(x, at) + 1;
+        if (!at) return null;
+      }
+      out.push(x);
+    }
+  }
+  return [...stored.slice(0, front.length), ...out, ...stored.slice(end)];
+}
 
 // Hashes in the first resume form (rules with `prefixCanon: RESUME_CANON`, fingerprints in `<rule>.resume`) were taken on
 // one model, with or without the trailing "Tool loaded." texts the request in hand may have the other way. They are
