@@ -156,7 +156,9 @@ function killTree(child, platform = process.platform, sync = false) {
 
 // Runs one child to completion: { code, signal, stdout, stderr, timedOut }. Never rejects for the child's own failure. A
 // timed-out child's result also has `closed`: a promise, once the child has gone, of a function giving what it had written.
-export function runChild({ command, args, windowsVerbatimArguments, stdin = '', cwd, env, timeoutMs, platform = process.platform }) {
+// `lastLine`: a stdout line after which the child has nothing more to say; one still there `leaveMs` later is stopped, and
+// counts as having ended well (its exit code, had it one before that, still decides).
+export function runChild({ command, args, windowsVerbatimArguments, stdin = '', cwd, env, timeoutMs, platform = process.platform, lastLine = null, leaveMs = 10000 }) {
   return new Promise((resolve, reject) => {
     let child;
     try {
@@ -172,12 +174,17 @@ export function runChild({ command, args, windowsVerbatimArguments, stdin = '', 
       process.once('exit', () => { for (const c of live) killTree(c, process.platform, true); });
     }
     const out = [], err = [];
-    let outBytes = 0, errBytes = 0, timedOut = false, tooBig = false, settled = false;
+    let outBytes = 0, errBytes = 0, timedOut = false, tooBig = false, settled = false, line = '', leave = null, stopped = false;
     // a child stays in `live` until it has gone, past a timeout too, so the exit hook still takes it
     let gone;
     const closed = new Promise((r) => { gone = r; });
     const finish = (v) => { if (settled) return; settled = true; clearTimeout(timer); resolve(v); };
-    child.stdout.on('data', (d) => { outBytes += d.length; if (outBytes > MAX_OUTPUT_BYTES) { tooBig = true; killTree(child, platform); } else out.push(d); });
+    child.stdout.on('data', (d) => { outBytes += d.length; if (outBytes > MAX_OUTPUT_BYTES) { tooBig = true; killTree(child, platform); } else out.push(d);
+      if (!lastLine || leave) return;
+      const lines = (line + d.toString('latin1')).split('\n');
+      line = lines.pop();
+      if (lines.some((l) => lastLine.test(l))) leave = setTimeout(() => { if (child.exitCode == null && child.signalCode == null) stopped = true; killTree(child, platform); }, leaveMs);
+    });
     child.stderr.on('data', (d) => { if (errBytes < 65536) { err.push(d); errBytes += d.length; } });
     child.stdin.on('error', () => { /* the child stopped reading: its exit says why */ });
     child.on('error', (e) => {
@@ -188,6 +195,8 @@ export function runChild({ command, args, windowsVerbatimArguments, stdin = '', 
     });
     child.on('close', (code, signal) => {
       live.delete(child);
+      clearTimeout(leave);
+      if (stopped && !tooBig) { code = 0; signal = null; }
       // whatever the CLI left running in its group goes with it (POSIX)
       if (platform !== 'win32') killTree(child, platform);
       if (settled) gone(() => Buffer.concat(out).toString('utf8'));
@@ -533,7 +542,7 @@ export function agyInput(system, messages) {
   return { agent, message: own ? ask.text : 'Write what the end of the material asks for.' };
 }
 export function agyCliBackend({ model = DEFAULT_MODEL['agy-cli'], bin = 'agy', contextTokens = DEFAULT_CONTEXT_TOKENS['agy-cli'],
-  effort = null, env = process.env, platform = process.platform } = {}) {
+  effort = null, env = process.env, platform = process.platform, leaveMs } = {}) {
   if (model != null && !MODEL_OK.test(model)) throw new Error(`agy-cli: model name not accepted: ${String(model).slice(0, 40)}`);
   if (effort != null && !EFFORT_OK.test(effort)) throw new Error('agy-cli: effort must be a word (low, medium, high, xhigh, max)');
   const name = 'agy-cli';
@@ -563,7 +572,8 @@ export function agyCliBackend({ model = DEFAULT_MODEL['agy-cli'], bin = 'agy', c
         await fs.promises.writeFile(path.join(agents, `${AGY_AGENT}.md`), agent, { mode: 0o600 });
         const logFile = path.join(dir, 'agy.log');
         const c = resolveCommand(bin, this.argsFor(logFile, help), { env: cenv, platform });
-        const r = await runChild({ ...c, stdin: `${JSON.stringify({ event: 'user', message: { content: message } })}\n`, cwd: dir, env: cenv, timeoutMs: remaining(deadline, name), platform });
+        const r = await runChild({ ...c, stdin: `${JSON.stringify({ event: 'user', message: { content: message } })}\n`, cwd: dir, env: cenv, timeoutMs: remaining(deadline, name), platform,
+          lastLine: /^\{"event":"result"/, leaveMs });   // agy can take most of a minute to close after its answer
         const drop = (id) => removeAgyRun(id, { bin, env: cenv, platform });
         // the caller waits for its answer only: the saved run is removed beside it, a timed-out one once its process has gone
         if (r.timedOut) { r.closed.then((text) => drop(parseAgyEvents(text()).id)); throw failed(name, r); }

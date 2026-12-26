@@ -2,7 +2,7 @@
 // A stand-in for `agy --print= --input-format stream-json --output-format stream-json` (test/agy-backend.test.mjs).
 // FAKE_AGY_MODE: ok (default) | tool | cut | nousage | error | quota (the refusal is in the log file only, as agy writes
 // it, after another refusal) | quota-stderr | quota-stderr-long | auth-stderr-long | exit1 | okexit1 (an answer, then exit 1) | malformed | two-runs | two-results |
-// noprompt | sleep (after the init event). FAKE_CLEAN: slow | fail. FAKE_HELP: one flag the help leaves out. Like agy it saves the run under HOME;
+// noprompt | sleep (after the init event) | linger (after the result). FAKE_CLEAN: slow | fail. FAKE_HELP: one flag the help leaves out. Like agy it saves the run under HOME;
 // `conversations clean --yes <id>` removes the conversation and leaves the brain folder.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -58,5 +58,6 @@ process.stdin.on('end', () => {
   ev({ event: 'result', result: { conversation_id: ID, status: 'SUCCESS', response: text, usage } });
   if (mode === 'two-results') ev({ event: 'result', result: { status: 'SUCCESS', response: 'another', usage } });
   if (mode === 'two-runs') ev({ event: 'init', conversation_id: '99999999-2222-4333-8444-555555555555' });
+  if (mode === 'linger') setInterval(() => {}, 1000);
   if (mode === 'okexit1') process.exit(1);
 });
