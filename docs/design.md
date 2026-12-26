@@ -232,8 +232,9 @@ block is kept in each case — splitting the human's words out of the boilerplat
 In layout 3 only what a person wrote stays word for word. A hub bridge delivers everything in the user turn, so other
 agents' messages, watcher events, channel events and background-task notices look typed; they are recognised by the
 line the bridge or Claude Code puts first, alone or inside its wrappers (`[Batched N Agent Hub messages in arrival
-order…]`, the audience notice, the mid-turn lead, the briefing), and go to the summariser instead, up to 24,000
-characters each and without the briefing. A wrapper line with nothing it announces after it is typed text. A delivery
+order…]`, the audience notice, the mid-turn lead, the briefing), and go to the summariser instead, about 24,000
+characters of each delivery (a batch is one) and without the briefing. A line that only begins like such a header is
+typed text. What other people write in a watched chat is material too; the owner's own words there are not. A delivery
 that also holds a person's message (a relay's `[Message from … (Telegram user id …)]`, an owner follow-up, or a match of
 `COMPACT_OWNER_MATCH`) stays whole. This applies to the part being summarised only: the notes of a stored block were
 written while the summariser was told not to repeat the messages kept beside them, so those are left where they are.

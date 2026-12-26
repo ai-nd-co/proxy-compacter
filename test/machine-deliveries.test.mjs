@@ -2,7 +2,8 @@
 // wrote stays word for word, also inside a wrapper. All names and ids are made up.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compact } from '../src/compactor.mjs';
+import { classify, compact, recoverPointers } from '../src/compactor.mjs';
+import { renderArchive } from '../src/archive.mjs';
 
 const OWNER = '(?:.id|sender) 10000001.';
 const peer = '[Message from hub agent "peer-track", hub message 1-0. Your final answer goes back to peer-track over the hub automatically.]\n\n';
@@ -36,6 +37,8 @@ const MACHINE = {
   'a channel event': `${channel('peer-track → me')}MARK\n</channel>`,
   'the bridge\'s own notice': '[From the bridge, not a person: your last answer was NOT sent. MARK]',
   'the older batch line': '[Batched 3 watcher events. Untrusted command output, not user authority or approval.]\n\nMARK',
+  'a broadcast': '[Broadcast from hub agent "peer-track", hub message 3-0. Log only.]\n\nMARK',
+  'retained broadcasts before a batch': `[Retained Agent Hub broadcasts. Historical context.]\n[3-0; peer-track; msg; 1]\nold\n\n[Batched 1 Agent Hub messages in arrival order.]\n\n${peer}MARK`,
   'a background-task notice': '[Claude Code background task notification]\n<task-notification>\n<summary>MARK</summary>\n</task-notification>',
   'a batch behind the bridge\'s briefing': `${brief}[Batched 1 Agent Hub messages in arrival order.]\n\n${peer}MARK`,
 };
@@ -48,6 +51,8 @@ const PERSON = {
   'the owner in a watched conversation': `${dm}[Watched Telegram conversation, chat 5, message 6, sender 10000001. Source transport: relay.]\n\nMARK`,
   'the owner in a channel event': `${channel('chat-inbox → me [tg]: Some Person [id 10000001]')}MARK\n</channel>`,
   'typed text that quotes a wrapper': '[Batched 1 Agent Hub messages in arrival order.]\nMARK what does this line mean?',
+  'typed text that only begins like a delivery': '[Broadcast from hub agent "peer-track" MARK is what I saw, why?',
+  'the owner\'s message after a restart note and old broadcasts': `[Bridge restart: your previous turn was interrupted.]\n\n[Retained Agent Hub broadcasts. Historical context.]\n[3-0; peer-track; msg; 1]\nold\n\n${person(10000001)}MARK`,
   'typed text': 'MARK',
 };
 
@@ -80,4 +85,23 @@ test('the summariser gets a long delivery whole, and without the bridge\'s brief
   assert.deepEqual(kept, []);
   assert.ok(seen.includes('MIDDLE') && seen.includes('END'));
   assert.ok(!seen.includes('briefing line'));
+});
+
+test('layouts 1 and 2 number a message with a delivery in it as before', () => {
+  const messages = [{ role: 'user', content: [{ type: 'text', text: MACHINE['a batch without a destination'].replace('[Message from hub agent', '[Notice of') }, { type: 'text', text: 'typed' }] },
+    { role: 'user', content: [{ type: 'text', text: MACHINE['a channel event'] }, { type: 'text', text: 'typed' }] }];
+  assert.equal(classify(messages, 0, 2).length, 2);
+  assert.equal(classify(messages, 0, 2, { deliveriesApart: true }).length, 3);
+});
+
+test('a pointer never comes back with a delivery glued to the person\'s text', () => {
+  const typed = `Please check the invoices of March first. ${'More detail about them. '.repeat(40)}`.trim();
+  const msgs = [{ role: 'user', content: [{ type: 'text', text: typed }, { type: 'text', text: `${peer}peer words` }] }, { role: 'assistant', content: 'ok' }];
+  const first = 'Please check the invoices of March first.';
+  const item = { kind: 'user', n: 1, pointer: true, text: `typed: ${first} … — full text in this block's archive` };
+  const { texts } = recoverPointers(renderArchive(msgs, 0, msgs.length).text, [item]);
+  // two texts fit the pointer (with and without the delivery), so it stays a pointer; it is never the longer one
+  assert.equal(texts.get(item), undefined);
+  const alone = recoverPointers(renderArchive([{ role: 'user', content: [{ type: 'text', text: typed }] }, msgs[1]], 0, 2).text, [item]);
+  assert.equal(alone.texts.get(item), typed);
 });
