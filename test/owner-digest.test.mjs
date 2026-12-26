@@ -11,6 +11,7 @@ import {
 } from '../src/compactor.mjs';
 import { renderArchive, renderAgedSection } from '../src/archive.mjs';
 import { RuleStore, Trigger } from '../src/trigger.mjs';
+import { remove } from './fixtures/clean-up.mjs';
 
 const OWNER = '\\[id 10000001\\]';
 // a relayed owner message as the hub delivers it (shape copied from a live rule, text made up)
@@ -25,7 +26,7 @@ const SUMMARY = '## Releases\n- "never merge on a red check" (msg 101)\n- Ask hi
 
 const dirs = [];
 const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-odb-')); dirs.push(d); return d; };
-test.after(() => { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }); });
+test.after(() => { for (const d of dirs) remove(d); });
 test.beforeEach(() => resetDigestFailures());
 
 // A folded layout-3 block whose archive (renderArchive, written to disk) holds its messages, one user turn each.

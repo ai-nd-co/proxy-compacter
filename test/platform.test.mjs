@@ -10,9 +10,10 @@ import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { secretPath, openedIs, changedPaths, rereadSettings } from '../src/trigger.mjs';
+import { removeAtEnd, stopAtEnd } from './fixtures/clean-up.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const tmp = (t) => { const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-plat-'))); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
+const tmp = (t) => removeAtEnd(t, fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-plat-'))));
 
 test('secret paths: Windows separators, drive letters and case are caught like POSIX paths', () => {
   for (const p of [
@@ -82,7 +83,7 @@ async function proxy(t, upPort, env) {
   const p = { proc, port, dir: d, log: '' };
   proc.stderr.on('data', (c) => (p.log += c));
   p.exited = new Promise((r) => proc.on('close', (code) => { p.code = code; r(); }));
-  t.after(() => { if (p.code === undefined) proc.kill('SIGKILL'); });
+  stopAtEnd(t, p);
   await until(() => p.log.includes('proxy on'));
   return p;
 }
