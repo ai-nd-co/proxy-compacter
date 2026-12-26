@@ -43,12 +43,12 @@ test('summariser slots: limit 1 lets one request run; the second conversation\'s
   const tr = proxy(st);
   const runs = ['11111111-0000-4000-8000-000000000001', '11111111-0000-4000-8000-000000000002'].map((sid) => run(tr, sid));
   await until(() => st.gates.length === 1 && summariserSlots().waiting === 1);
-  assert.deepEqual(summariserSlots(), { limit: 1, active: 1, waiting: 1 });
+  assert.deepEqual(summariserSlots(), { limit: 1, active: 1, waiting: 1, background: 0 });
   while (st.gates.length || summariserSlots().waiting) { if (st.gates.length) st.gates.shift()(); await tick(); }
   const [r1, r2] = await Promise.all(runs);
   assert.ok(r1 && r2);
   assert.equal(st.peak, 1);
-  assert.deepEqual(summariserSlots(), { limit: 1, active: 0, waiting: 0 });
+  assert.deepEqual(summariserSlots(), { limit: 1, active: 0, waiting: 0, background: 0 });
 });
 
 test('summariser slots: no limit (0) runs both at once; a failed request frees its slot', async (t) => {
@@ -66,5 +66,5 @@ test('summariser slots: no limit (0) runs both at once; a failed request frees i
   const s2 = gatedGlm(); s2.fail = true;
   const r = run(proxy(s2), '33333333-0000-4000-8000-000000000001');
   while (!(await Promise.race([r.then(() => true), tick().then(() => false)]))) if (s2.gates.length) s2.gates.shift()();
-  assert.deepEqual(summariserSlots(), { limit: 1, active: 0, waiting: 0 }, 'freed after the failure');
+  assert.deepEqual(summariserSlots(), { limit: 1, active: 0, waiting: 0, background: 0 }, 'freed after the failure');
 });
