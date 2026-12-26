@@ -519,7 +519,9 @@ its text at the block's end (a rollback renders it the same, as one more work su
   new ones follow. A kinded item that repeats another (same kind and parties, the same obligation as written, only
   spacing and closing punctuation aside; the state may differ) is one item, in the earlier one's place, with the most
   current text: an explicit `- E n:` update, then a bullet of the returned list, then an earlier answer's validated
-  bullet, then the carried copy. Nothing is evicted: past `MAX_OPEN_ITEMS` (40)
+  bullet, then the carried copy. An item GLM writes as unchanged and nothing else (`- E3: unchanged.`) is no update:
+  its text stays and it ages like any item left alone, it stays open even if the same answer's `Closed:` line names it, and a remark in parentheses
+  goes to the end of the notes with the item's text. Nothing is evicted: past `MAX_OPEN_ITEMS` (40)
   the newest 40 are rendered after one line counting the older ones, every item stays in the stored list and GLM
   sees them all at the next compaction. An update in a section not in the asked shape (the directive rule authorizes
   nothing there) goes to the notes, above the first open-items or files heading, never into either section. Only the newest block keeps a list (`dropSuperseded`); the fold never outlines
