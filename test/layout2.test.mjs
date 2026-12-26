@@ -61,7 +61,7 @@ test('planNative with wholeRounds: a chunk is over the limit only when one round
   assert.equal(over[0].to - over[0].from, 2);
 });
 
-test('planNative with wholeRounds: as many parts as filling them up gives, evenly sized, none over the limit', () => {
+test('planNative with wholeRounds: a small last part is evened out over the same number of parts, none over the limit; other plans stay filled up', () => {
   const plan = (sizes, chunkTokens, wholeRounds = true) => {
     const ms = [{ role: 'user', content: 'start' }], items = [];
     for (const n of sizes) { ms.push({ role: 'assistant', content: 'a' }, { role: 'user', content: 'r' }); items.push({ msg: ms.length - 1, kind: 'other', text: 'r'.repeat(Math.floor(n * 3.5)) }); }
@@ -75,11 +75,25 @@ test('planNative with wholeRounds: as many parts as filling them up gives, evenl
   assert.deepEqual(plan(Array(103).fill(10), 1000), [520, 510]);
   // one more round than two parts hold: three thirds
   assert.deepEqual(plan(Array(201).fill(10), 1000), [670, 670, 670]);
+  // a last part of a tenth of the limit or more stays as it is
+  assert.deepEqual(plan(Array(110).fill(10), 1000), [1000, 100]);
+  assert.deepEqual(plan(Array(109).fill(10), 1000), [550, 540]);
   // it fits: one part, as before; and without wholeRounds nothing is evened out
   assert.deepEqual(plan(Array(100).fill(10), 1000), [1000]);
   assert.deepEqual(plan(Array(103).fill(10), 1000, false), [1010, 20]);
   // one round over the limit stays a part of its own; the others are not split further for it
-  assert.deepEqual(plan([300, 300, 5000, 300, 300], 1000), [600, 5000, 600]);
+  assert.deepEqual(plan([300, 300, 5000, 300, 50], 1000), [600, 5000, 350]);
+  assert.deepEqual(plan([5000, 0, 50], 1000), [5000, 50]);
+  // any sizes: never more parts than filling up gives, and never a part over the limit that is not one round
+  let seed = 7;
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+  for (let k = 0; k < 300; k++) {
+    const sizes = Array.from({ length: 1 + rnd(60) }, () => rnd(10) ? rnd(300) : 0), limit = 300 + rnd(900) + 0.5;
+    let count = 1, sum = 0;
+    for (const n of sizes) { if (sum && sum + n > limit) { count++; sum = 0; } sum += n; }
+    const got = plan(sizes, limit);
+    assert.ok(got.length <= count && got.every((n) => n <= limit), JSON.stringify({ sizes, limit, got, count }));
+  }
 });
 
 test('planNative: chunks cover the span contiguously and start only at assistant messages', () => {

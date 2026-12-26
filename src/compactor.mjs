@@ -3007,14 +3007,19 @@ export const nativeBudgetChars = (n) => Math.max(400, Math.min(16000, Math.round
 // `wholeRounds` (chunkTokens is a model's window: layout 3 and a part split again): the size is checked for the whole
 // round (the assistant message and what follows it up to the next one), so a chunk is over chunkTokens only when one
 // round alone is. Without it (layout 2, a target far below any window) a large tool result can push a chunk past it.
-// There the parts are also made even: as many as filling each one up gives, at the smallest size that needs no more of
-// them. A last part of a few thousand tokens made the model think for minutes about nothing, while the caller waited
-// (live 2026-12-26: 5,571 tokens in, 13 minutes for the compaction).
+// There a small last part (under SCRAP_SHARE of the limit) is avoided: the same number of parts, each as small as that
+// number allows. Such a part saves no time: live, those under 20,000 tokens took 362 s on average, larger ones 221 to
+// 316 s, and one of 5,571 tokens held its caller for 13 minutes. Any other plan stays as filling the parts up gives it:
+// a boundary in the middle of the work can part an open item from the message that closes it.
+const SCRAP_SHARE = 0.1;
 export function planNative(messages, items, keepHead, cut, { chunkTokens = 60000, wholeRounds = false } = {}) {
   const tokOf = new Map();
   for (const it of items) tokOf.set(it.msg, (tokOf.get(it.msg) || 0) + estTokens(it.text));
   const full = fillNative(messages, tokOf, keepHead, cut, { chunkTokens, wholeRounds });
   if (!wholeRounds || full.length < 2 || !Number.isFinite(chunkTokens)) return full;
+  let last = 0;
+  for (let i = full.at(-1).from; i < cut; i++) last += tokOf.get(i) || 0;
+  if (last >= chunkTokens * SCRAP_SHARE) return full;
   let best = full, lo = 0, hi = Math.floor(chunkTokens);
   while (hi - lo > 1) {
     const mid = Math.floor((lo + hi) / 2);
