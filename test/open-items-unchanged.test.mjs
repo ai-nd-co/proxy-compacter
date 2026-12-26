@@ -19,11 +19,13 @@ async function run(section, opts = {}) {
     async fetch() { return { ok: true, status: 200, async json() { return { content: [{ type: 'text', text }], stop_reason: 'end_turn', usage: {} }; } }; } };
   const r = await compact({ messages: ms, keepHead: 2, cut: ms.length, glm, layout: 3, archive: { path: '/arch/s1/000010-000020-aaaaaaaaaaaa.md', turns: 'T10-T19' }, log: (m) => logs.push(m),
     openItems: [A, B, C], openAges: [1, 1, 1], openMaxAge: 5, ...opts });
-  return { it: r.blocks[0].items.find(isOpenItem), logs };
+  return { it: r.blocks[0].items.find(isOpenItem), summary: r.summary, logs };
 }
 
+const REMARK = (item, r) => `- About the open item "${item}": ${r}`;
+
 test('an item written as "unchanged" keeps its text and its age', async () => {
-  for (const w of ['unchanged.', 'Unchanged', 'carried unchanged.', 'still unchanged', 'no change.', 'as before', 'still open.', 'carried.']) {
+  for (const w of ['unchanged.', 'Unchanged', 'carried unchanged.', 'still unchanged', 'kept unchanged', 'no change.', 'as before', 'same as before.']) {
     const { it, logs } = await run(`Closed: none\n- E2: ${w}`);
     assert.deepEqual(it.open, [A, B, C], w);
     assert.deepEqual(it.ages, [2, 2, 2], w);
@@ -31,37 +33,43 @@ test('an item written as "unchanged" keeps its text and its age', async () => {
   }
 });
 
-test('a remark written with it goes behind the carried text; the next one takes its place', async () => {
-  const one = await run('Closed: none\n- E2: unchanged (Bob is away until Monday).');
-  assert.deepEqual(one.it.open, [A, `${B} [later: Bob is away until Monday]`, C]);
-  assert.deepEqual(one.it.ages, [2, 0, 2], 'a remark is news');
-  const two = await run('Closed: none\n- E2: carried unchanged; asked again (see PR #41)', { openItems: one.it.open });
-  assert.deepEqual(two.it.open, [A, `${B} [later: asked again (see PR #41)]`, C]);
+test('a remark written with it goes into the notes with the item; the item itself stays word for word', async () => {
+  const { it, summary } = await run('Closed: none\n- E2: unchanged (Bob is away until Monday, see PR #41 (draft)).');
+  assert.deepEqual(it.open, [A, B, C]);
+  assert.deepEqual(it.ages, [2, 2, 2]);
+  const at = summary.indexOf(REMARK(B, 'Bob is away until Monday, see PR #41 (draft)'));
+  assert.ok(at > 0 && at < summary.indexOf(it.text), 'in the notes, above the list');
 });
 
 test('named on the Closed line and as unchanged: it stays open', async () => {
-  const { it } = await run('Closed: E1, E2\n- E2: unchanged');
-  assert.deepEqual(it.open, [B, C]);
+  assert.deepEqual((await run('Closed: E1, E2\n- E2: unchanged')).it.open, [B, C]);
 });
 
-test('an "unchanged" does not beat a newer state of the same item written as a bullet', async () => {
+test('an "unchanged", with a remark or without, does not beat a newer state written as a bullet', async () => {
   const newer = B.replace('09:10 UTC: no reply', '12:00 UTC: Bob will answer today');
-  const { it } = await run(`Closed: none\n- E2: unchanged\n- ${newer}`);
-  assert.deepEqual(it.open, [A, newer, C]);
+  for (const w of ['unchanged', 'unchanged (asked twice)']) {
+    const { it } = await run(`Closed: none\n- E2: ${w}\n- ${newer}`, { openAges: [1, 4, 1] });
+    assert.deepEqual(it.open, [A, newer, C], w);
+    assert.deepEqual(it.ages, [2, 0, 2], w);
+  }
 });
 
-test('a line of nothing but labels and "unchanged" is no item; one that says more is kept', async () => {
-  const says = 'E1, E3: unchanged (E3 is met for the next release).';
-  const { it } = await run(`Closed: none\n- E1, E3: unchanged.\n- Carried unchanged: E1, E2 and E3.\n- E1–E3: still unchanged\n- ${says}`);
-  assert.deepEqual(it.open, [A, B, C, says]);
+test('a line of nothing but labels and "unchanged" is no item', async () => {
+  const lines = ['E1, E3: unchanged.', 'Carried unchanged: E1, E2 and E3.', 'E1–E3: still unchanged', 'E1, E2: kept unchanged', 'E1/E2: no change'];
+  assert.deepEqual((await run(`Closed: none\n${lines.map((l) => `- ${l}`).join('\n')}`)).it.open, [A, B, C]);
 });
 
-test('a real update that only mentions such a word still replaces the text', async () => {
-  const upd = 'OWES: agent → Alice: the test report for PR #41, format unchanged. As of 12:00 UTC: half written.';
-  assert.deepEqual((await run(`Closed: none\n- E1: ${upd}`)).it.open, [upd, B, C]);
-  const open = 'still open: Alice needs the report before the release.';
-  assert.deepEqual((await run(`Closed: none\n- E1: ${open}`)).it.open, [open, B, C]);
-  assert.equal(noChangeRemark('unchanged-files check for Bob'), null);
-  assert.equal(onlyNoChangeLabels('unchanged'), false);
-  assert.equal(onlyNoChangeLabels('E1: ask Bob whether the limit is unchanged'), false);
+test('a bullet that says anything more is kept', async () => {
+  const lines = ['E1, E3: unchanged (E3 is met for the next release).', 'Open /items/E42/unchanged', 'E1, E2 unchanged. Open /items/E3.',
+    'E1: ask Bob whether the limit is unchanged', 'unchanged'];
+  for (const l of lines) assert.equal(onlyNoChangeLabels(l), false, l);
+  assert.deepEqual((await run(`Closed: none\n- ${lines[0]}\n- ${lines[1]}\n- ${lines[2]}`)).it.open, [A, B, C, ...lines.slice(0, 3)]);
+});
+
+test('a real update that begins with or mentions such a word still replaces the text', async () => {
+  for (const upd of ['OWES: agent → Alice: the test report for PR #41, format unchanged. As of 12:00 UTC: half written.', 'No change is permitted before QA approves.',
+    'unchanged.json needs review', 'unchanged — --force is forbidden', 'still open: Alice needs the report before the release.', 'PENDING']) {
+    assert.equal(noChangeRemark(upd), null, upd);
+    assert.deepEqual((await run(`Closed: none\n- E1: ${upd}`)).it.open, [upd, B, C], upd);
+  }
 });
