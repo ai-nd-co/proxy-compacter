@@ -520,7 +520,7 @@ its text at the block's end (a rollback renders it the same, as one more work su
   spacing and closing punctuation aside; the state may differ) is one item, in the earlier one's place, with the most
   current text: an explicit `- E n:` update, then a bullet of the returned list, then an earlier answer's validated
   bullet, then the carried copy. An item GLM writes as unchanged and nothing else (`- E3: unchanged.`) is no update:
-  its text and age stay, it stays open even if the same answer's `Closed:` line names it, and a remark in parentheses
+  its text stays and it ages like any item left alone, it stays open even if the same answer's `Closed:` line names it, and a remark in parentheses
   goes to the end of the notes with the item's text. A bullet that is only labels and that phrase
   (`- E12, E13: unchanged`) is not added. Nothing is evicted: past `MAX_OPEN_ITEMS` (40)
   the newest 40 are rendered after one line counting the older ones, every item stays in the stored list and GLM

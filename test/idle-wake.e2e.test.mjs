@@ -96,11 +96,13 @@ test('idle and over the threshold: the request is held, compacted, then forwarde
   const pending = post(p.port, body({ turns: 21 }));
   await until(() => p.log.includes('request held'));
   await sleep(300);                                                       // mid-compaction
-  assert.equal(up.seen.length, 1, 'nothing reached the upstream while the compaction ran');
+  // by the compactor's mark, not by the clock: on a slow machine the compaction may be over by now
+  const early = () => up.seen.slice(1).filter((x) => !x.markAtArrival).length;
+  assert.equal(early(), 0, 'nothing reached the upstream while the compaction ran');
   // the same conversation without the 1-hour breakpoint (any main request of the key) waits too
   const sameKey = post(p.port, body({ turns: 21, hour: false }));
   await sleep(200);
-  assert.equal(up.seen.length, 1, 'a same-key request does not bypass the hold');
+  assert.equal(early(), 0, 'a same-key request does not bypass the hold');
   const r = await pending;
   assert.equal(r.status, 200);
   assert.equal((await sameKey).status, 200);
