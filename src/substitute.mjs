@@ -194,8 +194,23 @@ export function resume2Canon(msg) {
 const resume2Line = (m, i, keepHead) => (i < keepHead ? canon(m) : resume2Canon(m));
 export const resume2PrefixHash = (messages, len, keepHead) => runningHash(messages, len, `resume2:${keepHead}`, (m, i) => resume2Line(m, i, keepHead));
 // Per message of a prefix, 8 hex digits of its line in the second resume form: stored with a rule (and a fingerprint) so
-// a miss can name the first message that differs even after a restart (log only; never used to match).
-export const prefixDigestsOf = (messages, len, keepHead) => messages.slice(0, len).map((m, i) => sha(resume2Line(m, i, keepHead)).slice(0, 8)).join('');
+// a miss can name the first message that differs even after a restart, and for tolerantMatch (trigger.mjs).
+const digestCache = new WeakMap(); // per message object, as resume2Cache
+const resume2Digest = (m) => {
+  if (!m || typeof m !== 'object') return sha(resume2Canon(m)).slice(0, 8);
+  if (!digestCache.has(m)) digestCache.set(m, sha(resume2Canon(m)).slice(0, 8));
+  return digestCache.get(m);
+};
+export const prefixDigestsOf = (messages, len, keepHead) => messages.slice(0, len).map((m, i) => (i < keepHead ? sha(canon(m)).slice(0, 8) : resume2Digest(m))).join('');
+// Positions of a rule's prefix whose message differs from the digests stored with the rule (null: no usable digests).
+export function changedInPrefix(messages, rule) {
+  const d = rule.prefixDigests;
+  if (typeof d !== 'string' || d.length !== rule.prefixLen * 8 || messages.length < rule.prefixLen) return null;
+  const now = prefixDigestsOf(messages, rule.prefixLen, rule.keepHead);
+  const out = [];
+  if (now !== d) for (let i = 0; i < rule.prefixLen; i++) if (now.slice(i * 8, i * 8 + 8) !== d.slice(i * 8, i * 8 + 8)) out.push(i);
+  return out;
+}
 
 // Hashes in the first resume form (rules with `prefixCanon: RESUME_CANON`, fingerprints in `<rule>.resume`) were taken on
 // one model, with or without the trailing "Tool loaded." texts the request in hand may have the other way. They are
