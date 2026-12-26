@@ -291,6 +291,16 @@ the model being e.g. `claude-cli:sonnet`) are the same for all of them. The fold
   turns it off. One entry is the single fallback of before, with the chain's additions: the windows below, layout 3 and
   the merge planned for the model that answers now, and a skip window for a CLI that cannot answer at all. Unset: a CLI
   primary has no fallback, `glm` keeps `GLM_FALLBACK_MODEL`.
+- `COMPACT_SPARE_FILE` — an absolute path to a JSON file `{ "at": <epoch s>, "plans": { "glm": { "left": <percent>,
+  "reset": <epoch s> }, "claude-cli": …, "codex-cli": … } }`: each plan's share left and when its week ends. At the start
+  of a compaction the chain is sorted by what is going spare, the share left minus the share of the week still to run,
+  and kept in that order for all its calls; every provider stays in it as a fallback. A plan with no usable figure, or at
+  its floor, goes behind the others in the configured order. A file that is missing, unreadable or older than 30 minutes
+  leaves the configured order. One log line says what was chosen and why. The proxy does not fetch the figures: whatever
+  does writes a local file of at most 64 KiB and replaces it by a rename. The
+  owner digest stays with GLM, and merges and re-compactions keep the configured order. Unset = off.
+- `COMPACT_SPARE_FLOOR` — percent left at which a plan is no longer preferred (default 10), with exceptions per plan:
+  `10,codex-cli=30`.
 - `COMPACT_QUOTA_MINUTES` — how long a plan that answered "out of usage" is skipped (default 60); a sooner stated reset
   shortens it, nothing lengthens it.
 - `COMPACT_BACKEND_CONTEXT_TOKENS` — the CLI model's context window (default 200000), for every CLI backend;
