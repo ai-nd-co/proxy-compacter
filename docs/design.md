@@ -580,11 +580,16 @@ reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, u
    removed image another way). They sit inside the span the model sees only as the summary, so the rule still stands for
    them (`tolerantMatch`): its last 10 messages must be unchanged and at their places, at most 2 % of its messages (or 3)
    may differ, none in the retained head and no system message, and every image must stand for one the rule held. Going
-   back to an earlier message writes everything after it anew, so such a history does not end the span with the same run. Only a conversation's own rules, never
+   back to an earlier message writes everything after it anew, so such a history ends the span with the same run only if
+   every one of those messages came out the same again. Only a conversation's own rules, never
    the shared `default-` key, never Gemini rules; two histories that both pass are refused as ambiguous. The next rule's image list is lined up with
    the request it is made from, and it and all later ones serve this conversation only (`ownOnly`): an image that became
-   ordinary text leaves nothing to tell it from another conversation's. Still a miss: messages added or removed inside
-   the span, a change in its last 10, more than the share, and a changed message together with a moved effort message (6).
+   ordinary text leaves nothing to tell it from another conversation's. A rule
+   records which message holds each image (`mediaAt`) and the other forms of messages that changed under its stack
+   (`was`), so an image that is put back is recognised, and only that image. Still a miss: messages added or removed
+   inside the span, a change in its last 10, more than the share, a changed message together with a moved effort message
+   (6), and a rule that has only a `.resume2` sidecar. In a rule from before `mediaAt`, images between two changed
+   messages are known by their order only. A build from before `ownOnly` ignores it.
 6. Line up the retained head when only Claude Code's effort message moved: a system message with no content and an
    `output_config`, sent after `messages[0]` only to models that take it. A fallback to another model drops it and every
    later message moves up one; going back brings it back. A rule in the current form (under any key but the shared

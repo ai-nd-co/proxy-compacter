@@ -9,7 +9,7 @@ import path from 'node:path';
 import { BackgroundFile, appendPrivate, readArchiveFile, writeFileAtomic } from './safefs.mjs';
 import { agedOutNote, agedOutOf, renderAgedSection, renderArchive } from './archive.mjs';
 import { applyGeminiRule, compactAttachmentForRule, GEMINI_PROTOCOL, geminiToCanonical, isAnonymousGeminiSession, legacyGeminiMessages } from './gemini.mjs';
-import { applyRule, canon, changedInPrefix, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isIntactResume2, isToolChange, matchesPrefixDigests, matchRule, mediaCompatible, mediaDigests, mediaOmitConflict, mediaOmitEntries, mediaOmitFingerprint, mediaOmitPrefixHash, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, realignedMedia, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking, validMediaOmit } from './substitute.mjs';
+import { applyRule, canon, changedInPrefix, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isIntactResume2, isToolChange, matchesPrefixDigests, matchRule, mediaCompatible, mediaDigests, mediaOmitConflict, mediaOmitEntries, mediaOmitFingerprint, mediaOmitPrefixHash, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, realignedMedia, resumeMediaPlaces, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking, validMediaOmit } from './substitute.mjs';
 
 // Conversation key: Claude Code's session id plus a hash of the client's first message. Subagents share the
 // parent's session id but start from a different first message, so each conversation gets its own state/rules.
@@ -1293,6 +1293,17 @@ function otherHistory(a, b) {
   if (s.keepHead !== l.keepHead || s.prefixDigests !== l.prefixDigests.slice(0, s.prefixDigests.length)) return true;
   return (s.media || []).some((x, i) => x.startsWith('m:') && l.media?.[i]?.startsWith('m:') && x !== l.media[i]);
 }
+// `prev`, taken by tolerantMatch, as this request holds it (`realignedMedia`); null when it matched as it is.
+function carriedForm(M, prev, c) {
+  if (prev?.prefixCanon !== RESUME2_CANON || prev.keepHead !== c.keepHead || prev.prefixLen > c.cut) return null;
+  const changed = changedInPrefix(M, prev);
+  return changed?.length ? realignedMedia(M, prev, changed) : null;
+}
+// Where the media of a new rule are, and the other forms of messages that changed in place under this stack.
+function mediaPlaces(M, prev, c) {
+  const was = carriedForm(M, prev, c)?.was ?? (prev?.keepHead === c.keepHead && prev.prefixLen <= c.cut ? prev.was : null);
+  return { mediaAt: resumeMediaPlaces(M, c.keepHead, c.cut), ...(was?.length ? { was } : {}) };
+}
 // Whether the rule made after `prev` from this request is for this conversation only (`ownOnly`): `prev` was taken with
 // messages changed in place, so an image it replays may have no entry in the new rule's media list, and the check that
 // keeps an image out of other conversations could not see it. Every later rule of the stack inherits it.
@@ -1300,13 +1311,8 @@ const ownOnlyAfter = (M, prev) => !!prev && (prev.ownOnly === true || (prev.pref
 // Media digests of a new rule. The span the previous media-tolerant rule replaced keeps that rule's digests: the
 // request matched them, and an image there that has since become a marker still stands for the original.
 function ruleMedia(M, prev, c, gemini = false) {
-  // taken by tolerantMatch: the stored list is lined up with the request first (a new rule must match the request it was
-  // made from); Gemini rules are never taken that way, their media have their own rules below
-  if (prev && prev.prefixCanon === RESUME2_CANON && !gemini && prev.keepHead === c.keepHead && prev.prefixLen <= c.cut) {
-    const changed = changedInPrefix(M, prev);
-    const own = changed?.length ? realignedMedia(M, prev, changed) : null;
-    if (own) return [...own, ...resumeMediaDigests(M, prev.prefixLen, c.cut)];
-  }
+  const own = gemini ? null : carriedForm(M, prev, c);
+  if (own) return [...own.media, ...resumeMediaDigests(M, prev.prefixLen, c.cut)];
   // the previous rule matched this request, so an older one was fingerprinted by matchAny when its media were intact
   // (ruleMediaList); otherwise the new rule's digests are this request's own. Verify actual per-slot digest compatibility
   // (not merely length) so an alternative surviving media subset after Gemini eviction never corrupts ordinary `media`.
@@ -1346,11 +1352,14 @@ function rulePrefix(M, prev, c, isGemini = false) {
   return {
     prefixHash: resume2PrefixHash(M, c.cut, c.keepHead),
     prefixCanon: RESUME2_CANON,
-    media: ruleMedia(M, prev, c, isGemini),
+    media: ruleMedia(M, prev, c, isGemini), ...(isGemini ? {} : mediaPlaces(M, prev, c)),
     prefixDigests: prefixDigestsOf(M, c.cut, c.keepHead),
     ...(isGemini ? { mediaOmit: ruleMediaOmit(M, prev, c) } : {}),
   };
 }
+const inSpan = (r, i) => Number.isInteger(i) && i >= r.keepHead && i < r.prefixLen;
+const validPlaces = (r) => Array.isArray(r.mediaAt) && r.mediaAt.length === r.media?.length && r.mediaAt.every((x, k) => inSpan(r, x) && (!k || x >= r.mediaAt[k - 1]));
+const validForms = (r) => Array.isArray(r.was) && r.was.every((w) => w && inSpan(r, w.at) && /^[0-9a-f]{8}$/.test(w.digest) && validMedia(w.media));
 const validMedia = (m) => Array.isArray(m) && m.every((x) => typeof x === 'string' && /^[mx]:[0-9a-f]{16}$/.test(x));
 // The resume fingerprints recorded next to an older rule (see resumeFingerprint): `<rule file>.resume` (first form, read
 // only), `<rule file>.resume2`, and `<rule file>.media-omit` (for existing Gemini rules backfilled on intact match).
@@ -1518,7 +1527,9 @@ export class RuleStore {
             if (!mediaOmit) this.log(`ALARM rule store: unreadable media-omit fingerprint for ${file}; ignored, recorded again on the next intact match`);
           }
           delete r.resume; delete r.resume2;
-          if (r.prefixDigests !== undefined && !validDigests(r.prefixDigests, r.prefixLen)) delete r.prefixDigests;   // diagnostics + retained-head exclusion only
+          if (r.prefixDigests !== undefined && !validDigests(r.prefixDigests, r.prefixLen)) delete r.prefixDigests;   // only misses the tolerant match
+          if (r.mediaAt !== undefined && !validPlaces(r)) delete r.mediaAt;
+          if (r.was !== undefined && !validForms(r)) delete r.was;
           const rule = { ...r, ...(resume ? { resume } : {}), ...(resume2 ? { resume2 } : {}), ...(mediaOmit ? { mediaOmit } : {}), _file: file, _sigs: sigs, _journalBroken: broken };
           if (mediaOmitFromSidecar) setHidden(rule, '_mediaOmitFromSidecar', true);
           setHidden(rule, '_sigFile', sigFile);
@@ -1730,7 +1741,7 @@ export class RuleStore {
   //  - the rule is this conversation's own (never the shared `default-` key, never a Gemini rule);
   //  - its last TOLERANT_TAIL messages are unchanged and at their places. Going back to an earlier message and editing it
   //    makes the client write everything after it anew, answers included, so such a request does not end the span with
-  //    the same run of messages;
+  //    the same run of messages, unless every one of them, answers included, came out the same again;
   //  - at most TOLERANT_SHARE of its messages differ (or TOLERANT_MIN in a short one), none in the retained head and no
   //    system message (those can carry tool state, which the rule replays);
   //  - every image in the request stands for one the rule held (`realignedMedia`).
@@ -1739,7 +1750,8 @@ export class RuleStore {
   tolerantMatch(messages, session, base, floor = 0) {
     if (typeof session === 'string' && session.toLowerCase().startsWith('gemini-')) return null;
     const all = this.rules(session);
-    const byId = (id) => all.find((r) => ruleId(r) === id) || null;
+    let ids = null;   // looked up only when a stack has to be followed; one identity costs a hash of the media list
+    const byId = (id) => (ids ??= new Map(all.map((r) => [ruleId(r), r]))).get(id) || null;
     const found = [];
     for (const r of all) {
       if (r.prefixLen <= floor || messages.length <= r.prefixLen || r.prefixCanon !== RESUME2_CANON || typeof r.prefixDigests !== 'string') continue;
@@ -1758,7 +1770,7 @@ export class RuleStore {
     // every pair: the longest may hold a marker where two others hold different images. Two rules of one stack are no
     // rivals (messages can have changed in place between them)
     for (const [i, { r: x }] of found.entries()) for (const { r: y } of found.slice(i + 1)) {
-      if (!carriesStack(x, y, byId) && !carriesStack(y, x, byId) && otherHistory(x, y)) { this.noteAmbiguous(session, x, y); return null; }
+      if (otherHistory(x, y) && !carriesStack(x, y, byId) && !carriesStack(y, x, byId)) { this.noteAmbiguous(session, x, y); return null; }
     }
     if (!(this.notedTolerant ??= new WeakSet()).has(out)) {
       this.notedTolerant.add(out);
@@ -2713,8 +2725,9 @@ export class Trigger {
     const byId = (id) => this.ruleById(session, id, { hydrate: false });
     if (ref && !carriesStack(prev, ref, byId) && !session.startsWith('default-') && !/^gemini-/i.test(session)) {
       // a longer rule of another conversation won the match, while one of this conversation's own carries the stack
-      const exact = matchRule(M, this.store.rules(session), { align: true, onAmbiguous: (a, b) => this.store.noteAmbiguous(session, a, b) });
-      const own = exact && carriesStack(exact, ref, byId) ? exact : this.store.tolerantMatch(M, session, exact ? exact.alignedFrom ?? exact : null, exact?.prefixLen ?? 0);
+      let unclear = false;
+      const exact = matchRule(M, this.store.rules(session), { align: true, onAmbiguous: (a, b) => { unclear = true; this.store.noteAmbiguous(session, a, b); } });
+      const own = exact && carriesStack(exact, ref, byId) ? exact : unclear ? null : this.store.tolerantMatch(M, session, exact ? exact.alignedFrom ?? exact : null, exact?.prefixLen ?? 0);
       if (own && carriesStack(own, ref, byId)) {
         const hydratedOwn = this.store.hydrate(own, session);
         if (hydratedOwn) {
