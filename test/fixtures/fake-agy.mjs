@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // A stand-in for `agy --print= --input-format stream-json --output-format stream-json` (test/agy-backend.test.mjs).
 // FAKE_AGY_MODE: ok (default) | tool | cut | nousage | error | quota (the refusal is in the log file only, as agy writes
-// it, after another refusal) | quota-stderr | exit1 | okexit1 (an answer, then exit 1) | malformed | two-runs | two-results |
+// it, after another refusal) | quota-stderr | quota-stderr-long | auth-stderr-long | exit1 | okexit1 (an answer, then exit 1) | malformed | two-runs | two-results |
 // noprompt | sleep (after the init event). FAKE_CLEAN: slow | fail. FAKE_HELP: one flag the help leaves out. Like agy it saves the run under HOME;
 // `conversations clean --yes <id>` removes the conversation and leaves the brain folder.
 import fs from 'node:fs';
@@ -44,6 +44,10 @@ process.stdin.on('end', () => {
     process.exit(0);
   }
   if (mode === 'quota-stderr') { process.stderr.write('Error: You have exhausted your capacity on this model. SECRET-MATERIAL\n'); ev({ event: 'result', result: { status: 'ERROR' } }); process.exitCode = 0; return; }
+  if (mode.endsWith('-stderr-long')) {
+    const said = mode.startsWith('quota') ? 'Individual quota reached. SECRET-MATERIAL. Resets in 3h0m0s.' : 'Error: not logged in';
+    process.stderr.write(`${said}\n${'at some line of a trace\n'.repeat(400)}`); ev({ event: 'result', result: { status: 'ERROR' } }); process.exitCode = 0; return;
+  }
   if (mode === 'error') { ev({ event: 'result', result: { status: 'ERROR', error: 'SECRET-MATERIAL' } }); process.exit(0); }
   if (mode === 'tool') ev({ event: 'step_update', step_update: { step_type: 'run_command' } });
   ev({ event: 'step_update', step_update: { step_type: 'agent_response' } });
@@ -51,7 +55,7 @@ process.stdin.on('end', () => {
   // most of a long prompt is reported as cached
   const usage = mode === 'nousage' ? { input_tokens: 'many' } : { input_tokens: 1, output_tokens: 60, thinking_tokens: 20, cache_read_tokens: input };
   const text = process.env.FAKE_TEXT || `Task: watch PR #41.\n- notes from fake agy; checked PR #41; state OPEN ${'and the log said so '.repeat(30)}`;
-  ev({ event: 'result', result: { status: 'SUCCESS', response: text, usage } });
+  ev({ event: 'result', result: { conversation_id: ID, status: 'SUCCESS', response: text, usage } });
   if (mode === 'two-results') ev({ event: 'result', result: { status: 'SUCCESS', response: 'another', usage } });
   if (mode === 'two-runs') ev({ event: 'init', conversation_id: '99999999-2222-4333-8444-555555555555' });
   if (mode === 'okexit1') process.exit(1);

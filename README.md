@@ -14,7 +14,7 @@ not routed through it.
 
 - Node.js 22 or later
 - Claude Code
-- One summariser: the Claude Code CLI (default), the Codex CLI, or a GLM API key
+- One summariser: the Claude Code CLI (default), the Codex CLI, Google's Antigravity CLI (set by hand, see below), or a GLM API key
 
 Linux (systemd user service), macOS (launchd agent) and Windows (Task Scheduler task at logon) are supported. No
 administrator rights are needed.
@@ -83,7 +83,7 @@ proxy-compacter run [--config FILE] [--port P] [--backend B] [--model M] [--log-
 |---|---|---|
 | `claude-cli` (default) | your own `claude` login | runs `claude -p` with no tools, no MCP servers, no settings files and no saved session; default model `sonnet` |
 | `codex-cli` | your own `codex` login | runs `codex exec` with its command tools turned off, a read-only sandbox, your config ignored and no saved session; never chosen by default |
-| `agy-cli` | your own Antigravity login | runs `agy --print` under an agent with no tools; Antigravity saves every run, so the proxy removes what it saved (best effort); not offered by `install`: set `COMPACT_BACKEND` or `COMPACT_BACKEND_FALLBACK` |
+| `agy-cli` | your own Antigravity login | runs `agy --print` under an agent with no tools; Antigravity saves every run, so the proxy removes what it saved (best effort); not offered by `install`: set `COMPACT_BACKEND` or `COMPACT_BACKEND_FALLBACK`, with the model in it (`agy-cli:<model>`) |
 | `glm` | a GLM API key (Z.ai) | asked for at install, stored next to the config, readable by you only |
 
 Choose one with `--backend` and its model with `--model`, for example
