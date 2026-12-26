@@ -229,6 +229,16 @@ the human's; a bound-thread or peer arrival (`A message arrived in the bound thr
 `[MESSAGE FROM NON-USER SOURCE - NOT USER INPUT]`) is kept verbatim as a notification. The whole
 block is kept in each case — splitting the human's words out of the boilerplate would be guesswork.
 
+In layout 3 only what a person wrote stays word for word. A hub bridge delivers everything in the user turn, so other
+agents' messages, watcher events, channel events and background-task notices look typed; they are recognised by the
+line the bridge or Claude Code puts first, alone or inside its wrappers (`[Batched N Agent Hub messages in arrival
+order…]`, the audience notice, the mid-turn lead, the briefing), and go to the summariser instead, about 24,000
+characters of each delivery (a batch is one) and without the briefing. A message or event header that is
+not complete is typed text. What other people write in a watched chat is material too; the owner's own words there are not. A delivery
+that also holds a person's message (a relay's `[Message from … (Telegram user id …)]`, an owner follow-up, or a match of
+`COMPACT_OWNER_MATCH`) stays whole. This applies to the part being summarised only: the notes of a stored block were
+written while the summariser was told not to repeat the messages kept beside them, so those are left where they are.
+
 A `role:"system"` message that carries a channel element AND other substantive text keeps the
 element verbatim and sends the rest to GLM as material; only the fixed `A message arrived from … /
 IMPORTANT: This is NOT from your user` wrapper is dropped — the known marker plus the rest of its

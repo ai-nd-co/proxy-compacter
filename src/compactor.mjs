@@ -382,7 +382,7 @@ function renderToolInput(input) {
 // only — the same scan the proxy uses when it carries the originals forward.
 // `skillLoads`: a skill load in a user message (skillLoadBlocks) is material on its own, never part of the person's
 // message beside it (layout 3, where the proxy replays the skill itself).
-export function classify(messages, keepHead, cut, { attachmentOffset = 0, skillLoads = false } = {}) {
+export function classify(messages, keepHead, cut, { attachmentOffset = 0, skillLoads = false, deliveriesApart = false } = {}) {
   const items = [];
   let attachment = attachmentOffset;
   // `pos` names the block (and text segment) an item came from, so the native rendering for GLM can find it again
@@ -433,12 +433,18 @@ export function classify(messages, keepHead, cut, { attachmentOffset = 0, skillL
     }
   }
   // one message is one <user-message>: text and attachment placeholders of the same message
-  // stay together, in order
+  // stay together, in order; what a bridge delivers stays apart from what was typed beside it
   const merged = [];
+  let prevDelivery = false;
   for (const it of items) {
     const prev = merged[merged.length - 1];
-    if (prev && it.kind === 'user' && prev.kind === 'user' && prev.msg === it.msg) { prev.text += `\n${it.text}`; prev.poss.push(it.pos); }
-    else merged.push({ ...it, poss: [it.pos] });
+    const itDelivery = deliveriesApart && it.kind === 'user' && (HARNESS_LEAD.test(it.text.trimStart()) || deliveryBody(it.text) !== null);
+    if (prev && it.kind === 'user' && prev.kind === 'user' && prev.msg === it.msg && !prevDelivery && !itDelivery) {
+      prev.text += `\n${it.text}`; prev.poss.push(it.pos);
+    } else {
+      merged.push({ ...it, poss: [it.pos] });
+      prevDelivery = itDelivery;
+    }
   }
   return merged;
 }
@@ -3019,6 +3025,8 @@ export function assemble(parts, notes) {
 // so a notification every few turns does not split the work into many small calls.
 
 const NATIVE_VERBATIM_LIMIT = 2000;
+// a delivered message (deliveryBody) is nowhere else in the block, so the summariser gets it whole up to this
+const DELIVERY_LIMIT = 24_000;
 // A chunk is summarized in one piece, so it is kept to the size of a few layout-1 segments, and its notes get the
 // same quarter of the material with a higher ceiling: one note per chunk must not mean a harsher ratio.
 export const NATIVE_CHUNK_TOKENS = 15000;
@@ -3130,7 +3138,8 @@ export function nativeExcerpt(messages, from, to, numbered) {
           if (v) nb.push({ type: 'text', text: `${mark(v)}${trunc(sg.text, NATIVE_VERBATIM_LIMIT)}` });
           else if (sg.kind === 'other' && sg.text) nb.push({ type: 'text', text: `${injectedLabel(sg)}\n${trunc(sg.text, LIMITS.injected)}` });
           // layout 3: a message not kept word for word is material like the rest (layout 2 numbers every one of them)
-          else if ((sg.kind === 'user' || sg.kind === 'notification') && sg.text) nb.push({ type: 'text', text: `[${sg.kind === 'user' ? 'a message delivered in the user turn' : 'an event from an external channel'}; not kept word for word here, its full text is in the archive]\n${trunc(sg.text, LIMITS.toolResult * 2)}` });
+          else if ((sg.kind === 'user' || sg.kind === 'notification') && sg.text) nb.push({ type: 'text', text: `[${sg.kind === 'user' ? 'a message delivered in the user turn' : 'an event from an external channel'}; not kept word for word here, its full text is in the archive]\n${
+            (sg.kind === 'user' && deliveryBody(sg.text) !== null) ? trunc(deliveryBody(sg.text), DELIVERY_LIMIT) : trunc(sg.text, LIMITS.toolResult * 2)}` });
         });
       } else if (b.type === 'tool_use') {
         nb.push({ type: 'tool_use', id: b.id, name: b.name, input: nativeInput(b.input) });
@@ -4015,16 +4024,20 @@ async function compactRun({ messages, keepHead, cut, fraction, glm, chunkTokens 
   // becomes several when the part is larger (its multi-chunk path), layouts 1 and 2 chunk no larger than that.
   const fit = contextChunkTokens(glm);
 
-  let items = classify(messages, head, end, { attachmentOffset, skillLoads: layout === 3 });
+  let items = classify(messages, head, end, { attachmentOffset, skillLoads: layout === 3, deliveriesApart: layout === 3 });
   if (layout === 3) {
     // Only the owner's own messages stay word for word; every other message is material for the one summary call
     // and stays complete in the archive. Without a usable archive the block would promise what is not there.
     if (!archive || typeof archive.path !== 'string' || !path.isAbsolute(archive.path) || /["<>\p{C}]/u.test(archive.path)
       || typeof archive.turns !== 'string' || !/^T\d+-T\d+$/.test(archive.turns)) throw new Error('compact layout 3: needs archive { path (absolute, plain), turns }');
     const keep = ownerKeeper(ownerMatch);
+    const ownerRe = ownerMatch ? new RegExp(ownerMatch) : null;
     const skills = latestSkills(skillTexts(messages, head, end));
-    items = items.map((it) => ((it.kind === 'user' || it.kind === 'notification') && !keep({ kind: it.kind === 'notification' ? 'channel' : 'user', text: it.text })
-      ? { ...it, kind: 'other' } : it));
+    const kept = (it) => {
+      const delivery = it.kind === 'user' ? deliveryOf(it.text, ownerRe) : null;
+      return delivery ? delivery === 'person' : keep({ kind: it.kind === 'notification' ? 'channel' : 'user', text: it.text });
+    };
+    items = items.map((it) => ((it.kind === 'user' || it.kind === 'notification') && !kept(it) ? { ...it, kind: 'other' } : it));
     const budget = { glmTimeoutMs, deadlineAt: totalTimeoutMs > 0 ? t0 + totalTimeoutMs : null,
       head: headContext(messages, head), identifierMaxComparisons, ownRefs: ownRefsOf(items),
       pair: { archive: archive.path, turns: archive.turns } };
@@ -4041,7 +4054,7 @@ async function compactRun({ messages, keepHead, cut, fraction, glm, chunkTokens 
       agedOut: agedOutOf({ agedOut: openAgedOut ?? undefined }) || [],
       maxAge: Number.isInteger(openMaxAge) && openMaxAge > 0 ? openMaxAge : 0,
       archivePath: archive.path,
-      cues: openItemCues(items.filter((it) => it.kind !== 'verbatim' && !/^\[(?:this agent ran |output of call |injected |system message\]|(?:image|document|[\w-]+) block)/.test(it.text)).map((it) => it.text)),
+      cues: openItemCues(items.filter((it) => it.kind !== 'verbatim' && !/^\[(?:this agent ran |output of call |injected |system message\]|(?:image|document|[\w-]+) block)/.test(it.text)).map((it) => deliveryBody(it.text) ?? it.text)),
     } : null;
     // One call for the whole part whatever the layout-2 chunk setting, and every bit of material summarized: a short
     // stretch quoted as it is, or a failed one kept verbatim, would carry other people's messages word for word.
@@ -4259,6 +4272,52 @@ export function ownerKeeper(ownerMatch) {
   return (it) => (it.kind === 'user' ? !HARNESS_LEAD.test(it.text.trimStart()) : !!re && re.test(it.text));
 }
 const HARNESS_LEAD = /^(?:Base directory for this skill: |Another Claude session sent a message:|A peer session sent a message|<teammate-message[\s>]|<task-notification>|This session is being continued from a previous conversation)/;
+
+const HUB_BRIEF_LEAD = /^## You are on the agent hub as "[a-z0-9][a-z0-9-]{0,63}"\r?\n/;
+const BRIDGE_OWNER_LEAD = /^\[(?:Message from |Owner follow-up |call\] )/;
+function stripLeadingReminders(text) {
+  let rest = String(text ?? '').trimStart();
+  while (rest.startsWith('<system-reminder>')) {
+    const end = rest.indexOf('</system-reminder>');
+    if (end < 0) break;
+    rest = rest.slice(end + '</system-reminder>'.length).trimStart();
+  }
+  return rest;
+}
+// What a hub bridge or Claude Code delivers in the user turn although no person wrote it: messages of other agents and
+// watcher events (alone or batched), channel events, background-task notices. Used only for the part being summarised:
+// the notes of a stored block were written without the messages kept beside them, so those stay where they are.
+// The wrapper line alone is not enough, a person can paste one: what it announces must follow it. 'person': it also
+// holds a message from a person (a relay's own header, or `ownerRe`: the owner as the relay labels them), so it stays
+// whole. null: not a delivery.
+const DELIVERY_WRAP = /^(?:The user sent a new message while you were working:\r?\n+|\[CURRENT AUDIENCE OVERRIDE: [^\n]*\]\s*\n)/;
+const DELIVERY_LEAD = new RegExp([
+  String.raw`^(?:\[Batched \d+ (?:Agent Hub messages|watcher events) in arrival order\b[^\n]*\]\s*\n)?\[(?:Message from hub agent "[^"\n]+", hub message |Watcher event from "[^"\n]+"|Broadcast from hub agent "[^"\n]+", hub message |Watched Telegram conversation, chat |DM follow-up appended to the active turn\b|Batched \d+ watcher events\. |Retained Agent Hub broadcasts\. |Bridge restart: )[^\n]*\]\s*(?:\n|$)`,
+  String.raw`^\[From the bridge, not a person: `,
+  String.raw`^\[Channel notification from MCP server "[^"\n]*"\]\s*\n<channel[\s>]`,
+  String.raw`^\[Claude Code background task notification\]\s*\n<task-notification>`].join('|'));
+const PERSON_LINE = /(?:^|\n)\[(?:Owner follow-up |Message from (?!hub agent ")|call\] )/;
+// The delivery without the bridge's briefing and notices around it; null when the text is not one.
+function deliveryBody(text) {
+  let t = String(text ?? '').trimStart();
+  // the bridge's briefing stands before the first delivery of a session: the divider before that delivery ends it
+  if (HUB_BRIEF_LEAD.test(t)) {
+    for (const m of t.slice(0, 16_000).matchAll(/\r?\n---(?=\r?\n)/g)) {
+      const after = stripLeadingReminders(t.slice(m.index + m[0].length));
+      // the first header after a divider is what was delivered, known or not: a later one may be a quotation in it
+      if (after.startsWith('[') || DELIVERY_LEAD.test(after)) { t = after; break; }
+    }
+  }
+  for (let m; (m = DELIVERY_WRAP.exec(t));) t = t.slice(m[0].length).trimStart();
+  return DELIVERY_LEAD.test(t) ? t : null;
+}
+function deliveryOf(text, ownerRe = null) {
+  // behind a briefing the whole text counts: a person's header is never part of the briefing
+  if (HUB_BRIEF_LEAD.test(String(text ?? '').trimStart()) && PERSON_LINE.test(text)) return 'person';
+  const t = deliveryBody(text);
+  if (t === null) return null;
+  return PERSON_LINE.test(t) || ownerRe?.test(t) ? 'person' : 'machine';
+}
 
 // --- folding old layout-3 blocks (design decision) ----------------------------
 // Each compaction adds a block and none ever shrank, so the stack grew until Claude Code's own compaction took over
@@ -4716,7 +4775,8 @@ function archivedTyped(body, wanted, work, spans = []) {
     const next = body.slice(p + 2, p + 2 + 400).trimStart();
     // a skill load's line or text (skillLoadBlocks: re-invocation, stand-in, a skill's own text) too (Codex r4 #1)
     // one end per blank run: the positions inside a longer run give the same text up to whitespace (Codex r5 #1)
-    if (body[p - 1] !== '\n' && (BLOCK_START.test(next) || prosePrefixKind(next) || HARNESS_LEAD.test(next) || mayBeLoad(next))) ends.push(p);
+    if (body[p - 1] !== '\n' && (BLOCK_START.test(next) || prosePrefixKind(next) || HARNESS_LEAD.test(next) || mayBeLoad(next)
+      || (next.startsWith('[') && deliveryBody(body.slice(p + 2, p + 2 + 4000)) !== null))) ends.push(p);
   }
   ends.push(body.length);
   // starts and ends are in order: the first end after each start moves forward only (r2 #3)
