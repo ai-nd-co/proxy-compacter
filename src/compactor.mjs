@@ -1805,7 +1805,7 @@ function recordOutage(glm, m, q, seq, log, tag) {
 // which raises none, may have been the one to see it)
 function alarmOutage(glm, log, tag) {
   const out = summarizerOutage(glm);
-  const key = plansOf(glm).join(',');
+  const key = plansOf(glm).sort().join(',');   // the same chain in another order is the same outage
   if (out && glm.alarm !== false && !outageAlarmed.has(key)) {
     outageAlarmed.add(key);
     log(`ALARM ${tag}: no summariser can answer: ${chainOf(glm).map((x) => outOf(glm, x)).filter((w, i, a) => a.findIndex((v) => v.key === w.key) === i).map((w) => `${w.key} ${w.why} until ${iso(w.until)}`).join(', ')}; compactions fail at once and requests over the hard cap are forwarded without waiting, until ${iso(out.until)}`);
@@ -2119,7 +2119,8 @@ async function fetchGlm(glm, body, ms, { log = () => {}, tag = 'GLM', prefer = n
   const order = orderOf(glm, prefer, log, tag);
   if (!order.length) { alarmOutage(glm, log, tag); throw noProvider(glm); }
   const fits = (m) => force || !Number.isFinite(size) || size <= capacityOf(glm, m);
-  const busyNow = (m) => { const e = glmBreaker.get(m); return !!e && e.until > Date.now(); };
+  // as in orderOf: the chain's last model is never held back as busy (its window is from an order in which it was not last)
+  const busyNow = (m) => { const e = glmBreaker.get(m); return m !== last && !!e && e.until > Date.now(); };
   const tooSmall = [];
   // the next model to call: not tried yet, its plan not out (it may have run out during this call), holding the call
   const queue = order.slice();

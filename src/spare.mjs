@@ -49,11 +49,16 @@ export function readSpare(file, now = Date.now() / 1000) {
     fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));
     const st = fs.fstatSync(fd);
     if (!st.isFile() || st.size > MAX_BYTES) return { problem: 'not a small regular file' };
-    const j = JSON.parse(fs.readFileSync(fd, 'utf8'));
+    // no more than that is read, whatever the file grew to since
+    const buf = Buffer.allocUnsafe(MAX_BYTES + 1);
+    let n = 0;
+    for (let got; n < buf.length && (got = fs.readSync(fd, buf, n, buf.length - n, null)) > 0;) n += got;
+    if (n > MAX_BYTES) return { problem: 'not a small regular file' };
+    const j = JSON.parse(buf.toString('utf8', 0, n));
     if (!num(j?.at) || !j.plans || typeof j.plans !== 'object') return { problem: 'not in the expected form' };
     if (now - j.at > STALE_S || j.at - now > 300) return { problem: 'out of date' };
     return { plans: j.plans };
-  } catch (e) { return { problem: e?.code === 'ENOENT' ? 'missing' : 'not readable' }; } finally { if (fd !== null) fs.closeSync(fd); }
+  } catch (e) { return { problem: e?.code === 'ENOENT' ? 'missing' : 'not readable' }; } finally { if (fd !== null) try { fs.closeSync(fd); } catch {} }
 }
 
 // The chain in the order this compaction uses, from the environment. The same array when the setting is off.
