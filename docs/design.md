@@ -359,6 +359,10 @@ hold it, the merge is given up after that one busy answer and the stack is folde
 its busy window is not called for it when a smaller open one was passed over: the part is split for the open one. Each compaction's log names the model of every call, which answered (`GLM answered
 by …`) and a `Summariser usage by provider:` line with each model's calls and tokens (in, cached, cache write, out).
 
+The parts of one compaction are even: the number of parts is what filling each one up gives, and each is then made as
+small as that number allows (`planNative`). Otherwise a span just over one window left a last part of a few thousand
+tokens, and the caller waited while the model thought about it.
+
 - **claude-cli**: `claude -p --output-format json --model <m> --system-prompt-file <f> --tools= --strict-mcp-config
   --setting-sources= --safe-mode --no-session-persistence --disable-slash-commands`, prompt on stdin. No tools, no MCP
   servers, no settings files, no `--dangerously-*` flag. Recursion guard: `ANTHROPIC_BASE_URL` is removed from the

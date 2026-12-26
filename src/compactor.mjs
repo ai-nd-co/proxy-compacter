@@ -3017,9 +3017,24 @@ export const nativeBudgetChars = (n) => Math.max(400, Math.min(16000, Math.round
 // `wholeRounds` (chunkTokens is a model's window: layout 3 and a part split again): the size is checked for the whole
 // round (the assistant message and what follows it up to the next one), so a chunk is over chunkTokens only when one
 // round alone is. Without it (layout 2, a target far below any window) a large tool result can push a chunk past it.
+// There the parts are also made even: as many as filling each one up gives, at the smallest size that needs no more of
+// them. A last part of a few thousand tokens made the model think for minutes about nothing, while the caller waited
+// (live 2026-12-26: 5,571 tokens in, 13 minutes for the compaction).
 export function planNative(messages, items, keepHead, cut, { chunkTokens = 60000, wholeRounds = false } = {}) {
   const tokOf = new Map();
   for (const it of items) tokOf.set(it.msg, (tokOf.get(it.msg) || 0) + estTokens(it.text));
+  const full = fillNative(messages, tokOf, keepHead, cut, { chunkTokens, wholeRounds });
+  if (!wholeRounds || full.length < 2 || !Number.isFinite(chunkTokens)) return full;
+  let best = full, lo = 0, hi = Math.floor(chunkTokens);
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2);
+    const plan = fillNative(messages, tokOf, keepHead, cut, { chunkTokens: mid, wholeRounds });
+    if (plan.length > full.length) lo = mid;
+    else { best = plan; hi = mid; }
+  }
+  return best;
+}
+function fillNative(messages, tokOf, keepHead, cut, { chunkTokens, wholeRounds }) {
   const chunks = [];
   let from = keepHead;
   let tok = 0;
