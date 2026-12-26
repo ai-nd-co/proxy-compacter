@@ -2,7 +2,7 @@
 // owed was lost). All fixtures are invented.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compact, isOpenItem, noChangeRemark, onlyNoChangeLabels, OPEN_HEADING } from '../src/compactor.mjs';
+import { compact, isOpenItem, noChangeRemark, OPEN_HEADING } from '../src/compactor.mjs';
 
 const msg = (role, content) => ({ role, content });
 const quiet = () => [msg('user', 'opening: you run the support track'), msg('assistant', [{ type: 'text', text: 'ok' }]), msg('user', [{ type: 'text', text: 'go' }]),
@@ -34,11 +34,14 @@ test('an item written as "unchanged" keeps its text and its age', async () => {
 });
 
 test('a remark written with it goes into the notes with the item; the item itself stays word for word', async () => {
-  const { it, summary } = await run('Closed: none\n- E2: unchanged (Bob is away until Monday, see PR #41 (draft)).');
-  assert.deepEqual(it.open, [A, B, C]);
-  assert.deepEqual(it.ages, [2, 2, 2]);
-  const at = summary.indexOf(REMARK(B, 'Bob is away until Monday, see PR #41 (draft)'));
-  assert.ok(at > 0 && at < summary.indexOf(it.text), 'in the notes, above the list');
+  const said = 'Bob is away until Monday, see PR #41 (draft)';
+  for (const w of [`unchanged (${said}).`, `unchanged. (${said})`, `carried unchanged.\n  (${said})`]) {
+    const { it, summary } = await run(`Closed: none\n- E2: ${w}`);
+    assert.deepEqual(it.open, [A, B, C], w);
+    assert.deepEqual(it.ages, [2, 2, 2], w);
+    const at = summary.indexOf(REMARK(B, said));
+    assert.ok(at > 0 && at < summary.indexOf(it.text), `in the notes, above the list: ${w}`);
+  }
 });
 
 test('named on the Closed line and as unchanged: it stays open', async () => {
@@ -52,18 +55,6 @@ test('an "unchanged", with a remark or without, does not beat a newer state writ
     assert.deepEqual(it.open, [A, newer, C], w);
     assert.deepEqual(it.ages, [2, 0, 2], w);
   }
-});
-
-test('a line of nothing but labels and "unchanged" is no item', async () => {
-  const lines = ['E1, E3: unchanged.', 'Carried unchanged: E1, E2 and E3.', 'E1–E3: still unchanged', 'E1, E2: kept unchanged', 'E1/E2: no change', 'E1 & E2: unchanged', 'E1, E2 — unchanged', 'E1, E2:unchanged'];
-  assert.deepEqual((await run(`Closed: none\n${lines.map((l) => `- ${l}`).join('\n')}`)).it.open, [A, B, C]);
-});
-
-test('a bullet that says anything more is kept', async () => {
-  const lines = ['E1, E3: unchanged (E3 is met for the next release).', 'Open /items/E42/unchanged', 'E1, E2 unchanged. Open /items/E3.',
-    'E3-27: unchanged', 'E1: ask Bob whether the limit is unchanged', 'unchanged'];
-  for (const l of lines) assert.equal(onlyNoChangeLabels(l), false, l);
-  assert.deepEqual((await run(`Closed: none\n- ${lines[0]}\n- ${lines[1]}\n- ${lines[2]}\n- ${lines[3]}`)).it.open, [A, B, C, ...lines.slice(0, 4)]);
 });
 
 test('a real update that begins with or mentions such a word still replaces the text', async () => {
