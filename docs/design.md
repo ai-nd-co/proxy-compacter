@@ -337,6 +337,14 @@ the hard cap: they are forwarded, the client's own compaction takes over, and th
 the first window ends. The owner digest has a chain of its own (GLM only): GLM out of usage there raises no such ALARM
 and does not count as a failure of the block for its back-off.
 
+**The owner digest runs after the save.** A compaction holds the caller's request, so it uses only digests that are ready
+and makes no digest call itself. Once the rule is saved, the digests its folded blocks still owe are asked for in the
+background and kept in memory; the next compaction puts them in. The saved rule is never changed (its text is the
+caller's cached prefix). Until then those messages stay as they are and are not turned into pointers. A failure or a
+restart costs one more round of the longer text, never a message. The background call has a queue of its own
+(`withSummariserSlot`): it starts only when no compaction waits, and with `COMPACT_MAX_PARALLEL` of 2 or more it leaves
+one slot free.
+
 Part size follows the model that answers. Layout 3 and the merge plan their calls for the window of the model the chain
 would call first now (`answerChunkTokens`), not the smallest one; layouts 1 and 2 and the re-compaction keep their
 small chunks, within every model's window (`contextChunkTokens`). A model whose window cannot hold a call is skipped

@@ -1614,7 +1614,7 @@ async function fetchJson(glm, body, ms) {
 const CLI_PERMANENT = new Set(['CLI_AUTH', 'CLI_SPAWN', 'CLI_SETUP']);
 const isCli = (glm, model) => !!model && !!glm?.backends && Object.hasOwn(glm.backends, model);
 function transport(glm, body, ms) {
-  return withSummariserSlot(() => (isCli(glm, body.model) ? cliMessages(glm.backends[body.model], body, ms) : fetchJson(glm, body, ms)));
+  return withSummariserSlot(() => (isCli(glm, body.model) ? cliMessages(glm.backends[body.model], body, ms) : fetchJson(glm, body, ms)), glm?.background === true);
 }
 // At most COMPACT_MAX_PARALLEL summariser requests at once in this process, across every conversation and every kind of
 // call (summary, correction, merge, re-compaction, owner digest); the rest wait in order (default 2; 0 = no limit).
@@ -1623,14 +1623,25 @@ function transport(glm, body, ms) {
 let summariserLimit = /^\d+$/.test(process.env.COMPACT_MAX_PARALLEL || '') ? Number(process.env.COMPACT_MAX_PARALLEL) : 2;
 let summariserActive = 0;
 const summariserQueue = [];
+// Background work (the owner digest after a save) has a queue of its own: it starts only when no compaction waits, and,
+// with a limit of 2 or more, leaves one slot free, so a compaction that starts meanwhile never waits for it.
+const backgroundQueue = [];
+const backgroundRoom = () => !summariserQueue.length && summariserActive < Math.max(1, summariserLimit - 1);
 export function setSummariserLimit(n) { summariserLimit = Number.isInteger(n) && n >= 0 ? n : 2; }
-export function summariserSlots() { return { limit: summariserLimit, active: summariserActive, waiting: summariserQueue.length }; }
-async function withSummariserSlot(fn) {
+export function summariserSlots() { return { limit: summariserLimit, active: summariserActive, waiting: summariserQueue.length, background: backgroundQueue.length }; }
+export async function withSummariserSlot(fn, background = false) {
   if (!(summariserLimit > 0)) return fn();
   // a released slot is handed to the next waiter as it is (no gap another caller could take)
-  if (summariserActive < summariserLimit) summariserActive++;
-  else await new Promise((resolve) => summariserQueue.push(resolve));
-  try { return await fn(); } finally { const next = summariserQueue.shift(); if (next) next(); else summariserActive--; }
+  if (background ? backgroundRoom() : summariserActive < summariserLimit) summariserActive++;
+  else await new Promise((resolve) => (background ? backgroundQueue : summariserQueue).push(resolve));
+  try { return await fn(); } finally {
+    const next = summariserQueue.shift();
+    if (next) next();
+    else {
+      summariserActive--;
+      while (backgroundQueue.length && backgroundRoom()) { summariserActive++; backgroundQueue.shift()(); }
+    }
+  }
 }
 async function cliMessages(backend, body, ms) {
   // max_tokens is passed on as maxOutput, a ceiling the backend may use; no backend is given a thinking limit
@@ -4609,7 +4620,8 @@ export function dropArchivedLegacyHarness({ blocks, archiveDir, readFile = archi
 // Every folded layout-3 block older than the newest `keepNewest`: its owner messages (ownerKeeper(ownerMatch)) as
 // pointers where the archive confirms them. Idempotent; the blocks given are not changed. Returns the same array when
 // nothing changed.
-export function ownerPointers({ blocks, keepNewest = 3, ownerMatch = null, readFile = readArchiveFile, log } = {}) {
+// `skip`: archives of blocks whose digest is still being made (ownerDigest cachedOnly); their messages stay word for word.
+export function ownerPointers({ blocks, keepNewest = 3, ownerMatch = null, readFile = readArchiveFile, skip = null, log } = {}) {
   const say = typeof log === 'function' ? log : () => {};
   validateBlocks(blocks);
   if (!Number.isInteger(keepNewest) || keepNewest < 0) throw new Error(`ownerPointers: keepNewest must be a whole number >= 0, got ${keepNewest}`);
@@ -4623,7 +4635,7 @@ export function ownerPointers({ blocks, keepNewest = 3, ownerMatch = null, readF
     const b = cur[i];
     if (!isBlock3(b) || b.attrs.folded !== '1') continue;
     // its owner messages are one summary already (ownerDigest); what is left word for word is short
-    if (isDigested(b)) continue;
+    if (isDigested(b) || skip?.has(b.attrs.archive)) continue;
     if (!b.header.startsWith(HEADER3F_LEAD) && !isPointed(b)) { say(`owner pointers: block ${i} has a header this version did not write; left as it is`); continue; }
     const parts = archivesOf(b);
     const paths = parts.map((a) => a.path);
@@ -4683,9 +4695,9 @@ const foldKeepNewestFromEnv = () => {
 };
 
 // The proxy's hook: COMPACT_OWNER_POINTERS=1 turns it on (read at each call); otherwise the blocks come back as given.
-export function ownerPointersWithEnv({ blocks, log, archiveDir } = {}) {
+export function ownerPointersWithEnv({ blocks, log, archiveDir, skip = null } = {}) {
   if (process.env.COMPACT_OWNER_POINTERS !== '1') return { blocks, stats: null };
-  return ownerPointers({ blocks, log, keepNewest: foldKeepNewestFromEnv(), ownerMatch: process.env.COMPACT_OWNER_MATCH || null, readFile: archiveReader(archiveDir) });
+  return ownerPointers({ blocks, log, keepNewest: foldKeepNewestFromEnv(), ownerMatch: process.env.COMPACT_OWNER_MATCH || null, readFile: archiveReader(archiveDir), skip });
 }
 
 // --- the owner's messages in a folded block as ONE summary (design decision) ------------
@@ -5030,10 +5042,15 @@ Output only the summary: no preamble, no closing line, no code fences, no XML ta
 // One GLM call (with the model fallback and its breaker, fetchGlm) for one block's summary. The whole output room
 // (glmMaxTokensCap), the same settings as every compaction call: thinking is never limited, only the text, by the prompt.
 // Returns { text, usage, model, ms }; throws an error whose `reason` is a short category for the log.
+const digestBody = (glm, prompt) => ({ model: glm.model, max_tokens: glmMaxTokensCap(glm.maxTokensCap), temperature: 0, system: prompt.system,
+  messages: [{ role: 'user', content: prompt.text }] });
+const digestKey = (glm, prompt) => {
+  const body = digestBody(glm, prompt);
+  return crypto.createHash('sha256').update(JSON.stringify([glm.model, glm.fallbackModel ?? null, body.max_tokens, body.system, prompt.text])).digest('hex');
+};
 async function ownerDigestCall(glm, prompt, ms, log, tag, left = () => Infinity) {
-  const body = { model: glm.model, max_tokens: glmMaxTokensCap(glm.maxTokensCap), temperature: 0, system: prompt.system,
-    messages: [{ role: 'user', content: prompt.text }] };
-  const key = crypto.createHash('sha256').update(JSON.stringify([glm.model, glm.fallbackModel ?? null, body.max_tokens, body.system, prompt.text])).digest('hex');
+  const body = digestBody(glm, prompt);
+  const key = digestKey(glm, prompt);
   const kept = digestAnswers.get(key);
   if (kept) { log(`${tag}: the answer accepted for this exact request at an earlier compaction is reused (no call)`); return { ...kept, reused: true, keep: () => {}, forget: () => digestAnswers.delete(key) }; }
   const rec = { n: 1, t0: Date.now(), maxTokens: body.max_tokens, budget: prompt.target };
@@ -5115,8 +5132,10 @@ function digestBlock(b, lead, owner, msgs, text) {
 // Every folded single-archive layout-3 block older than the newest `keepNewest`, oldest first, up to `maxBlocks`: its
 // owner messages (ownerKeeper(ownerMatch), and the pointers ownerPointers made from them) replaced by one summary.
 // The blocks given are not changed; returns the same array when nothing changed. stats.calls: the GLM calls made.
+// `cachedOnly` (a compaction, while its caller waits): only answers already kept are used, no call is made; `pending`
+// names the archives of the blocks still due, which ownerDigestLaterWithEnv summarizes once the rule is saved.
 export async function ownerDigest({ blocks, keepNewest = 3, ownerMatch = null, readFile = readArchiveFile, glm, maxBlocks = OWNER_DIGEST_MAX_BLOCKS,
-  glmTimeoutMs = 300000, deadlineAt = null, attempted = null, expect = OWNER_DIGEST_EXPECT, log } = {}) {
+  glmTimeoutMs = 300000, deadlineAt = null, attempted = null, expect = OWNER_DIGEST_EXPECT, cachedOnly = false, log } = {}) {
   const say = typeof log === 'function' ? log : () => {};
   validateBlocks(blocks);
   if (!Number.isInteger(keepNewest) || keepNewest < 0) throw new Error(`ownerDigest: keepNewest must be a whole number >= 0, got ${keepNewest}`);
@@ -5204,7 +5223,13 @@ export async function ownerDigest({ blocks, keepNewest = 3, ownerMatch = null, r
   for (const { i, mark } of remarked) cur[i] = { ...blocks[i], digestSkip: mark };
   if (waiting.length) say(`owner digest: ${waiting.length} block(s) failed twice or more in a row and wait before the next try (block ${waiting.join(', ')})`);
   if (small.length) say(`owner digest: ${small.length} folded block(s) too small for a summary to save room (block ${small.join(', ')}); left as they are`);
-  const unchanged = remarked.length ? { blocks: cur, stats: { ...none.stats, marked: remarked.length } } : none;
+  const due = cachedOnly ? chosen.filter((c) => !digestAnswers.has(digestKey(glm, c.prompt))) : [];
+  const owed = cachedOnly ? { pending: due.map((c) => c.b.attrs.archive) } : {};
+  if (due.length) {
+    say(`owner digest: ${due.length} folded block(s) are summarized after the save, for the next compaction; until then their messages stay as they are (block ${due.map((c) => c.i).join(', ')})`);
+    chosen.splice(0, chosen.length, ...chosen.filter((c) => !due.includes(c)));
+  }
+  const unchanged = { ...(remarked.length ? { blocks: cur, stats: { ...none.stats, marked: remarked.length } } : none), ...owed };
   if (!chosen.length) return unchanged;
   const left = () => (deadlineAt ? deadlineAt - Date.now() : Infinity);
   if (left() < 60000) { say(`owner digest: ${Math.round(left() / 1000)} s left of the compaction's deadline; not summarizing now`); return unchanged; }
@@ -5260,10 +5285,10 @@ export async function ownerDigest({ blocks, keepNewest = 3, ownerMatch = null, r
     else { messages += r.messages; touched++; }
   }
   const stats = { blocks: touched, messages, calls: chosen.length, ...(marked ? { marked } : {}) };
-  if (!touched) return { blocks: marked ? cur : blocks, stats };
+  if (!touched) return { blocks: marked ? cur : blocks, stats, ...owed };
   const before = renderStack(blocks).length, after = renderStack(cur).length;
   say(`owner digest: ${messages} message(s) in ${touched} folded block(s) -> one summary per block (${before} -> ${after} chars)`);
-  return { blocks: cur, stats: { ...stats, charsBefore: before, charsAfter: after } };
+  return { blocks: cur, stats: { ...stats, charsBefore: before, charsAfter: after }, ...owed };
 }
 
 // COMPACT_OWNER_DIGEST_MAX_BLOCKS: unset, empty or not a whole number means OWNER_DIGEST_MAX_BLOCKS.
@@ -5302,8 +5327,9 @@ export async function ownerDigestWithEnv({ blocks, log, state = null, archiveDir
   // may still have one)
   const glm = glmFromEnv({ attempts: 1, alarm: false });
   if (!glm.apiKey) { if (typeof log === 'function') log('owner digest: GLM_API_KEY not set; not summarizing'); return { blocks, stats: null }; }
+  if (state?.background) glm.background = true;
   const out = await ownerDigest({ blocks, log, glm, maxBlocks: left, readFile: archiveReader(archiveDir), keepNewest: foldKeepNewestFromEnv(), ownerMatch: process.env.COMPACT_OWNER_MATCH || null,
-    glmTimeoutMs: Number(process.env.COMPACT_GLM_TIMEOUT_MS || 300000), expect: digestExpectFromEnv(), deadlineAt: state?.deadlineAt ?? null, attempted: state ? (state.digestTried ??= new Set()) : null });
+    glmTimeoutMs: Number(process.env.COMPACT_GLM_TIMEOUT_MS || 300000), expect: digestExpectFromEnv(), cachedOnly: state?.digestLater === true, deadlineAt: state?.deadlineAt ?? null, attempted: state ? (state.digestTried ??= new Set()) : null });
   if (state) state.digestLeft = left - (out.stats?.calls ?? 0);
   return out;
 }
@@ -5313,15 +5339,26 @@ export async function ownerDigestWithEnv({ blocks, log, state = null, archiveDir
 // With COMPACT_OWNER_DIGEST unset it is ownerPointersWithEnv exactly.
 export async function ownerMessagesWithEnv({ blocks, log, state = null, archiveDir } = {}) {
   if (process.env.COMPACT_OWNER_DIGEST !== '1') return ownerPointersWithEnv({ blocks, log, archiveDir });
-  let cur = blocks, digest = null;
+  let cur = blocks, digest = null, pending = [];
   try {
     const d = await ownerDigestWithEnv({ blocks, log, state, archiveDir });
-    if (Array.isArray(d?.blocks) && d.blocks.length === blocks.length) { cur = d.blocks; digest = d.stats; }
+    if (Array.isArray(d?.blocks) && d.blocks.length === blocks.length) { cur = d.blocks; digest = d.stats; pending = d.pending ?? []; }
   } catch (e) {
     if (typeof log === 'function') log(`ALARM owner digest failed (${e?.message ?? String(e)}); blocks kept as they were`);
   }
-  const p = ownerPointersWithEnv({ blocks: cur, log, archiveDir });
+  const p = ownerPointersWithEnv({ blocks: cur, log, archiveDir, skip: new Set(pending) });
   return { blocks: p.blocks, stats: { digest, pointers: p.stats } };
+}
+
+// After a rule is saved: the digests its blocks still owe, asked for now so the next compaction finds them ready
+// (ownerDigest cachedOnly). The answers are only kept in memory: the saved rule, whose text the caller has cached, is
+// never changed, and a restart only means the messages stay as they are for one more compaction. One run per
+// conversation at a time.
+const digestRuns = new Set();
+export async function ownerDigestLaterWithEnv({ blocks, log, archiveDir, key = '' } = {}) {
+  if (process.env.COMPACT_OWNER_DIGEST !== '1' || digestRuns.has(key)) return null;
+  digestRuns.add(key);
+  try { return (await ownerDigestWithEnv({ blocks, log, state: { background: true }, archiveDir })).stats; } finally { digestRuns.delete(key); }
 }
 
 // --- merging old layout-3 blocks with one GLM call (design decision) -----------------
