@@ -311,3 +311,27 @@ test('a marker is matched by the other marker text and by an image, never under 
   assert.equal(store.matchAny(rejected, 'default-0123456789')?.rule.prefixLen, 10);
   assert.equal(store.matchAny(M, 'default-0123456789'), null);
 });
+
+test('an image sent while the agent was working becomes a wrapped marker: the rule still applies; other wrapped text is changed text', () => {
+  const wrap = (t) => `<system-reminder>\n${t}\n</system-reminder>`;
+  const M = conv(8);
+  // tool results, then the text and the image of a message that arrived during the turn
+  M[5].content.push({ type: 'text', text: 'The user sent a new message while you were working:\nsee the photo' }, img('QUEUED'));
+  const put = (t) => { const S = structuredClone(M); S[5].content[S[5].content.length - 1] = { type: 'text', text: t }; return S; };
+  const media = newRule(M, 10);
+  const resume2 = { keepHead: 2, prefixLen: 10, prefixHash: resume2PrefixHash(M, 10, 2), prefixCanon: RESUME2_CANON, media: resumeMediaDigests(M, 2, 10), summary: 'S' };
+  for (const rule of [media, resume2]) {
+    assert.equal(matchRule(M, [rule]), rule);
+    for (const t of [MARK, REJECTED]) {
+      assert.equal(matchRule(put(wrap(t)), [rule]), rule, 'wrapped marker');
+      assert.equal(matchRule(put(wrap(t)), [rule], { exactMedia: true }), null, 'never for a rule of another conversation');
+      for (const bad of [wrap(`${t} more`), `${wrap(t)}\nmore`, wrap(`${t}\n${t}`), wrap('see the photo'), `<system-reminder>${t}</system-reminder>`]) {
+        assert.equal(matchRule(put(bad), [rule]), null, 'anything else is changed text');
+      }
+    }
+  }
+  // the marker in the request a rule was made on, and the image back after a resume
+  const S = put(wrap(MARK));
+  const made = { ...resume2, prefixHash: resume2PrefixHash(S, 10, 2), media: resumeMediaDigests(S, 2, 10) };
+  assert.equal(matchRule(M, [made]), made);
+});

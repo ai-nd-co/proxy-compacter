@@ -21,10 +21,14 @@ export const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const MEDIA = { type: 'media' };
 // The complete texts Claude Code puts in place of a media block, verbatim (2026-11 transcripts; no variable part): the
 // request limit, and an image the API rejected. Anything else, a marker with text appended included, is ordinary text.
-export const MEDIA_MARKERS = new Set([
+const MARKER_TEXTS = [
   '[media removed: request limit. You have already seen this, and what you concluded from it still stands. It made room for newer images and documents. Re-reading pushes out others and re-sends everything, so don\'t re-read them all.]',
   '(media removed — rejected by API)',
-]);
+];
+// An image in a message sent while the agent was working goes out next to its text, and its marker is wrapped (live
+// 2026-12-26: one such image was removed, the newest rule stopped matching, and the request went out over the context
+// limit). Both forms are complete texts; a wrapper with anything else in it is ordinary text.
+export const MEDIA_MARKERS = new Set(MARKER_TEXTS.flatMap((t) => [t, `<system-reminder>\n${t}\n</system-reminder>`]));
 const isMarker = (b) => b.type === 'text' && MEDIA_MARKERS.has(b.text);
 const isMedia = (b) => b.type === 'image' || b.type === 'document' || isMarker(b);
 const stripCC = (b, media = false) => {
