@@ -2181,7 +2181,7 @@ export class Trigger {
       this.calibDirty = Boolean(e) || written !== this.calibVersion;   // changed since this version was taken
       if (e) { this.log(`calibration: ${file} not written (${e.message}); tried again on the next answer`); }
     };
-    if (sync) this.writeNow(file, data, done);
+    if (sync || this.stopped) this.writeNow(file, data, done);
     else (this.calibFile ??= new BackgroundFile(file, done)).write(data, version);
   }
   writeNow(file, data, done) {
@@ -2529,7 +2529,7 @@ export class Trigger {
     for (const [k, v] of this.idleSeen) if (now - v > IDLE_SEEN_KEEP_MS) this.idleSeen.delete(k);
     const data = JSON.stringify(Object.fromEntries(this.idleSeen));
     const done = (e) => { this.idleSeenFailed = Boolean(e); if (e) this.log(`idle-wake: ${file} not written (${e.message})`); };
-    if (sync) this.writeNow(file, data, done);
+    if (sync || this.stopped) this.writeNow(file, data, done);
     else (this.idleSeenOut ??= new BackgroundFile(file, done)).write(data);
   }
   // Records a main-thread request of `session` arriving at `at` (in memory) and returns how long the conversation had
@@ -2561,7 +2561,10 @@ export class Trigger {
 
   // At a graceful stop: writes what the once-a-minute throttles still hold in memory, so the next process sees each
   // conversation's last send and last real context. Only sends count: an arrival held in an idle wake stays unrecorded.
-  flush() {
+  // From here on nothing is written in the background: the process can end at any moment (an answer's usage read from a
+  // decompressed copy can arrive after the answer itself).
+  flush({ stopped = false } = {}) {
+    if (stopped) this.stopped = true;
     if (this.idleMinTokens && this.idleSeen && this.store?.dir) {
       let newer = false;
       for (const s of this.state.values()) {

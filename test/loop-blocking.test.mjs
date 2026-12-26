@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { canon, mediaCanon, mediaPrefixHash, prefixHash, resume2Canon, resume2PrefixHash, resumeCanon, resumePrefixHash } from '../src/substitute.mjs';
 import { BackgroundFile } from '../src/safefs.mjs';
-import { CALIBRATION_FILE, RuleStore, Trigger } from '../src/trigger.mjs';
+import { CALIBRATION_FILE, IDLE_SEEN_FILE, RuleStore, Trigger } from '../src/trigger.mjs';
 
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'pc-loop-'));
@@ -115,4 +115,19 @@ test('what changed while a state file was being written stays marked as unsaved,
   assert.equal(scaleOf('k'), 4);
   assert.equal(t.calibDirty, false);
   assert.equal(t.calibFailed, false);
+});
+
+test('after the flush of a stop, what still arrives is on disk before the call returns', async () => {
+  const dir = tmp();
+  const t = new Trigger({ store: new RuleStore(dir), idleMinTokens: 1000, log: () => {} });
+  t.flush();
+  t.seenSent('a', Date.now());
+  assert.ok(!fs.existsSync(path.join(dir, IDLE_SEEN_FILE)), 'an ordinary flush changes nothing: still in the background');
+  await t.settled();
+  t.flush({ stopped: true });
+  t.saveCalibration('k', { scale: 7, applied: 'a'.repeat(64) });
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, CALIBRATION_FILE), 'utf8')).k.scale, 7);
+  t.seenSent('b', Date.now());
+  assert.ok('b' in JSON.parse(fs.readFileSync(path.join(dir, IDLE_SEEN_FILE), 'utf8')));
+  assert.equal(t.settled(), null);
 });
