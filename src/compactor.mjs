@@ -3494,6 +3494,23 @@ export function openItemKey(text) {
   return { kind: m[1], parties, obligation: ob.replace(/\s+/g, ' ').replace(/[\s.;,]+$/, '').trim() };
 }
 export const sameOpenItem = (a, b) => !!a && !!b && a.kind === b.kind && a.parties === b.parties && a.obligation === b.obligation;
+// A bullet about carried items by their E numbers in a form that is no update ("E3/E8: unchanged as stated", "Carried
+// E-items unchanged: …"), although the prompt asks for none (live 2026-12-26: 13 of the 40 lines shown to an agent were
+// such bullets, and 13 real items went out of sight behind them). The numbers mean nothing outside that one list.
+// { item }: the item to store, without the numbers when one of the four forms follows them, and without a "NEW" before
+// its kind; { about }: no item, a remark on carried ones, for the notes. Only numbers of carried items count (1 to
+// prevCount), and only at the start and before a colon: "E12/E13 boards need a fan" is an item with names of its own.
+const E_LABEL = String.raw`E\d+(?:\s?–\s?E?\d+|\s?-\s?E\d+)?`;
+const LABEL_LEAD = new RegExp(String.raw`^(${E_LABEL}(?:\s*(?:[/,;&]|and)\s*${E_LABEL})*)(?:\s*\([^()]*\))?(?:\s+(?:kept|remains?|stays?|still|unchanged)\b[^:]*)?:\s+(\S[\s\S]*)$`);
+const NEW_KIND = new RegExp(`^NEW\\s+(?=(?:${OPEN_KINDS.join('|')}):)`);
+export function tidyOpenItem(text, prevCount) {
+  const t = String(text).trim().replace(NEW_KIND, '');
+  if (prevCount > 0 && /^Carried\s+(?:older\s+)?(?:E-items\b|items\s*\(\s*E\d)/.test(t)) return { about: t };
+  const m = LABEL_LEAD.exec(t);
+  if (!m || (m[1].match(/\d+/g) || []).some((n) => Number(n) < 1 || Number(n) > prevCount)) return { item: t };
+  return OPEN_KIND.test(m[2]) ? { item: m[2] } : { about: t };
+}
+export const ABOUT_CARRIED = 'About items carried open from earlier parts (the E numbers are their places in the list of that time):';
 // The open-items list is a work-summary item that carries the list itself (`open`) and renders as its text: a proxy
 // rolled back to a version without this feature renders it the same, as one more work summary.
 // It counts only while its text is still what the list renders to: a version without this feature may have rewritten the
@@ -3806,6 +3823,22 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
   if (openItems) for (const c of toCall) for (const v of c.validated || []) {
     if (!added.includes(v)) { added.push(v); fallback.add(v); say(`open items: kept an item an earlier answer validated and the last one left out${process.env.COMPACT_LOG_SAMPLES === '1' ? `: ${v.slice(0, 80)}` : ''}`); }
   }
+  // Bullets that only remark on carried items leave the list for the notes (tidyOpenItem), also those an earlier
+  // compaction stored as items; without notes to take them they stay in the list.
+  const about = new Set(), aboutAt = toCall.findLast((c) => c.note);
+  if (openItems && aboutAt) {
+    for (const [i, v] of added.entries()) {
+      const t = tidyOpenItem(v, prevOpen.length);
+      if (t.about) { about.add(v); continue; }
+      if (t.item !== v && fallback.delete(v)) fallback.add(t.item);
+      added[i] = t.item;
+    }
+    prevOpen.forEach((v, i) => { if (!replaced.has(i + 1) && !closed.has(i + 1) && tidyOpenItem(v, prevOpen.length).about) about.add(v); });
+    if (about.size) {
+      aboutAt.note = `${aboutAt.note.trimEnd()}\n\n${ABOUT_CARRIED}\n${[...about].map((v) => `- ${v}`).join('\n')}`;
+      say(`open items: ${about.size} line(s) only remark on carried items by number; moved to the notes`);
+    }
+  }
   // Earlier items not closed, word for word, then the new ones; a new bullet that repeats a carried one is not added
   // twice. Missing section (after its correction): nothing is closed and nothing added — the compaction goes on.
   let open = null, openAgeOut = null;
@@ -3831,7 +3864,7 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
     const carried = prevOpen.flatMap((t, i) => (replaced.has(i + 1) ? [[replaced.get(i + 1), 3]] : (closed.has(i + 1) ? [] : [[t, 0]])));
     for (const [j, [t, rank]] of [...carried, ...added.map((t) => [t, fallback.has(t) ? 1 : 2])].entries()) {
       const n = t.trim();
-      if (!n) continue;
+      if (!n || about.has(t)) continue;
       const age = olderBy.get(n) ?? 0;
       const repeat = seen.has(n);
       seen.add(n);

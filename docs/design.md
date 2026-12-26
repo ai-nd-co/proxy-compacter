@@ -503,6 +503,10 @@ its text at the block's end (a rollback renders it the same, as one more work su
   `COMPACT_OPEN_MAX_AGE=0` and let each conversation compact once. That rewrites only each conversation's newest rule:
   an older stored rule with the note (one a fork could still match) stays unreadable as a list to the older proxy.
 
+The summariser sometimes writes a bullet that only remarks on carried items by number ("E1/E3: unchanged as stated").
+Such a bullet is no open item: it goes to the notes, so it takes no place among the 40 shown (`tidyOpenItem`). A leading
+number or "NEW" before one of the four forms is cut off, the item stays.
+
 Three invariants hold whatever GLM answers (each has a property-style test in `test/open-items.test.mjs` sweeping the
 reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, unproven acts, HTTP 400 on retry):
 
