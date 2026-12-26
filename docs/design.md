@@ -16,7 +16,7 @@ the measured rules the design rests on. For installing and using it, see the [RE
   background compaction. The latest client prefix must still match the candidate when the rule is saved.
   Re-compaction appends the new summary to the previous one (older summaries are never re-summarized).
 - `src/compactor.mjs` — builds the summary text for one span with GLM (see Compaction). The proxy places it.
-- `src/backends.mjs` — the summariser backends besides GLM: `claude-cli`, `codex-cli` (see Summariser backends).
+- `src/backends.mjs` — the summariser backends besides GLM: `claude-cli`, `codex-cli`, `agy-cli` (see Summariser backends).
 - `bin/proxy-compacter.mjs`, `src/cli.mjs`, `src/config.mjs`, `src/service.mjs` — the installer CLI (see Installing it
   as a service).
 - `tools/compact-capture.mjs` — compacts a captured request body; `--dry` classifies without calling GLM.
@@ -278,21 +278,21 @@ plus `{ name, model, contextTokens, supportsThinking }`; every summariser call (
 re-compaction) goes through it, so the fallback, retries, corrections, checks and the call log (`GLM call <n> <model>`,
 the model being e.g. `claude-cli:sonnet`) are the same for all of them. The fold is code only.
 
-- `COMPACT_BACKEND` — `glm` (default) | `claude-cli` | `codex-cli`, optionally `:<model>` (`claude-cli:haiku`,
+- `COMPACT_BACKEND` — `glm` (default) | `claude-cli` | `codex-cli` | `agy-cli`, optionally `:<model>` (`claude-cli:haiku`,
   `glm:glm-5.3`).
   Unset, or `glm` with no `COMPACT_BACKEND_FALLBACK`, is the GLM setup above, and each call's request is the same as
   before (`test/backends.test.mjs` compares one with a golden capture). What the chain adds even there: GLM 1113, 1308
   and 1310 open an out-of-usage window (below); a layout-3 part larger than the window is split at whole rounds; a part
   measured over the window is split again; and a usage line per provider. A CLI backend needs no `GLM_API_KEY`.
 - `COMPACT_BACKEND_MODEL` — the primary CLI backend's model (GLM's is `GLM_MODEL` or the spec's suffix). claude-cli default `sonnet`; Haiku fits when the material
-  does (see context below). codex-cli default: the CLI's own.
+  does (see context below). codex-cli and agy-cli default: the CLI's own.
 - `COMPACT_BACKEND_FALLBACK` — the backends a call moves on to, in order, comma-separated (e.g.
   `claude-cli:sonnet,codex-cli` behind `glm`, or `glm:glm-5.3,claude-cli` to keep the second GLM model first); `none`
   turns it off. One entry is the single fallback of before, with the chain's additions: the windows below, layout 3 and
   the merge planned for the model that answers now, and a skip window for a CLI that cannot answer at all. Unset: a CLI
   primary has no fallback, `glm` keeps `GLM_FALLBACK_MODEL`.
 - `COMPACT_SPARE_FILE` — an absolute path to a JSON file `{ "at": <epoch s>, "plans": { "glm": { "left": <percent>,
-  "reset": <epoch s> }, "claude-cli": …, "codex-cli": … } }`: each plan's share left and when its week ends. At the start
+  "reset": <epoch s> }, "claude-cli": …, "codex-cli": …, "agy-cli": … } }`: each plan's share left and when its week ends. At the start
   of a compaction the chain is sorted by what is going spare, the share left minus the share of the week still to run,
   and kept in that order for all its calls; every provider stays in it as a fallback. A plan with no usable figure, or at
   its floor, goes behind the others in the configured order. A file that is missing, unreadable or older than 30 minutes
@@ -304,11 +304,11 @@ the model being e.g. `claude-cli:sonnet`) are the same for all of them. The fold
 - `COMPACT_QUOTA_MINUTES` — how long a plan that answered "out of usage" is skipped (default 60); a sooner stated reset
   shortens it, nothing lengthens it.
 - `COMPACT_BACKEND_CONTEXT_TOKENS` — the CLI model's context window (default 200000), for every CLI backend;
-  `COMPACT_CLAUDE_CONTEXT_TOKENS` / `COMPACT_CODEX_CONTEXT_TOKENS` override it for one (in a chain their windows differ,
+  `COMPACT_CLAUDE_CONTEXT_TOKENS` / `COMPACT_CODEX_CONTEXT_TOKENS` / `COMPACT_AGY_CONTEXT_TOKENS` override it for one (in a chain their windows differ,
   e.g. a larger Claude window and Codex's default model at 272,000, about 258,000 usable).
-- `COMPACT_BACKEND_EFFORT` — passed as claude's `--effort` / codex's `model_reasoning_effort` when set; unset, the
+- `COMPACT_BACKEND_EFFORT` — passed as claude's and agy's `--effort` / codex's `model_reasoning_effort` when set; unset, the
   backend's own default. Nothing else limits thinking or output.
-- `COMPACT_CLAUDE_BIN`, `COMPACT_CODEX_BIN` — the binaries (default `claude`, `codex` on `PATH`).
+- `COMPACT_CLAUDE_BIN`, `COMPACT_CODEX_BIN`, `COMPACT_AGY_BIN` — the binaries (default `claude`, `codex`, `agy` on `PATH`).
 - `COMPACT_CODEX_USER_CONFIG=1` — keep the person's `~/.codex/config.toml` (a custom provider); by default it is ignored.
 
 How they run: no shell. The binary is found on `PATH` (on Windows by `PATHEXT` only, so npm's `.cmd` shim wins over its
@@ -399,6 +399,17 @@ waited for them. Every other plan fills its parts up.
   --ignore-user-config --color never [-m <model>] -`; the system prompt leads the stdin prompt, after one line asking
   for text only. The final message is the `-o` file; usage and reasoning come from the JSON events. A version without
   `--ignore-user-config` is refused unless `COMPACT_CODEX_USER_CONFIG=1`.
+- **agy-cli** (Google Antigravity): `agy --no-server --agent proxy-compacter-notes --settings <deny rules> --log-file <f>
+  --input-format stream-json --output-format stream-json [--model <m>] --print=`. agy has no "no tools" flag, so the call
+  runs under an agent file written to the empty directory, with no tools and none of the person's customizations; deny
+  rules for every tool are a second lock, and an answer from a run with any other step than the prompt and the reply is
+  refused. agy shortens a single message at about 190 KB without failing, but not the agent's own text: the system prompt
+  and the conversation go into the agent file, and only the last text, what to write, is the message. An answer whose
+  reported input is under a sixth of the characters sent is refused as cut. agy saves every run: after the call the
+  saved conversation (`agy conversations clean --yes <id>`) and the folder of its logs are removed, by the run's own id;
+  a proxy stopped within seconds of a timed-out call can leave one behind. `ANTIGRAVITY_CLOUD_CODE_ENDPOINT`, which can
+  point at this proxy, never passes to the child, and `--no-server` keeps it off a server started with that setting. The
+  installer does not offer it.
 
 Context fitting: a backend with a known window gets material it can hold. Per call, about
 `(contextTokens - 16000 prompt - 64000 answer) * 0.85` tokens of material (`fitChunkTokens`; 102,000 at 200k). Layout 3,
