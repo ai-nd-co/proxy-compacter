@@ -438,7 +438,7 @@ export function classify(messages, keepHead, cut, { attachmentOffset = 0, skillL
   let prevHarness = false;
   for (const it of items) {
     const prev = merged[merged.length - 1];
-    const itHarness = it.kind === 'user' ? isHarnessUserText(it.text) : false;
+    const itHarness = it.kind === 'user' ? isHarnessUserText(it.text) || deliveryOf(it.text) !== null : false;
     if (prev && it.kind === 'user' && prev.kind === 'user' && prev.msg === it.msg && !prevHarness && !itHarness) {
       prev.text += `\n${it.text}`; prev.poss.push(it.pos);
     } else {
@@ -3029,6 +3029,8 @@ export function assemble(parts, notes) {
 // so a notification every few turns does not split the work into many small calls.
 
 const NATIVE_VERBATIM_LIMIT = 2000;
+// a delivered message (deliveryBody) is nowhere else in the block, so the summariser gets it whole up to this
+const DELIVERY_LIMIT = 24_000;
 // A chunk is summarized in one piece, so it is kept to the size of a few layout-1 segments, and its notes get the
 // same quarter of the material with a higher ceiling: one note per chunk must not mean a harsher ratio.
 export const NATIVE_CHUNK_TOKENS = 15000;
@@ -3140,7 +3142,8 @@ export function nativeExcerpt(messages, from, to, numbered) {
           if (v) nb.push({ type: 'text', text: `${mark(v)}${trunc(sg.text, NATIVE_VERBATIM_LIMIT)}` });
           else if (sg.kind === 'other' && sg.text) nb.push({ type: 'text', text: `${injectedLabel(sg)}\n${trunc(sg.text, LIMITS.injected)}` });
           // layout 3: a message not kept word for word is material like the rest (layout 2 numbers every one of them)
-          else if ((sg.kind === 'user' || sg.kind === 'notification') && sg.text) nb.push({ type: 'text', text: `[${sg.kind === 'user' ? 'a message delivered in the user turn' : 'an event from an external channel'}; not kept word for word here, its full text is in the archive]\n${trunc(sg.text, LIMITS.toolResult * 2)}` });
+          else if ((sg.kind === 'user' || sg.kind === 'notification') && sg.text) nb.push({ type: 'text', text: `[${sg.kind === 'user' ? 'a message delivered in the user turn' : 'an event from an external channel'}; not kept word for word here, its full text is in the archive]\n${
+            (sg.kind === 'user' && deliveryBody(sg.text) !== null) ? trunc(deliveryBody(sg.text), DELIVERY_LIMIT) : trunc(sg.text, LIMITS.toolResult * 2)}` });
         });
       } else if (b.type === 'tool_use') {
         nb.push({ type: 'tool_use', id: b.id, name: b.name, input: nativeInput(b.input) });
@@ -4032,9 +4035,13 @@ async function compactRun({ messages, keepHead, cut, fraction, glm, chunkTokens 
     if (!archive || typeof archive.path !== 'string' || !path.isAbsolute(archive.path) || /["<>\p{C}]/u.test(archive.path)
       || typeof archive.turns !== 'string' || !/^T\d+-T\d+$/.test(archive.turns)) throw new Error('compact layout 3: needs archive { path (absolute, plain), turns }');
     const keep = ownerKeeper(ownerMatch);
+    const ownerRe = ownerMatch ? new RegExp(ownerMatch) : null;
     const skills = latestSkills(skillTexts(messages, head, end));
-    items = items.map((it) => ((it.kind === 'user' || it.kind === 'notification') && !keep({ kind: it.kind === 'notification' ? 'channel' : 'user', text: it.text })
-      ? { ...it, kind: 'other' } : it));
+    const kept = (it) => {
+      const delivery = it.kind === 'user' ? deliveryOf(it.text, ownerRe) : null;
+      return delivery ? delivery === 'person' : keep({ kind: it.kind === 'notification' ? 'channel' : 'user', text: it.text });
+    };
+    items = items.map((it) => ((it.kind === 'user' || it.kind === 'notification') && !kept(it) ? { ...it, kind: 'other' } : it));
     const budget = { glmTimeoutMs, deadlineAt: totalTimeoutMs > 0 ? t0 + totalTimeoutMs : null,
       head: headContext(messages, head), identifierMaxComparisons, ownRefs: ownRefsOf(items),
       pair: { archive: archive.path, turns: archive.turns } };
@@ -4305,6 +4312,34 @@ function isHarnessUserText(text) {
     return !after || HARNESS_LEAD.test(after);
   }
   return false;
+}
+
+// What a hub bridge or Claude Code delivers in the user turn although no person wrote it: messages of other agents and
+// watcher events (alone or batched), channel events, background-task notices. Used only for the part being summarised:
+// the notes of a stored block were written without the messages kept beside them, so those stay where they are.
+// The wrapper line alone is not enough, a person can paste one: what it announces must follow it. 'person': it also
+// holds a message from a person (a relay's own header, or `ownerRe`: the owner as the relay labels them), so it stays
+// whole. null: not a delivery.
+const DELIVERY_WRAP = /^(?:The user sent a new message while you were working:\r?\n+|\[CURRENT AUDIENCE OVERRIDE: [^\n]*\]\s*\n)/;
+const DELIVERY_LEAD = /^(?:\[Batched \d+ (?:Agent Hub messages|watcher events) in arrival order\b[^\n]*\]\s*\n)?\[(?:Message from hub agent "|Watcher event from "|Watched Telegram conversation,|DM follow-up appended to the active turn\b|From the bridge, not a person:|Batched \d+ watcher events\. )|^\[Channel notification from MCP server "[^"\n]*"\]\s*\n<channel[\s>]|^\[Claude Code background task notification\]\s*\n<task-notification>/;
+const PERSON_LINE = /(?:^|\n)\[(?:Owner follow-up |Message from (?!hub agent ")|call\] )/;
+// The delivery without the bridge's briefing and notices around it; null when the text is not one.
+function deliveryBody(text) {
+  let t = String(text ?? '').trimStart();
+  // the bridge's briefing stands before the first delivery of a session: the same dividers as in isHarnessUserText
+  if (HUB_BRIEF_LEAD.test(t)) {
+    for (const m of t.slice(0, 16_000).matchAll(/\r?\n---(?=\r?\n)/g)) {
+      const after = stripLeadingReminders(t.slice(m.index + m[0].length));
+      if (DELIVERY_LEAD.test(after) || BRIDGE_OWNER_LEAD.test(after)) { t = after; break; }
+    }
+  }
+  for (let m; (m = DELIVERY_WRAP.exec(t));) t = t.slice(m[0].length).trimStart();
+  return DELIVERY_LEAD.test(t) ? t : null;
+}
+function deliveryOf(text, ownerRe = null) {
+  const t = deliveryBody(text);
+  if (t === null) return null;
+  return PERSON_LINE.test(t) || ownerRe?.test(t) ? 'person' : 'machine';
 }
 
 // --- folding old layout-3 blocks (design decision) ----------------------------
