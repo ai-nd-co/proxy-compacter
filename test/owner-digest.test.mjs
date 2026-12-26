@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   ownerDigest, ownerDigestWithEnv, ownerMessagesWithEnv, ownerPointers, ownerPointersWithEnv, recoverPointers, archiveTurns, digestRender,
-  foldBlock3, foldOldest, renderStack, validateBlocks, compact, mergeOldest, recompactOldest, resetGlmFallback, resetDigestFailures, digestBackoffMs, GLM_MAX_TOKENS_DEFAULT,
+  foldBlock3, foldOldest, renderStack, validateBlocks, compact, mergeOldest, recompactOldest, resetGlmFallback, resetDigestFailures, digestBackoffMs, ownerDigestLaterWithEnv, setSummariserLimit, summariserSlots, withSummariserSlot, GLM_MAX_TOKENS_DEFAULT,
 } from '../src/compactor.mjs';
 import { renderArchive, renderAgedSection } from '../src/archive.mjs';
 import { RuleStore, Trigger } from '../src/trigger.mjs';
@@ -381,7 +381,7 @@ test('ownerMessagesWithEnv: COMPACT_OWNER_DIGEST unset is ownerPointersWithEnv e
 });
 
 // A real layout-3 chain through the Trigger: archives written by it, GLM stubbed.
-async function chain({ dir, rounds, pointers = null, summaryBudget = 1, store = null, logs = [] }) {
+async function chain({ dir, rounds, pointers = null, digestLater = null, summaryBudget = 1, store = null, logs = [] }) {
   const glm = { baseUrl: 'https://stub.invalid', apiKey: 'k', model: 'm', attempts: 1, async fetch() {
     const text = `Task: answer the questions.\n\n## Work\n${'- answered a question with detail. more words here\n'.repeat(40)}`;
     return { ok: true, status: 200, async json() { return { content: [{ type: 'text', text }], stop_reason: 'end_turn', usage: {} }; } };
@@ -389,7 +389,7 @@ async function chain({ dir, rounds, pointers = null, summaryBudget = 1, store = 
   store ||= new RuleStore(path.join(dir, 'store'), () => {});
   const t = new Trigger({ store, archiveDir: path.join(dir, 'archive'), trigger: 10, fraction: 0.5, hardCap: 1e9, retryMs: 0, log: (m) => logs.push(m),
     compact: (a) => compact({ ...a, glm, layout: 3, ownerMatch: OWNER, log: () => {} }),
-    recompact: (a) => foldOldest({ ...a, keepNewest: 1 }), pointers, render: renderStack, summaryBudget });
+    recompact: (a) => foldOldest({ ...a, keepNewest: 1 }), pointers, digestLater, render: renderStack, summaryBudget });
   const u = (text) => ({ role: 'user', content: [{ type: 'text', text }] });
   const a = (text) => ({ role: 'assistant', content: [{ type: 'text', text }] });
   const body = (n) => { const m = [u('ctx'), a('md')]; for (let i = 0; i < n; i++) m.push(u(`QUESTION-${i} from the owner. ${'Some detail about what is wanted. '.repeat(12)}`), a(`answer ${i} ${'x'.repeat(2000)}`));
@@ -1074,3 +1074,108 @@ test('owner digest with GLM out of usage: no "no summariser" ALARM, and no back-
     Object.assign(process.env, saved);
   }
 });
+
+// The digest after the save: the caller waits for the summary only, never for the owner's older messages.
+const digestEnv = async (fn) => {
+  const saved = { ...process.env }, savedFetch = globalThis.fetch;
+  try {
+    resetDigestFailures();
+    Object.assign(process.env, { COMPACT_FOLD_KEEP_NEWEST: '1', COMPACT_OWNER_POINTERS: '1', COMPACT_OWNER_DIGEST: '1', COMPACT_OWNER_DIGEST_MAX_BLOCKS: '8', COMPACT_OWNER_MATCH: OWNER,
+      GLM_API_KEY: 'k', GLM_BASE_URL: 'https://stub.invalid', GLM_FALLBACK_MODEL: '' });
+    await fn();
+  } finally {
+    resetDigestFailures();
+    globalThis.fetch = savedFetch;
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+  }
+};
+const until = async (ok, what) => { for (let i = 0; i < 400; i++) { if (ok()) return; await new Promise((r) => setTimeout(r, 5)); } assert.fail(`timed out: ${what}`); };
+const digestedIn = (rule) => rule.blocks.filter((b) => b.items.some((it) => it.kind === 'owner-digest'));
+
+test('after the save: the rule is saved while the digest still runs, the messages stay word for word (no pointers), the next compaction uses it without a call', () => digestEnv(async () => {
+  const dir = tmp(), logs = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const sent = stubGlm(async (body) => { await gate; return { text: `- He asked ${/QUESTION-\d+/.exec(body.messages[0].content)[0]} (typed)` }; });
+  globalThis.fetch = sent.fetch;
+  const opts = { dir, pointers: ownerMessagesWithEnv, digestLater: ownerDigestLaterWithEnv, logs };
+  // resolves although no digest call can finish yet: a compaction that awaited one would hang here
+  const first = await chain({ ...opts, rounds: [10, 20, 30] });
+  const text = first.rule.summary, saved = JSON.stringify(first.rule.blocks);
+  assert.equal(digestedIn(first.rule).length, 0);
+  const folded = first.rule.blocks.filter((b) => b.attrs.folded === '1');
+  assert.ok(folded.length >= 1);
+  assert.ok(folded.every((b) => b.items.some((it) => it.kind === 'user') && !b.items.some((it) => it.pointer)), 'word for word, not pointed');
+  await until(() => sent.sent.length >= 1, 'the digest starts after the save');
+  release();
+  await until(() => logs.some((l) => /after the save: owner digest: \d+ message/.test(l)), 'the digest finishes');
+  assert.equal(first.rule.summary, text, 'the saved rule is not changed');
+  assert.equal(JSON.stringify(first.rule.blocks), saved);
+  const calls = sent.sent.length;
+  const asked = new Set(sent.sent.map((b) => b.messages[0].content));
+  const next = await chain({ ...opts, rounds: [40], store: first.store });
+  assert.ok(digestedIn(next.rule).length >= 1, `used at the next compaction\n${logs.join('\n')}`);
+  await new Promise((r) => setTimeout(r, 50));
+  for (const b of sent.sent.slice(calls)) assert.ok(!asked.has(b.messages[0].content), 'never asked for twice');
+}));
+
+test('after the save: a digest that fails or a restart costs nothing but a round: the messages stay, and it is asked for again', () => digestEnv(async () => {
+  const dir = tmp(), logs = [];
+  let bad = true;
+  const sent = stubGlm(() => (bad ? { status: 500 } : { text: '- He asked questions (typed)' }));
+  globalThis.fetch = sent.fetch;
+  const opts = { dir, pointers: ownerMessagesWithEnv, digestLater: ownerDigestLaterWithEnv, logs };
+  const first = await chain({ ...opts, rounds: [10, 20, 30] });
+  await until(() => logs.some((l) => /after the save: owner digest: block \d+ .*left as it is/.test(l)), 'the failure is logged');
+  assert.ok(first.rule.blocks.every((b) => !b.items.some((it) => it.pointer)));
+  bad = false;
+  resetDigestFailures(); // a restarted process
+  const second = await chain({ ...opts, rounds: [40], store: first.store });
+  assert.equal(digestedIn(second.rule).length, 0);
+  assert.ok(second.rule.blocks.every((b) => !b.items.some((it) => it.pointer)));
+  await until(() => logs.some((l) => /after the save: owner digest: \d+ message/.test(l)), 'asked for again');
+  const third = await chain({ ...opts, rounds: [50], store: first.store });
+  assert.ok(digestedIn(third.rule).length >= 1);
+}));
+
+test('after the save: the digest leaves a slot free, and never goes before a waiting compaction', () => digestEnv(async () => {
+  setSummariserLimit(2);
+  try {
+    const order = [], open = [];
+    const call = (name, background) => withSummariserSlot(() => { order.push(name); return new Promise((r) => open.push(r)); }, background);
+    const all = [call('digest 1', true), call('digest 2', true)];
+    await until(() => order.length === 1, 'one digest runs');
+    assert.deepEqual(summariserSlots(), { limit: 2, active: 1, waiting: 0, background: 1 });
+    all.push(call('compaction 1'));
+    await until(() => order.length === 2, 'a compaction starts at once beside it');
+    all.push(call('compaction 2'));
+    await until(() => summariserSlots().waiting === 1, 'the next one waits');
+    open[0]();
+    await until(() => order.length === 3, 'the freed slot is taken');
+    assert.deepEqual(order, ['digest 1', 'compaction 1', 'compaction 2'], 'the compaction goes before the older digest');
+    open[1]();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(order.length, 3, 'one slot stays free for a compaction');
+    open[2]();
+    await until(() => order.length === 4, 'the digest runs when it is quiet');
+    open[3]();
+    await Promise.all(all);
+    assert.deepEqual(summariserSlots(), { limit: 2, active: 0, waiting: 0, background: 0 });
+  } finally { setSummariserLimit(2); }
+}));
+
+test('after the save: the digest call itself is background work: it does not start while the other slot is in use', () => digestEnv(async () => {
+  setSummariserLimit(2);
+  let done;
+  const busy = withSummariserSlot(() => new Promise((r) => { done = r; }));
+  const sent = stubGlm(() => ({ text: '- He asked questions (typed)' }));
+  globalThis.fetch = sent.fetch;
+  await chain({ dir: tmp(), rounds: [10, 20, 30], pointers: ownerMessagesWithEnv, digestLater: ownerDigestLaterWithEnv });
+  await until(() => summariserSlots().background >= 1, 'the digest waits');
+  assert.equal(sent.sent.length, 0);
+  done();
+  await busy;
+  await until(() => sent.sent.length >= 1, 'it runs when it is quiet');
+  await until(() => summariserSlots().active === 0 && summariserSlots().background === 0, 'all done');
+}));
