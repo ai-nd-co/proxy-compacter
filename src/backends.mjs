@@ -568,12 +568,12 @@ export function agyCliBackend({ model = DEFAULT_MODEL['agy-cli'], bin = 'agy', c
         // the caller waits for its answer only: the saved run is removed beside it, a timed-out one once its process has gone
         if (r.timedOut) { r.closed.then((text) => drop(parseAgyEvents(text()).id)); throw failed(name, r); }
         const ev = parseAgyEvents(r.stdout);
-        const refusal = r.code !== 0 || ev.status !== 'SUCCESS' ? await agyRefusal(logFile) : '';
+        const ok = r.code === 0 && !r.tooBig && ev.status === 'SUCCESS';
+        const why = ok ? '' : `${ev.errorText}\n${refusals(r.stderr)}\n${refusals(await agyLogErrors(logFile))}`;
         drop(ev.id);
-        if (r.tooBig || r.code !== 0) throw failed(name, r, `${ev.errorText}\n${refusal}`);
-        if (ev.status !== 'SUCCESS') {
-          const why = `${r.stderr}\n${ev.errorText}\n${refusal}`;
-          throw QUOTA.test(why) || AUTH.test(why) ? failed(name, r, `${ev.errorText}\n${refusal}`) : backendError('CLI_ERROR', `${name} answered with an error`);
+        if (!ok) {
+          const e = failed(name, r, why);
+          throw e.code === 'CLI_EXIT' && r.code === 0 ? backendError('CLI_ERROR', `${name} answered with an error`) : e;
         }
         if (ev.broken) throw backendError('CLI_BAD_OUTPUT', `${name} output is not one run with one result`);
         if (ev.tools) throw backendError('CLI_BAD_OUTPUT', `${name} ran a tool; its answer is not used`);
@@ -587,37 +587,49 @@ export function agyCliBackend({ model = DEFAULT_MODEL['agy-cli'], bin = 'agy', c
     },
   };
 }
+// the last lines of an error text that say "out of usage" or "not logged in", each from just before the words that say it:
+// short enough for failed() to read them all
+function refusals(text) {
+  return String(text).split('\n').map((l) => { const m = QUOTA.exec(l) ?? AUTH.exec(l); return m ? l.slice(Math.max(0, m.index - 50), m.index + 250) : null; })
+    .filter((l) => l != null).slice(-4).join('\n');
+}
 // what the provider answered to a refused call ("... HTTP 429): Individual quota reached ... Resets in 69h8m59s"), from
 // the end of the call's own log
-async function agyRefusal(file) {
+async function agyLogErrors(file) {
   const TAIL = 65536;
   let fh;
   try {
     fh = await fs.promises.open(file, 'r');
     const { size } = await fh.stat();
     const { buffer, bytesRead } = await fh.read(Buffer.alloc(TAIL), 0, TAIL, Math.max(0, size - TAIL));
-    return [...buffer.toString('utf8', 0, bytesRead).matchAll(/HTTP 4\d\d\): ([^\n]{0,300})/g)].slice(-8).map((m) => m[1]).join('\n');
+    return [...buffer.toString('utf8', 0, bytesRead).matchAll(/HTTP 4\d\d\): ([^\n]{0,300})/g)].map((m) => m[1]).join('\n');
   } catch { return ''; } finally { await fh?.close().catch(() => {}); }
 }
 // `agy --output-format stream-json`, one JSON object per line: the run's id (init), its steps, the result. `broken`: not
-// exactly one run with a prompt, a reply and one result; `id` is null unless the output names one run only.
+// one run in this order: init, the prompt, the reply (each may be updated many times), one result without an error, and
+// nothing after it. `id` is null unless the output names one run only; a run cut off has its id too.
+const AGY_ORDER = { init: 1, user_input: 2, agent_response: 3, result: 4 };
 export function parseAgyEvents(stdout) {
   const res = { id: null, status: null, text: '', usage: {}, tools: false, broken: false, errorText: '' };
-  const ids = new Set(), steps = new Set();
-  let results = 0;
+  const ids = new Set();
+  let at = 0;
   for (const line of String(stdout || '').split('\n')) {
     if (!line.trim()) continue;
     let ev;
     try { ev = JSON.parse(line); } catch { /* below */ }
     if (!ev || typeof ev !== 'object') { res.broken = true; continue; }
+    const kind = ev.event === 'step_update' ? ev.step_update?.step_type : ev.event, to = AGY_ORDER[kind];
+    if (ev.event === 'step_update' && kind !== 'user_input' && kind !== 'agent_response') res.tools = true;
+    // one step on, or another update of the prompt or the reply
+    if (to && (to === at + 1 || (to === at && (to === 2 || to === 3)))) at = to;
+    else if (to || at === 4) res.broken = true;
     if (ev.event === 'init') ids.add(ev.conversation_id);
-    else if (ev.event === 'step_update') steps.add(ev.step_update?.step_type);
     else if (ev.event === 'result') {
-      results++;
       const x = ev.result ?? {}, u = numericUsage(x.usage);
       res.status = x.status;
       res.text = typeof x.response === 'string' ? x.response : '';
-      if (typeof x.error === 'string') res.errorText = x.error.slice(0, 2000);
+      if (typeof x.error === 'string') res.errorText = x.error.slice(0, 1000);
+      if (x.error || (x.conversation_id != null && !ids.has(x.conversation_id))) res.broken = true;
       res.usage = { ...(u.input_tokens != null ? { input_tokens: u.input_tokens } : {}),
         ...(u.cache_read_tokens != null ? { cache_read_input_tokens: u.cache_read_tokens } : {}),
         ...(u.output_tokens != null ? { output_tokens: u.output_tokens } : {}),
@@ -626,8 +638,7 @@ export function parseAgyEvents(stdout) {
   }
   const [id] = ids;
   if (ids.size === 1 && typeof id === 'string' && RUN_ID.test(id)) res.id = id;
-  res.tools = [...steps].some((s) => s !== 'user_input' && s !== 'agent_response');
-  if (!res.id || results !== 1 || !steps.has('user_input') || !steps.has('agent_response')) res.broken = true;
+  if (!res.id || at !== 4) res.broken = true;
   return res;
 }
 // Removes one saved run, by its exact id: agy's own command takes the conversation, the folder of its logs (they hold

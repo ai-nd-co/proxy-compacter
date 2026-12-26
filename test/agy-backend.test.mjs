@@ -95,6 +95,11 @@ test('agy-cli: a used-up allowance, stated in the log of the call or on stderr, 
   await gone();
   await assert.rejects(call({ FAKE_AGY_MODE: 'quota-stderr' }), (e) => e.code === 'CLI_QUOTA' && !/SECRET/.test(e.message));
   await gone();   // the fake has one id: the next run must not meet the removal of the last
+  // said first, with a long trail after it
+  await assert.rejects(call({ FAKE_AGY_MODE: 'quota-stderr-long' }), (e) => e.code === 'CLI_QUOTA' && Math.abs(e.resetAt - Date.now() - 3 * 3600000) < 15000 && !/SECRET/.test(e.message));
+  await gone();
+  await assert.rejects(call({ FAKE_AGY_MODE: 'auth-stderr-long' }), (e) => e.code === 'CLI_AUTH');
+  await gone();
   // an answer about quotas is an answer
   assert.match((await call({ FAKE_TEXT: 'Individual quota reached was the error they fixed.' })).text, /they fixed/);
   assert.equal(quotaResetAt('Resets in 1h5s.', 0), 3605000);
@@ -152,14 +157,24 @@ test('parseAgyEvents: one run, one result; an id only as an exact string', () =>
   assert.equal(parseAgyEvents([...ok, init(OTHER)].join('\n')).id, null);
   assert.equal(parseAgyEvents(['half a line', ...ok].join('\n')).broken, true);
   assert.equal(parseAgyEvents(ok.slice(0, 2).join('\n')).id, ID, 'a run cut off is still known');
+  // the result must close the run it stands in
+  const [i, p, a, , done] = ok, result = (x) => JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 't', ...x } });
+  for (const [what, lines] of Object.entries({ 'a result before its run': [done, i, p, a], 'a reply before the prompt': [i, a, p, done], 'steps before init': [p, i, a, done],
+    'a prompt after the reply': [i, p, a, p, done], 'a prompt after the result': [i, p, a, done, p], 'a reply after the result': [i, p, a, done, a], 'init twice': [i, i, p, a, done],
+    'no reply': [i, p, done], 'no result': [i, p, a], 'success with an error': [i, p, a, result({ error: 'x' })], "another run's result": [i, p, a, result({ conversation_id: OTHER })] })) {
+    const x = parseAgyEvents(lines.join('\n'));
+    assert.deepEqual([x.broken, x.id], [true, ID], what);
+  }
+  assert.equal(parseAgyEvents([i, p, p, a, a, result({ conversation_id: ID, error: '' })].join('\n')).broken, false);
 });
 
-test('agy-cli in a compaction: first by spare usage it writes the summary; out of usage, the next provider does, and it is skipped after', async (t) => {
-  const s = Date.now() / 1000, file = path.join(home, 'spare.json'), claude = path.join(root, 'fake-claude.mjs');
-  fs.copyFileSync(path.join(here, 'fixtures', 'fake-claude.mjs'), claude); fs.chmodSync(claude, 0o755);
-  fs.writeFileSync(file, JSON.stringify({ at: s, plans: { 'agy-cli': { left: 90, reset: s + 86400 }, 'claude-cli': { left: 50, reset: s + 86400 } } }));
+test('agy-cli in a compaction: first by spare usage it writes the summary; out of usage, the next provider does, and it is skipped after, also when that one fails', async (t) => {
+  const s = Date.now() / 1000, file = path.join(home, 'spare.json'), claude = path.join(root, 'fake-claude.mjs'), codex = path.join(root, 'fake-codex.mjs');
+  for (const f of [claude, codex]) { fs.copyFileSync(path.join(here, 'fixtures', path.basename(f)), f); fs.chmodSync(f, 0o755); }
+  fs.writeFileSync(file, JSON.stringify({ at: s, plans: { 'agy-cli': { left: 90, reset: s + 86400 }, 'claude-cli': { left: 50, reset: s + 86400 }, 'codex-cli': { left: 40, reset: s + 86400 } } }));
   // its own temporary directory: another test file lists the shared one
-  const set = { ...env(), TMPDIR: home, COMPACT_LAYOUT: '1', COMPACT_BACKEND: 'claude-cli:s', COMPACT_BACKEND_FALLBACK: 'agy-cli:gem-x', COMPACT_CLAUDE_BIN: claude, COMPACT_AGY_BIN: bin, COMPACT_SPARE_FILE: file, FAKE_AGY_MODE: 'ok' };
+  const set = { ...env(), TMPDIR: home, COMPACT_LAYOUT: '1', COMPACT_BACKEND: 'claude-cli:s', COMPACT_BACKEND_FALLBACK: 'codex-cli:c,agy-cli:gem-x', COMPACT_CLAUDE_BIN: claude, COMPACT_CODEX_BIN: codex, COMPACT_AGY_BIN: bin,
+    COMPACT_GLM_FALLBACK_MINUTES: '0' /* no busy window: only "out of usage" skips a provider here */, COMPACT_SPARE_FILE: file, FAKE_AGY_MODE: 'ok' };
   const old = { ...process.env };
   t.after(() => { for (const k of Object.keys(process.env)) if (!(k in old)) delete process.env[k]; Object.assign(process.env, old); resetGlmFallback(); });
   Object.assign(process.env, set); delete process.env.COMPACT_SPARE_FLOOR; resetGlmFallback();
@@ -173,6 +188,9 @@ test('agy-cli in a compaction: first by spare usage it writes the summary; out o
   const asked = records('agy-').length;
   assert.deepEqual((await go()).r.stats.models, ['claude-cli:s']);
   assert.equal(records('agy-').length, asked, 'not asked again while its plan is out');
+  process.env.FAKE_CLAUDE_MODE = 'exit1';
+  assert.deepEqual((await go()).r.stats.models, ['codex-cli:c']);
+  assert.equal(records('agy-').length, asked);
 });
 
 test('config: agy-cli in COMPACT_BACKEND specs, its own window and binary', () => {
