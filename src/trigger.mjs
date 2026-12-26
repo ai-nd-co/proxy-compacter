@@ -659,13 +659,13 @@ const readFirstWhere = (root, roots, extra = []) => {
   return { root, realRoots, skillRoots: [...written, ...realRoots] };
 };
 // One read-first name ({ raw, workspace }, readFirstNames) written in `from`: relative to `root` (or to the named
-// workspace's root), a bare name missing there relative to `near`, "./" and "../" relative to `near` first; absolute as is. The real path must be a regular
+// workspace's root), a bare name missing there relative to `near`, "./" and "../" (no workspace named) relative to `near` first; absolute as is. The real path must be a regular
 // file inside the read roots that passes the path exclusions (or a workspace skill file, readFirstSkill). Returns
 // { real, skill } (`skill`: it needed that exception), or null after logging why (`label` starts the line).
 function resolveReadFirst({ raw, workspace }, { root, realRoots, skillRoots, near, roots, readRoots, label, from, note }) {
   const dir = workspace ? (Object.hasOwn(roots, workspace) && typeof roots[workspace] === 'string' ? roots[workspace] : null) : root;
   let named = path.isAbsolute(raw) ? path.normalize(raw) : dir ? path.resolve(dir, raw) : null;
-  // "./x" and "../x" are written relative to the file itself, as a Markdown link is; missing there, as any other name
+  // "./x" and "../x" are written relative to the file itself, as a Markdown link is; only missing there, as any other name
   const beside = !workspace && near && /^\.\.?\//.test(raw) ? path.resolve(near, raw) : null;
   if (beside && isFileAt(realOf(beside))) named = beside;
   // a bare name with no workspace root behind it may be written that way too
