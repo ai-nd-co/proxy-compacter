@@ -156,9 +156,9 @@ function killTree(child, platform = process.platform, sync = false) {
 
 // Runs one child to completion: { code, signal, stdout, stderr, timedOut }. Never rejects for the child's own failure. A
 // timed-out child's result also has `closed`: a promise, once the child has gone, of a function giving what it had written.
-// `lastLine`: a stdout line after which the child has nothing more to say; one still there `leaveMs` later is stopped, and
+// `lastText`: what stdout says when the child has nothing more to say; one still there `leaveMs` later is stopped, and
 // counts as having ended well (its exit code, had it one before that, still decides).
-export function runChild({ command, args, windowsVerbatimArguments, stdin = '', cwd, env, timeoutMs, platform = process.platform, lastLine = null, leaveMs = 10000 }) {
+export function runChild({ command, args, windowsVerbatimArguments, stdin = '', cwd, env, timeoutMs, platform = process.platform, lastText = null, leaveMs = 10000 }) {
   return new Promise((resolve, reject) => {
     let child;
     try {
@@ -174,16 +174,17 @@ export function runChild({ command, args, windowsVerbatimArguments, stdin = '', 
       process.once('exit', () => { for (const c of live) killTree(c, process.platform, true); });
     }
     const out = [], err = [];
-    let outBytes = 0, errBytes = 0, timedOut = false, tooBig = false, settled = false, line = '', leave = null, stopped = false;
+    let outBytes = 0, errBytes = 0, timedOut = false, tooBig = false, settled = false, tail = '', leave = null, stopped = false;
     // a child stays in `live` until it has gone, past a timeout too, so the exit hook still takes it
     let gone;
     const closed = new Promise((r) => { gone = r; });
     const finish = (v) => { if (settled) return; settled = true; clearTimeout(timer); resolve(v); };
-    child.stdout.on('data', (d) => { outBytes += d.length; if (outBytes > MAX_OUTPUT_BYTES) { tooBig = true; killTree(child, platform); } else out.push(d);
-      if (!lastLine || leave) return;
-      const lines = (line + d.toString('latin1')).split('\n');
-      line = lines.pop();
-      if (lines.some((l) => lastLine.test(l))) leave = setTimeout(() => { if (child.exitCode == null && child.signalCode == null) stopped = true; killTree(child, platform); }, leaveMs);
+    child.stdout.on('data', (d) => { outBytes += d.length; if (outBytes > MAX_OUTPUT_BYTES) { tooBig = true; killTree(child, platform); return; }
+      out.push(d);
+      if (!lastText || leave) return;
+      const seen = tail + d.toString('latin1');
+      tail = seen.slice(-lastText.length);   // it may be split between two chunks
+      if (seen.includes(lastText)) leave = setTimeout(() => { if (child.exitCode == null && child.signalCode == null) stopped = true; killTree(child, platform); }, leaveMs);
     });
     child.stderr.on('data', (d) => { if (errBytes < 65536) { err.push(d); errBytes += d.length; } });
     child.stdin.on('error', () => { /* the child stopped reading: its exit says why */ });
@@ -573,13 +574,14 @@ export function agyCliBackend({ model = DEFAULT_MODEL['agy-cli'], bin = 'agy', c
         const logFile = path.join(dir, 'agy.log');
         const c = resolveCommand(bin, this.argsFor(logFile, help), { env: cenv, platform });
         const r = await runChild({ ...c, stdin: `${JSON.stringify({ event: 'user', message: { content: message } })}\n`, cwd: dir, env: cenv, timeoutMs: remaining(deadline, name), platform,
-          lastLine: /^\{"event":"result"/, leaveMs });   // agy can take most of a minute to close after its answer
+          // agy can take most of a minute to close after its answer (inside a JSON string these quotes would be escaped)
+          lastText: '"event":"result"', leaveMs });
         const drop = (id) => removeAgyRun(id, { bin, env: cenv, platform });
         // the caller waits for its answer only: the saved run is removed beside it, a timed-out one once its process has gone
-        if (r.timedOut) { r.closed.then((text) => drop(parseAgyEvents(text()).id)); throw failed(name, r); }
+        if (r.timedOut) { r.closed.then((text) => drop(parseAgyEvents(text()).id)).catch(() => {}); throw failed(name, r); }
         const ev = parseAgyEvents(r.stdout);
         const ok = r.code === 0 && !r.tooBig && ev.status === 'SUCCESS';
-        const why = ok ? '' : `${ev.errorText}\n${refusals(r.stderr)}\n${refusals(await agyLogErrors(logFile))}`;
+        const why = ok ? '' : `${refusals(ev.errorText)}\n${refusals(r.stderr)}\n${refusals(await agyLogErrors(logFile))}`;
         drop(ev.id);
         if (!ok) {
           const e = failed(name, r, why);
@@ -618,7 +620,7 @@ async function agyLogErrors(file) {
 // `agy --output-format stream-json`, one JSON object per line: the run's id (init), its steps, the result. `broken`: not
 // one run in this order: init, the prompt, the reply (each may be updated many times), one result without an error, and
 // nothing after it. `id` is null unless the output names one run only; a run cut off has its id too.
-const AGY_ORDER = { init: 1, user_input: 2, agent_response: 3, result: 4 };
+const AGY_EVENTS = new Map([['init', 1], ['result', 4]]), AGY_STEPS = new Map([['user_input', 2], ['agent_response', 3]]);
 export function parseAgyEvents(stdout) {
   const res = { id: null, status: null, text: '', usage: {}, tools: false, broken: false, errorText: '' };
   const ids = new Set();
@@ -628,8 +630,8 @@ export function parseAgyEvents(stdout) {
     let ev;
     try { ev = JSON.parse(line); } catch { /* below */ }
     if (!ev || typeof ev !== 'object') { res.broken = true; continue; }
-    const kind = ev.event === 'step_update' ? ev.step_update?.step_type : ev.event, to = AGY_ORDER[kind];
-    if (ev.event === 'step_update' && kind !== 'user_input' && kind !== 'agent_response') res.tools = true;
+    const step = ev.event === 'step_update', to = step ? AGY_STEPS.get(ev.step_update?.step_type) : AGY_EVENTS.get(ev.event);
+    if (step && !to) res.tools = true;
     // one step on, or another update of the prompt or the reply
     if (to && (to === at + 1 || (to === at && (to === 2 || to === 3)))) at = to;
     else if (to || at === 4) res.broken = true;
@@ -638,7 +640,7 @@ export function parseAgyEvents(stdout) {
       const x = ev.result ?? {}, u = numericUsage(x.usage);
       res.status = x.status;
       res.text = typeof x.response === 'string' ? x.response : '';
-      if (typeof x.error === 'string') res.errorText = x.error.slice(0, 1000);
+      if (typeof x.error === 'string') res.errorText = x.error.slice(0, 20000);
       if (x.error || (x.conversation_id != null && !ids.has(x.conversation_id))) res.broken = true;
       res.usage = { ...(u.input_tokens != null ? { input_tokens: u.input_tokens } : {}),
         ...(u.cache_read_tokens != null ? { cache_read_input_tokens: u.cache_read_tokens } : {}),
