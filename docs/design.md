@@ -405,11 +405,13 @@ waited for them. Every other plan fills its parts up.
   rules for every tool are a second lock, and an answer from a run with any other step than the prompt and the reply is
   refused. agy shortens a single message at about 190 KB without failing, but not the agent's own text: the system prompt
   and the conversation go into the agent file, and only the last text, what to write, is the message. An answer whose
-  reported input is under a sixth of the characters sent is refused as cut. agy saves every run: after the call the
-  saved conversation (`agy conversations clean --yes <id>`) and the folder of its logs are removed, by the run's own id;
-  a proxy stopped within seconds of a timed-out call can leave one behind. `ANTIGRAVITY_CLOUD_CODE_ENDPOINT`, which can
-  point at this proxy, never passes to the child, and `--no-server` keeps it off a server started with that setting. The
-  installer does not offer it.
+  reported input is missing or under a sixth of the characters sent is refused as cut (a smaller cut is not seen), and so
+  is output that is not one run with one result. agy saves every run: the saved conversation (`agy conversations clean
+  --yes <id>`) and the folder of its logs are removed by the run's own id, beside the answer, which does not wait for it.
+  That is best effort: a run that failed before it named itself, or a proxy stopped at that moment, can leave one behind;
+  a removal that failed is a WARNING with the id. Out of usage is read from the error, stderr and the end of the call's
+  own log. Set it in `COMPACT_BACKEND` or `COMPACT_BACKEND_FALLBACK`; `run --backend` takes the installer's names only. `ANTIGRAVITY_CLOUD_CODE_ENDPOINT`, which can
+  point at this proxy, never passes to the child, and `--no-server` keeps it off a server started with that setting.
 
 Context fitting: a backend with a known window gets material it can hold. Per call, about
 `(contextTokens - 16000 prompt - 64000 answer) * 0.85` tokens of material (`fitChunkTokens`; 102,000 at 200k). Layout 3,

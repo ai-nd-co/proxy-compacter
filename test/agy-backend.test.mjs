@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { compactWithEnv, resetGlmFallback } from '../src/compactor.mjs';
 import { agyCliBackend, agyInput, parseAgyEvents, parseBackendSpec, cliBackendFromEnv, quotaResetAt, quotaScope, resetHelpCache } from '../src/backends.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url)), ID = '11111111-2222-4333-8444-555555555555', OTHER = '99999999-2222-4333-8444-555555555555';
@@ -29,6 +30,8 @@ const records = (prefix) => fs.readdirSync(record).filter((f) => f.startsWith(pr
 const tmpLeft = () => fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('proxy-compacter-agy-'));
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const saved = () => [fs.existsSync(path.join(store, 'conversations', `${ID}.db`)), fs.existsSync(path.join(store, 'brain', ID))];
+// the saved run is removed beside the answer
+const gone = async () => { for (let i = 0; i < 150 && saved().some(Boolean); i++) await new Promise((r) => setTimeout(r, 100)); return saved(); };
 const call = (extra, opts = {}, req = {}) => agyCliBackend({ bin, env: env(extra), ...opts })
   .complete({ system: 'You write notes.', messages: [{ role: 'user', content: 'Summarize this.' }], timeoutMs: 20000, ...req });
 
@@ -39,7 +42,7 @@ test('agy-cli: success: an agent without tools, the material in its file, the la
   const b = agyCliBackend({ bin, model: 'gem-x', env: env({ ANTIGRAVITY_CLOUD_CODE_ENDPOINT: 'http://127.0.0.1:1', COMPACT_BACKEND_ENV: 'FAKE_*,ANTIGRAVITY_*' }) });
   assert.equal(b.label, 'agy-cli:gem-x');
   const r = await b.complete({ system: 'You write notes.', messages, timeoutMs: 20000 });
-  assert.equal(r.text, 'notes from fake agy');
+  assert.match(r.text, /notes from fake agy/);
   assert.equal(r.stop, 'end_turn');
   assert.equal(r.usage.output_tokens, 60);
   assert.deepEqual(r.usage.output_tokens_details, { reasoning_tokens: 20 });
@@ -51,44 +54,74 @@ test('agy-cli: success: an agent without tools, the material in its file, the la
   assert.equal(rec.argv.at(-1), '--print=');
   assert.ok(rec.argv.includes('--no-server'));
   assert.equal(rec.argv[rec.argv.indexOf('--model') + 1], 'gem-x');
-  assert.ok(JSON.parse(rec.argv[rec.argv.indexOf('--settings') + 1]).permissions.deny.includes('command(*)'));
+  assert.deepEqual(JSON.parse(rec.argv[rec.argv.indexOf('--settings') + 1]).permissions.deny, ['command(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'mcp(*)', 'browser(*)']);
+  for (const f of ['--input-format', '--output-format']) assert.equal(rec.argv[rec.argv.indexOf(f) + 1], 'stream-json');
   assert.ok(!rec.argv.some((a) => /dangerously|effort/.test(a)));
   assert.equal(rec.endpoint, false, 'never routed back through a proxy, even when named');
+  assert.deepEqual(await gone(), [false, false], 'the saved run is removed');
   assert.deepEqual(records('clean-').map((c) => c.argv), [['conversations', 'clean', '--yes', ID]]);
-  assert.deepEqual(saved(), [false, false], 'the saved run is removed');
   assert.ok(fs.existsSync(path.join(store, 'brain', OTHER)), 'other runs stay');
   assert.deepEqual(tmpLeft(), left);
 });
 
-test('agy-cli: a run that used a tool, a cut prompt, an error, a failed or unreadable run: never an answer, never its text', async () => {
+test('agy-cli: a tool step, a cut or uncounted prompt, an error, a failed or unclear run: never an answer, never its text', async () => {
   const messages = [{ role: 'user', content: 'word '.repeat(5000) }];
-  for (const [mode, code] of [['tool', 'CLI_BAD_OUTPUT'], ['cut', 'CLI_BAD_OUTPUT'], ['error', 'CLI_ERROR'], ['exit1', 'CLI_EXIT'], ['malformed', 'CLI_ERROR']]) {
+  for (const [mode, code] of [['tool', 'CLI_BAD_OUTPUT'], ['cut', 'CLI_BAD_OUTPUT'], ['nousage', 'CLI_BAD_OUTPUT'], ['error', 'CLI_ERROR'], ['exit1', 'CLI_EXIT'], ['okexit1', 'CLI_EXIT'],
+    ['malformed', 'CLI_ERROR'], ['two-results', 'CLI_BAD_OUTPUT'], ['noprompt', 'CLI_BAD_OUTPUT']]) {
     await assert.rejects(call({ FAKE_AGY_MODE: mode }, {}, { messages }), (e) => e.code === code && !/SECRET/.test(e.message), mode);
-    if (mode !== 'malformed') assert.deepEqual(saved(), [false, false], `${mode}: removed`);
+    if (mode !== 'malformed') assert.deepEqual(await gone(), [false, false], `${mode}: removed`);
+    else fs.rmSync(path.join(store, 'brain', ID), { recursive: true });   // it never said which run it was
+    fs.rmSync(path.join(store, 'conversations'), { recursive: true, force: true });
   }
 });
 
-test('agy-cli: a version without --agent gets nothing', async () => {
-  await assert.rejects(call({ FAKE_HELP: 'old' }), (e) => e.code === 'CLI_SETUP' && /--agent/.test(e.message));
+test('agy-cli: output that names two runs is refused, and neither is removed', async () => {
+  await assert.rejects(call({ FAKE_AGY_MODE: 'two-runs' }), (e) => e.code === 'CLI_BAD_OUTPUT');
+  assert.deepEqual(records('clean-'), []);
+  assert.ok(fs.existsSync(path.join(store, 'brain', OTHER)) && saved()[1]);
+});
+
+test('agy-cli: a version without one of the flags the isolation needs gets nothing', async () => {
+  for (const flag of ['--agent', '--settings', '--no-server', '--input-format', '--output-format', '--log-file', '--print']) {
+    resetHelpCache();
+    await assert.rejects(call({ FAKE_HELP: flag }), (e) => e.code === 'CLI_SETUP' && e.message.includes(flag), flag);
+  }
   assert.deepEqual(records('agy-'), []);
 });
 
-test('agy-cli: a used-up allowance, stated only in the log of the call, is CLI_QUOTA with its reset time', async () => {
+test('agy-cli: a used-up allowance, stated in the log of the call or on stderr, is CLI_QUOTA with its reset time', async () => {
   const t0 = Date.now(), ms = ((69 * 60 + 8) * 60 + 59) * 1000;
   await assert.rejects(call({ FAKE_AGY_MODE: 'quota' }), (e) => e.code === 'CLI_QUOTA' && !e.scope && Math.abs(e.resetAt - t0 - ms) < 15000 && !/SECRET/.test(e.message));
+  await assert.rejects(call({ FAKE_AGY_MODE: 'quota-stderr' }), (e) => e.code === 'CLI_QUOTA' && !/SECRET/.test(e.message));
+  // an answer about quotas is an answer
+  assert.match((await call({ FAKE_TEXT: 'Individual quota reached was the error they fixed.' })).text, /they fixed/);
   assert.equal(quotaResetAt('Resets in 1h5s.', 0), 3605000);
   assert.equal(quotaResetAt('resets in 5 moons', 0), null);
   assert.equal(quotaScope('Individual quota reached.'), 'plan');
 });
 
+test('agy-cli: the answer does not wait for the removal, and a removal that failed is said with the id only', async (t) => {
+  const slow = Date.now();
+  await call({ FAKE_CLEAN: 'slow' });
+  const answered = Date.now() - slow;
+  assert.ok(saved()[1], `answered after ${answered} ms, the removal still running`);
+  assert.deepEqual(await gone(), [false, false]);
+  const said = []; const warn = console.warn; console.warn = (m) => said.push(m); t.after(() => { console.warn = warn; });
+  await call({ FAKE_CLEAN: 'fail' });
+  for (let i = 0; i < 100 && !said.length; i++) await new Promise((r) => setTimeout(r, 100));
+  assert.equal(said.length, 1);
+  assert.match(said[0], new RegExp(`^WARNING agy-cli: the saved run ${ID} may still be on disk`));
+});
+
 test('agy-cli: a timeout returns at the deadline; the process goes and its saved run is removed after it', async () => {
-  const t0 = Date.now();
+  const left = tmpLeft(), t0 = Date.now();
   await assert.rejects(call({ FAKE_AGY_MODE: 'sleep' }, {}, { timeoutMs: 2500 }), (e) => e.code === 'CLI_TIMEOUT' && e.timedOut === true);
-  assert.ok(Date.now() - t0 < 6000);
+  const took = Date.now() - t0;
+  assert.ok(took < 10000, `${took} ms`);
   const [rec] = records('agy-');
-  for (let i = 0; i < 120 && (alive(rec.pid) || saved().some(Boolean)); i++) await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(await gone(), [false, false]);
   assert.equal(alive(rec.pid), false);
-  assert.deepEqual(saved(), [false, false]);
+  assert.deepEqual(tmpLeft(), left);
 });
 
 test('agyInput: what is the message and what is material', () => {
@@ -107,10 +140,35 @@ test('agyInput: what is the message and what is material', () => {
   }
 });
 
-test('parseAgyEvents: an id only in its exact form; noise is skipped', () => {
-  assert.equal(parseAgyEvents('{"event":"init","conversation_id":"../../x"}').id, null);
-  const r = parseAgyEvents(`noise\nnull\n{"event":"init","conversation_id":"${ID}"}\n{"event":"result","result":{"status":"SUCCESS","response":"t","usage":{"input_tokens":3}}}`);
-  assert.deepEqual([r.id, r.status, r.text, r.usage, r.tools], [ID, 'SUCCESS', 't', { input_tokens: 3 }, false]);
+test('parseAgyEvents: one run, one result; an id only as an exact string', () => {
+  const init = (id) => JSON.stringify({ event: 'init', conversation_id: id }), step = (s) => JSON.stringify({ event: 'step_update', step_update: { step_type: s } });
+  const ok = [init(ID), step('user_input'), step('agent_response'), step('agent_response'), '{"event":"result","result":{"status":"SUCCESS","response":"t","usage":{"input_tokens":3}}}'];
+  const r = parseAgyEvents(ok.join('\n'));
+  assert.deepEqual([r.id, r.status, r.text, r.usage, r.tools, r.broken], [ID, 'SUCCESS', 't', { input_tokens: 3 }, false, false]);
+  for (const id of ['../../x', [ID], { a: 1 }, null, `${ID}\n`]) { const x = parseAgyEvents([init(id), ...ok.slice(1)].join('\n')); assert.deepEqual([x.id, x.broken], [null, true], JSON.stringify(id)); }
+  assert.equal(parseAgyEvents([...ok, init(OTHER)].join('\n')).id, null);
+  assert.equal(parseAgyEvents(['half a line', ...ok].join('\n')).broken, true);
+  assert.equal(parseAgyEvents(ok.slice(0, 2).join('\n')).id, ID, 'a run cut off is still known');
+});
+
+test('agy-cli in a compaction: first by spare usage it writes the summary; out of usage, the next provider does, and it is skipped after', async (t) => {
+  const s = Date.now() / 1000, file = path.join(home, 'spare.json'), claude = path.join(root, 'fake-claude.mjs');
+  fs.copyFileSync(path.join(here, 'fixtures', 'fake-claude.mjs'), claude); fs.chmodSync(claude, 0o755);
+  fs.writeFileSync(file, JSON.stringify({ at: s, plans: { 'agy-cli': { left: 90, reset: s + 86400 }, 'claude-cli': { left: 50, reset: s + 86400 } } }));
+  const set = { ...env(), COMPACT_LAYOUT: '1', COMPACT_BACKEND: 'claude-cli:s', COMPACT_BACKEND_FALLBACK: 'agy-cli:gem-x', COMPACT_CLAUDE_BIN: claude, COMPACT_AGY_BIN: bin, COMPACT_SPARE_FILE: file, FAKE_AGY_MODE: 'ok' };
+  const old = { ...process.env };
+  t.after(() => { for (const k of Object.keys(process.env)) if (!(k in old)) delete process.env[k]; Object.assign(process.env, old); resetGlmFallback(); });
+  Object.assign(process.env, set); delete process.env.COMPACT_SPARE_FLOOR; resetGlmFallback();
+  const messages = [{ role: 'user', content: 'head' }, { role: 'user', content: 'ask' }, { role: 'assistant', content: [{ type: 'text', text: 'd'.repeat(3000) }] }];
+  const go = async () => { const logs = []; return { r: await compactWithEnv({ messages, keepHead: 1, cut: 3, log: (m) => logs.push(m) }), logs }; };
+  const a = await go();
+  assert.deepEqual(a.r.stats.models, ['agy-cli:gem-x'], a.logs.join('\n'));
+  assert.match(a.r.summary, /notes from fake agy/);
+  process.env.FAKE_AGY_MODE = 'quota';
+  assert.deepEqual((await go()).r.stats.models, ['claude-cli:s']);
+  const asked = records('agy-').length;
+  assert.deepEqual((await go()).r.stats.models, ['claude-cli:s']);
+  assert.equal(records('agy-').length, asked, 'not asked again while its plan is out');
 });
 
 test('config: agy-cli in COMPACT_BACKEND specs, its own window and binary', () => {

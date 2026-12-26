@@ -154,7 +154,8 @@ function killTree(child, platform = process.platform, sync = false) {
   t.unref();
 }
 
-// Runs one child to completion: { code, signal, stdout, stderr, timedOut }. Never rejects for the child's own failure.
+// Runs one child to completion: { code, signal, stdout, stderr, timedOut }. Never rejects for the child's own failure. A
+// timed-out child's result also has `closed`: a promise, once the child has gone, of a function giving what it had written.
 export function runChild({ command, args, windowsVerbatimArguments, stdin = '', cwd, env, timeoutMs, platform = process.platform }) {
   return new Promise((resolve, reject) => {
     let child;
@@ -173,6 +174,8 @@ export function runChild({ command, args, windowsVerbatimArguments, stdin = '', 
     const out = [], err = [];
     let outBytes = 0, errBytes = 0, timedOut = false, tooBig = false, settled = false;
     // a child stays in `live` until it has gone, past a timeout too, so the exit hook still takes it
+    let gone;
+    const closed = new Promise((r) => { gone = r; });
     const finish = (v) => { if (settled) return; settled = true; clearTimeout(timer); resolve(v); };
     child.stdout.on('data', (d) => { outBytes += d.length; if (outBytes > MAX_OUTPUT_BYTES) { tooBig = true; killTree(child, platform); } else out.push(d); });
     child.stderr.on('data', (d) => { if (errBytes < 65536) { err.push(d); errBytes += d.length; } });
@@ -187,13 +190,14 @@ export function runChild({ command, args, windowsVerbatimArguments, stdin = '', 
       live.delete(child);
       // whatever the CLI left running in its group goes with it (POSIX)
       if (platform !== 'win32') killTree(child, platform);
-      finish({ code, signal, timedOut, tooBig, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') });
+      if (settled) gone(() => Buffer.concat(out).toString('utf8'));
+      else finish({ code, signal, timedOut, tooBig, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') });
     });
     const timer = setTimeout(() => {
       timedOut = true;
       killTree(child, platform);
       // the deadline is the caller's: it does not wait for the child to go
-      finish({ code: null, signal: 'SIGTERM', timedOut: true, tooBig, stdout: Buffer.concat(out).toString('utf8'), stderr: '' });
+      finish({ code: null, signal: 'SIGTERM', timedOut: true, tooBig, stdout: '', stderr: '', closed });
     }, Math.max(1, timeoutMs));
     child.stdin.end(stdin);
   });
@@ -297,7 +301,7 @@ const AUTH = /not logged in|please run \/login|\blogin\b.*required|invalid api k
 // end of an earlier sentence ("Request failed. Weekly limit reached") is not read as a name.
 const HIT = /hit your ((?:[\w-]+(?:\.[\w-]+)* ){0,3})limit/i;
 const REACHED = /\b((?:[\w-]+(?:\.[\w-]+)* ){0,2})(?:(?:5|five)[- ]hour|weekly|session|daily|monthly|hourly) limit reached/i;
-const QUOTA = new RegExp(`${HIT.source}|${REACHED.source}|usage limit|usage_limit_reached|credit balance (?:is )?too low|out of (?:extra )?usage|out of usage credits|quota exceeded|quota reached|exhausted your capacity|insufficient_quota|credits depleted|out of credits|spend limit|hit your spend cap`, 'i');
+const QUOTA = new RegExp(`${HIT.source}|${REACHED.source}|usage limit|usage_limit_reached|credit balance (?:is )?too low|out of (?:extra )?usage|out of usage credits|quota exceeded|individual quota reached|exhausted your capacity|insufficient_quota|credits depleted|out of credits|spend limit|hit your spend cap`, 'i');
 const UNIT_MS = { s: 1000, m: 60000, h: 3600000, d: 86400000 };
 // "You've hit your Fable limit" (Claude Code, seen live 2026-12-23) is one model's limit, not the login's: the other
 // models may still answer. A word before "limit" other than these (a plan's period, a plan's or the CLI's name) names a
@@ -319,7 +323,7 @@ export function quotaResetAt(text, now = Date.now()) {
   const t = String(text || '');
   const epoch = /limit reached\|(\d{10})\b/i.exec(t);
   if (epoch) return Number(epoch[1]) * 1000;
-  const inPart = /(?:try again|resets) in ((?:\s*(?:,|and)?\s*\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z]))+)/i.exec(t);
+  const inPart = /(?:try again|resets) in ((?:\s*(?:,|and)?\s*\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z_]))+)/i.exec(t);
   if (!inPart) return null;
   let ms = 0;
   for (const [, n, u] of inPart[1].matchAll(/(\d+(?:\.\d+)?)\s*([a-z]+)/gi)) ms += Number(n) * (UNIT_MS[u[0].toLowerCase()] ?? 0);
@@ -558,58 +562,84 @@ export function agyCliBackend({ model = DEFAULT_MODEL['agy-cli'], bin = 'agy', c
         const logFile = path.join(dir, 'agy.log');
         const c = resolveCommand(bin, this.argsFor(logFile, help), { env: cenv, platform });
         const r = await runChild({ ...c, stdin: `${JSON.stringify({ event: 'user', message: { content: message } })}\n`, cwd: dir, env: cenv, timeoutMs: remaining(deadline, name), platform });
+        const drop = (id) => removeAgyRun(id, { bin, env: cenv, platform });
+        // the caller waits for its answer only: the saved run is removed beside it, a timed-out one once its process has gone
+        if (r.timedOut) { r.closed.then((text) => drop(parseAgyEvents(text()).id)); throw failed(name, r); }
         const ev = parseAgyEvents(r.stdout);
-        // a run cut off at the deadline is removed once its process is surely gone, without holding the caller
-        const clean = () => removeAgyRun(ev.id, { bin, env: cenv, platform });
-        if (r.timedOut) setTimeout(clean, KILL_GRACE_MS + 1000).unref(); else await clean();
-        if (r.timedOut || r.tooBig || r.code !== 0 || ev.status !== 'SUCCESS') {
-          // the provider's own refusal ("... HTTP 429): Individual quota reached ... Resets in 69h8m59s") is in the call's log
-          const why = `${ev.errorText}\n${await agyRefusal(logFile)}`;
-          if (r.timedOut || r.tooBig || r.code !== 0 || QUOTA.test(why) || AUTH.test(why)) throw failed(name, r, why);
-          throw backendError('CLI_ERROR', `${name} answered with an error`);
+        const refusal = r.code !== 0 || ev.status !== 'SUCCESS' ? await agyRefusal(logFile) : '';
+        drop(ev.id);
+        if (r.tooBig || r.code !== 0) throw failed(name, r, `${ev.errorText}\n${refusal}`);
+        if (ev.status !== 'SUCCESS') {
+          const why = `${r.stderr}\n${ev.errorText}\n${refusal}`;
+          throw QUOTA.test(why) || AUTH.test(why) ? failed(name, r, `${ev.errorText}\n${refusal}`) : backendError('CLI_ERROR', `${name} answered with an error`);
         }
+        if (ev.broken) throw backendError('CLI_BAD_OUTPUT', `${name} output is not one run with one result`);
         if (ev.tools) throw backendError('CLI_BAD_OUTPUT', `${name} ran a tool; its answer is not used`);
         if (!ev.text.trim()) throw backendError('CLI_BAD_OUTPUT', `${name} result has no text`);
-        // text is about 3 characters a token: a prompt this much smaller than what was sent was cut on the way
-        const read = (ev.usage.input_tokens ?? 0) + (ev.usage.cache_read_input_tokens ?? 0);
-        if (read && read < (agent.length + message.length) / 6) throw backendError('CLI_BAD_OUTPUT', `${name} read only ${read} tokens of a ${agent.length + message.length}-character prompt`);
+        // text is about 3 characters a token: a prompt this much smaller than what was sent, or no count at all, is not
+        // taken as read (this sees a large cut only)
+        const read = (ev.usage.input_tokens ?? 0) + (ev.usage.cache_read_input_tokens ?? 0), sent = agent.length + message.length;
+        if (!(read > 0 && read >= sent / 6)) throw backendError('CLI_BAD_OUTPUT', `${name} reports ${read} tokens read of a ${sent}-character prompt`);
         return { text: ev.text, usage: ev.usage, stop: 'end_turn' };
       });
     },
   };
 }
+// what the provider answered to a refused call ("... HTTP 429): Individual quota reached ... Resets in 69h8m59s"), from
+// the end of the call's own log
 async function agyRefusal(file) {
-  const log = await fs.promises.readFile(file, 'utf8').catch(() => '');
-  return /HTTP 4\d\d\): ([^\n]{0,400})/.exec(log.slice(-65536))?.[1] ?? '';
+  const TAIL = 65536;
+  let fh;
+  try {
+    fh = await fs.promises.open(file, 'r');
+    const { size } = await fh.stat();
+    const { buffer, bytesRead } = await fh.read(Buffer.alloc(TAIL), 0, TAIL, Math.max(0, size - TAIL));
+    return [...buffer.toString('utf8', 0, bytesRead).matchAll(/HTTP 4\d\d\): ([^\n]{0,300})/g)].slice(-8).map((m) => m[1]).join('\n');
+  } catch { return ''; } finally { await fh?.close().catch(() => {}); }
 }
-// `agy --output-format stream-json`, one JSON object per line: the run's id (init), its steps, the result
+// `agy --output-format stream-json`, one JSON object per line: the run's id (init), its steps, the result. `broken`: not
+// exactly one run with a prompt, a reply and one result; `id` is null unless the output names one run only.
 export function parseAgyEvents(stdout) {
-  const res = { id: null, status: null, text: '', usage: {}, tools: false, errorText: '' };
+  const res = { id: null, status: null, text: '', usage: {}, tools: false, broken: false, errorText: '' };
+  const ids = new Set(), steps = new Set();
+  let results = 0;
   for (const line of String(stdout || '').split('\n')) {
+    if (!line.trim()) continue;
     let ev;
-    try { ev = JSON.parse(line); } catch { continue; }
-    if (ev?.event === 'init' && RUN_ID.test(ev.conversation_id || '')) res.id = ev.conversation_id;
-    else if (ev?.event === 'step_update') { if (!['user_input', 'agent_response'].includes(ev.step_update?.step_type)) res.tools = true; }
-    else if (ev?.event === 'result' && ev.result) {
-      const u = numericUsage(ev.result.usage);
-      res.status = ev.result.status;
-      res.text = typeof ev.result.response === 'string' ? ev.result.response : '';
-      if (typeof ev.result.error === 'string') res.errorText = ev.result.error.slice(0, 2000);
+    try { ev = JSON.parse(line); } catch { /* below */ }
+    if (!ev || typeof ev !== 'object') { res.broken = true; continue; }
+    if (ev.event === 'init') ids.add(ev.conversation_id);
+    else if (ev.event === 'step_update') steps.add(ev.step_update?.step_type);
+    else if (ev.event === 'result') {
+      results++;
+      const x = ev.result ?? {}, u = numericUsage(x.usage);
+      res.status = x.status;
+      res.text = typeof x.response === 'string' ? x.response : '';
+      if (typeof x.error === 'string') res.errorText = x.error.slice(0, 2000);
       res.usage = { ...(u.input_tokens != null ? { input_tokens: u.input_tokens } : {}),
         ...(u.cache_read_tokens != null ? { cache_read_input_tokens: u.cache_read_tokens } : {}),
         ...(u.output_tokens != null ? { output_tokens: u.output_tokens } : {}),
         ...(u.thinking_tokens != null ? { output_tokens_details: { reasoning_tokens: u.thinking_tokens } } : {}) };
     }
   }
+  const [id] = ids;
+  if (ids.size === 1 && typeof id === 'string' && RUN_ID.test(id)) res.id = id;
+  res.tools = [...steps].some((s) => s !== 'user_input' && s !== 'agent_response');
+  if (!res.id || results !== 1 || !steps.has('user_input') || !steps.has('agent_response')) res.broken = true;
   return res;
 }
 // Removes one saved run, by its exact id: agy's own command takes the conversation, the folder of its logs (they hold
-// the prompt) stays behind and is removed here. A failure leaves files, never fails the call.
+// the prompt) stays behind and is removed here. Never rejects: what could not be removed is named on stderr.
 async function removeAgyRun(id, { bin, env, platform }) {
-  if (!RUN_ID.test(id || '')) return;
-  try { await runChild({ ...resolveCommand(bin, ['conversations', 'clean', '--yes', id], { env, platform }), cwd: os.tmpdir(), env, timeoutMs: 15000, platform }); } catch { /* the folder below still goes */ }
-  const home = (platform === 'win32' ? env.USERPROFILE : env.HOME) || os.homedir();
-  await fs.promises.rm(path.join(home, '.gemini', 'antigravity-cli', 'brain', id), { recursive: true, force: true }).catch(() => {});
+  if (!id) return;
+  let done = false;
+  try {
+    const r = await runChild({ ...resolveCommand(bin, ['conversations', 'clean', '--yes', id], { env, platform }), cwd: os.tmpdir(), env, timeoutMs: 15000, platform });
+    const home = (platform === 'win32' ? env.USERPROFILE : env.HOME) || os.homedir();
+    await fs.promises.rm(path.join(home, '.gemini', 'antigravity-cli', 'brain', id), { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+    done = r.code === 0;
+  } catch { /* said below */ }
+  if (!done) console.warn(`WARNING agy-cli: the saved run ${id} may still be on disk (agy conversations clean --yes ${id})`);
 }
 
 // --- configuration -----------------------------------------------------------------------------------------------
