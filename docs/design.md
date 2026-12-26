@@ -108,8 +108,8 @@ failed; a later check of the whole part can still refuse them). When a provider 
 same attempt, only the answer is in the file; the failed try is in the log, and an attempt that ends with no provider or no
 fitting window is not in it at all. `archive` and `turns` name the archive file and the turns of the whole compaction. One gzipped JSON file
 per part, or per piece of a part that had to be split, under `<dir>/<date>/`, directories 0700 and files 0600; a directory
-that is a link or belongs to someone else is refused. The write is not waited for, and a failure is one log line
-(`pair not saved (<code>)`). Merges, re-compactions and the digests of the owner's messages are not saved. Nothing
+that is a link or belongs to someone else is refused (on Windows its ACLs decide). The write is not waited for, and a failure is one log line
+(`pair not saved (<code>)`); a stop can lose the pair being written. Merges, re-compactions and the digests of the owner's messages are not saved. Nothing
 limits or deletes the files: watch the disk.
 
 GLM model and fallback (summary, merge and re-compaction alike): `GLM_MODEL` is the primary

@@ -61,7 +61,7 @@ test('pairs: a correction round keeps both answers, the correction, and which an
   assert.equal(p.calls[0].used, false);
   assert.ok(p.calls[2].correction.includes('CORRECTION') && !p.calls[1].correction);
   assert.deepEqual(p.messages, sent[0].messages, 'the messages are the uncorrected request');
-  assert.ok(JSON.stringify(sent[2].messages).includes(JSON.stringify(p.calls[2].correction).slice(1, -1)));
+  assert.equal(sent[2].messages.at(-1).content.at(-1).text, p.calls[2].correction, 'the block as it was sent');
 });
 
 test('pairs: off by default, and on it changes neither the requests nor the result', async (t) => {
@@ -89,13 +89,16 @@ test('pairs: an open directory is narrowed, a linked one refused, and a failed w
   const dir = tmp(t); const open = path.join(dir, 'open'); fs.mkdirSync(open); fs.chmodSync(open, 0o755);
   assert.ok(await recordPair(open, { a: 1 }));
   assert.equal(fs.statSync(open).mode & 0o777, 0o700);
-  const link = path.join(dir, 'link'), real = path.join(dir, 'real'), logs = []; fs.mkdirSync(real); fs.symlinkSync(real, link);
-  assert.equal(await recordPair(link, { a: 1 }, (l) => logs.push(l)), null);
-  assert.deepEqual([logs, files(real)], [['pair not saved (Error)'], []]);
+  const link = path.join(dir, 'link'), real = path.join(dir, 'real'), logs = []; fs.mkdirSync(real); fs.chmodSync(real, 0o755); fs.symlinkSync(real, link);
+  const linkedDay = path.join(dir, 'days'); fs.mkdirSync(linkedDay);
+  for (const ms of [0, 864e5]) fs.symlinkSync(real, path.join(linkedDay, new Date(Date.now() + ms).toISOString().slice(0, 10)));
+  for (const d of [link, `${link}/`, linkedDay]) assert.equal(await recordPair(d, { a: 1 }, (l) => logs.push(l)), null);
+  assert.deepEqual(logs.splice(0), Array(3).fill('pair not saved (Error)'));
+  assert.deepEqual([fs.readdirSync(real), fs.statSync(real).mode & 0o777], [[], 0o755], 'the linked directory is untouched');
   const rename = fs.promises.rename; const full = path.join(dir, 'full');
   fs.promises.rename = async () => { throw Object.assign(new Error('full'), { code: 'ENOSPC' }); };
   try { assert.equal(await recordPair(full, { a: 1 }, (l) => logs.push(l)), null); } finally { fs.promises.rename = rename; }
-  assert.equal(logs[1], 'pair not saved (ENOSPC)');
+  assert.deepEqual(logs, ['pair not saved (ENOSPC)']);
   assert.deepEqual(fs.readdirSync(full, { recursive: true }).filter((f) => /json|tmp/.test(f)), []);
 });
 

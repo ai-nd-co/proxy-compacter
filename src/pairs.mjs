@@ -23,10 +23,10 @@ export function recordPair(dir, pair, log = () => {}) {
 
 async function save(dir, pair) {
   const at = new Date().toISOString();
-  const day = path.join(dir, at.slice(0, 10));
   const data = await gzip(JSON.stringify({ v: 1, at, ...pair }));
-  await fsp.mkdir(day, { recursive: true, mode: 0o700 });
-  for (const d of [dir, day]) ensurePrivate(d, { dir: true });
+  // resolved, so a trailing slash cannot hide a link; each directory is checked before anything is made inside it
+  const root = path.resolve(dir), day = path.join(root, at.slice(0, 10));
+  for (const d of [root, day]) { await fsp.mkdir(d, { recursive: true, mode: 0o700 }); ensurePrivate(d, { dir: true }); }
   const file = path.join(day, `${at.replace(/[:.]/g, '-')}-${crypto.randomBytes(4).toString('hex')}.json.gz`);
   await writeFileAtomicAsync(file, data);
   return file;
