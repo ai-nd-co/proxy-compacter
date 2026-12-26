@@ -3394,6 +3394,15 @@ export function closedEntries(v) {
 }
 // Split the open-items section off the notes. items is null when the section is missing, [] for "- none". `closed`:
 // the E numbers (1-based, of the `prevCount` carried items) the "Closed:" line names; numbers out of range in `unknown`.
+// "- E3: unchanged." restates nothing: taken as an update it would put the word "unchanged" where the item's text was, and
+// what was owed would be lost. Only the whole phrase counts, alone or with one remark in parentheses; anything else is an
+// update. Returns the remark ('' for none), or null for an update.
+const SAME = String.raw`(?:(?:still|carried|kept|remains?)\s+)*(?:unchanged|no change|(?:same )?as before)`;
+const SAME_ONLY = new RegExp(String.raw`^${SAME}\.?(?:\s*\(((?:[^()]|\([^()]*\))+)\))?\.?$`, 'i');
+export function noChangeRemark(text) {
+  const m = String(text).trim().match(SAME_ONLY);
+  return m ? (m[1] || '').trim() : null;
+}
 export function takeOpenItems(note, prevCount = 0) {
   const lines = String(note).split('\n');
   const at = lines.findIndex((l) => OPEN_AT.test(l.trim()));
@@ -3813,6 +3822,7 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
     }
     if (openItems) {
       const o = takeOpenItems(note, prevOpen.length);
+      let remarks = [];
       if (o.items) {
         openSeen++;
         // A section not in the asked shape may say more than its Closed line (Codex r2): its directives are not used, and
@@ -3821,8 +3831,13 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
         if (o.malformed && (o.closed.length || o.replaced.size)) say(`open items: the section is not in the asked shape, so its Closed line and updates (${[...o.closed, ...o.replaced.keys()].map((n) => `E${n}`).join(', ')}) are ignored and every carried item kept as it was`);
         // the same directive rule as glmSummarize; every bullet is carried as GLM wrote it
         const rule = directiveRule(o);
-        rule.closed.forEach((n) => closed.add(n));
-        rule.replaced.forEach((t, n) => replaced.set(n, t));
+        // written as unchanged: the carried text stays as it is, whatever else this answer or another part says of it; a
+        // remark goes into the notes, with the item it belongs to
+        const same = new Map();
+        rule.replaced.forEach((t, n) => { const remark = noChangeRemark(t); if (remark === null) replaced.set(n, t); else same.set(n, remark); });
+        rule.closed.forEach((n) => { if (!same.has(n)) closed.add(n); });   // named as closed and as unchanged: it stays open
+        if (same.size) say(`open items: ${[...same.keys()].map((n) => `E${n}`).join(', ')} written as "unchanged"; the carried text is kept`);
+        remarks = [...same].filter(([, r]) => r).map(([n, r]) => `- About the open item "${prevOpen[n - 1]}": ${r}`);
         added.push(...o.items);
         if (o.unknown.length) say(`open items: the Closed line names ${o.unknown.join(', ')}, which no carried item has; ignored`);
         if (o.annotated && !o.malformed) say(`open items: Closed line had ${o.annotated.length} annotated label(s) (${o.annotated.join(', ')}); kept open`);
@@ -3832,6 +3847,7 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
       // second copy of the list outlives its supersession (Codex r2, r3).
       note = o.note.trim() ? o.note : (o.items ? NOTES_WERE_LIST : note);
       if (note === NOTES_WERE_LIST) say('open items: the notes were only the open-items section');
+      if (remarks.length) note = `${note}\n${remarks.join('\n')}`;
     }
     c.note = note;
   }
