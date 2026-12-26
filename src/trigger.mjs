@@ -1958,9 +1958,9 @@ export class Trigger {
   // over it is refused by the API anyway, so the proxy answers it with a retryable 529 instead of forwarding it.
   // `graft` (optional, parseGraftList): the one-time graft list (COMPACT_GRAFT); `validate`: the compactor's
   // validateBlocks, applied to an old rule's blocks and to the grafted stack.
-  constructor({ store, compact, recompact = null, pointers = null, render = null, dedupe = null, cleanup = null, trigger = 400_000, triggerFloor = trigger, fraction = 0.5, hardCap = 900_000, contextLimit = 1_000_000, blockingMs = 1_500_000, summaryBudget = 150_000, retryMs = 600_000, changedFiles = false, reads = 0, pin = null, roleDir = null, roots = {}, readRoots = null, minSpan = 0, archiveDir = null, graft = null, validate = null, idleSecs = 3600, idleMinTokens = 0, openerLeads = [], log = console.error }) {
+  constructor({ store, compact, recompact = null, pointers = null, digestLater = null, render = null, dedupe = null, cleanup = null, trigger = 400_000, triggerFloor = trigger, fraction = 0.5, hardCap = 900_000, contextLimit = 1_000_000, blockingMs = 1_500_000, summaryBudget = 150_000, retryMs = 600_000, changedFiles = false, reads = 0, pin = null, roleDir = null, roots = {}, readRoots = null, minSpan = 0, archiveDir = null, graft = null, validate = null, idleSecs = 3600, idleMinTokens = 0, openerLeads = [], log = console.error }) {
     this.openerLeads = Array.isArray(openerLeads) ? openerLeads : [];
-    Object.assign(this, { store, compact, recompact, pointers, render, dedupe, cleanup, trigger, triggerFloor, fraction, hardCap, blockingMs, summaryBudget, retryMs, changedFiles, reads, pin, roleDir, roots, readRoots, minSpan, archiveDir, validate, log });
+    Object.assign(this, { store, compact, recompact, pointers, digestLater, render, dedupe, cleanup, trigger, triggerFloor, fraction, hardCap, blockingMs, summaryBudget, retryMs, changedFiles, reads, pin, roleDir, roots, readRoots, minSpan, archiveDir, validate, log });
     // Idle-wake compaction: off unless `idleMinTokens` > 0 (then nothing below reads or writes the last-seen file).
     this.idleMs = Number(idleSecs) > 0 ? Number(idleSecs) * 1000 : 3_600_000;
     this.idleMinTokens = Number(idleMinTokens) > 0 ? Number(idleMinTokens) : 0;
@@ -2786,7 +2786,9 @@ export class Trigger {
     const headerNow = () => compactionHeader(times, unrecorded) + (blocks.some(isGrafted) ? `\n${GRAFT_HEADER}` : '');
     const renderAll = () => [headerNow(), legacy, ...blocks.length ? [this.render(blocks)] : []].filter(Boolean).join('\n\n');
     // one compaction's state for the hook (the owner digest's per-compaction cap, and the deadline of a blocking one)
-    const ownerState = { deadlineAt: Number.isFinite(deadline) ? Date.now() + (deadline - performance.now()) : null };
+    // over the hard cap room comes first: the messages whose digest is still due become pointers now, as they would
+    // without it (the digest reads them back from the archive)
+    const ownerState = { digestLater: !!this.digestLater, needRoom: blocking && total > this.hardCap, deadlineAt: Number.isFinite(deadline) ? Date.now() + (deadline - performance.now()) : null };
     const point = async () => {
       if (!this.pointers || !blocks.length) return;
       try {
@@ -3099,6 +3101,12 @@ export class Trigger {
     const published = this.store.publish(session, rule);
     if (published !== rule) { this.log(`[compact] ${session}: an identical rule already exists; keeping it`); return published; }
     state.compactionMs = rule.made.ms;
+    // not awaited: the caller goes on with the saved rule while the digests for the next compaction are made
+    if (this.digestLater && Array.isArray(rule.blocks) && rule.blocks.length) {
+      // (setImmediate: its file reads and prompts come after the caller's own next steps)
+      new Promise((resolve) => setImmediate(resolve)).then(() => this.digestLater({ blocks: rule.blocks, log: (m) => this.log(`[compact] ${session}: after the save: ${m}`), archiveDir: this.archiveDir ?? undefined, key: session }))
+        .catch((e) => this.log(`[compact] ${session}: owner digest after the save failed (${e?.message ?? String(e)}); tried again at the next compaction`));
+    }
     if (graft) {
       this.markGraft(graft.sid, { status: 'grafted', at: rule.made.at, from: graft.file, parts: graft.parts, into: rule._file });
       this.log(`graft: ${graft.sid.slice(0, 8)} grafted ${graft.parts} part(s) from ${graft.file} (${graft.chars} chars, ~${Math.ceil(graft.chars / 3.5)} est tokens); stack before fold ${graft.stackBefore} chars (~${Math.ceil(graft.stackBefore / 3.5)} est tokens), after fold ${full.length} chars (~${Math.ceil(full.length / 3.5)} est tokens); open items +${graft.added} carried`);

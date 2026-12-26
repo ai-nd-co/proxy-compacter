@@ -118,6 +118,8 @@ if (compact && compactor?.summarizerProblemsWithEnv) {
 // the owner's messages in folded blocks as one summary per block (COMPACT_OWNER_DIGEST=1) and one-line pointers
 // (COMPACT_OWNER_POINTERS=1), both read at each call
 const pointers = compactor?.ownerMessagesWithEnv || compactor?.ownerPointersWithEnv || null;
+// those summaries are made after the rule is saved, for the next compaction
+const digestLater = compactor?.ownerDigestLaterWithEnv || null;
 const render = compactor?.renderStack || null;
 // skills, and open-items lists, superseded by a newer block's copy
 const dedupe = compactor?.dropSuperseded || compactor?.dropSupersededSkills || null;
@@ -128,7 +130,7 @@ const totalTimeoutMs = Number(process.env.COMPACT_TOTAL_TIMEOUT_MS);
 const reread = rereadSettings();
 if (reread.warning) console.error(reread.warning);
 const trigger = store && new Trigger({
-  store, compact, recompact, pointers, render, dedupe, cleanup,
+  store, compact, recompact, pointers, digestLater, render, dedupe, cleanup,
   summaryBudget: Number(process.env.COMPACT_SUMMARY_BUDGET || 150_000),
   trigger: Number(process.env.COMPACT_TRIGGER || 400_000),
   // Earliest start for the growth-based headroom; unset = the trigger itself (no earlier start).
