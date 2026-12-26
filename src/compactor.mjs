@@ -2613,7 +2613,7 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
       recordPair(glm.pairsDir, { ...budget.pair, part: pack.index + 1, parts: pack.total, ...(pack.piece ? { piece: pack.piece } : {}), budgetChars: budgetOfPack,
         system: body.system, messages: messagesWith(''), ...(body.tools ? { tools: body.tools } : {}),
         calls: ledger.map((r) => ({ n: r.n, model: r.model ?? null, status: r.status ?? null, stop: r.stop ?? null, usage: r.usage || {}, ms: r.ms ?? null,
-          used: from.has(r.n - 1), ...(from.has(r.n - 1) ? {} : { reason: r.reason ?? null }), correction: r.correction || '', answer: r.answer ?? null })),
+          used: from.has(r.n - 1), ...(from.has(r.n - 1) ? {} : { reason: r.reason ?? null }), correction: (r.correction || '').trim(), answer: r.answer ?? null })),
         notes: result ? result.sections : null }, log);
     }
   }

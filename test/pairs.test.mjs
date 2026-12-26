@@ -61,7 +61,7 @@ test('pairs: a correction round keeps both answers, the correction, and which an
   assert.equal(p.calls[0].used, false);
   assert.ok(p.calls[2].correction.includes('CORRECTION') && !p.calls[1].correction);
   assert.deepEqual(p.messages, sent[0].messages, 'the messages are the uncorrected request');
-  assert.ok(JSON.stringify(sent[2].messages).includes(JSON.stringify(p.calls[2].correction.trim()).slice(1, -1)));
+  assert.ok(JSON.stringify(sent[2].messages).includes(JSON.stringify(p.calls[2].correction).slice(1, -1)));
 });
 
 test('pairs: off by default, and on it changes neither the requests nor the result', async (t) => {
@@ -82,6 +82,21 @@ test('pairs: a directory that cannot be written costs one log line and nothing e
   const loop = {}; loop.self = loop; const own = [];
   assert.equal(await recordPair(dir, loop, (l) => own.push(l)), null);
   assert.deepEqual(own, ['pair not saved (TypeError)']);
+  assert.equal(await recordPair(dir, loop, () => { throw new Error('log'); }), null, 'a log that throws is contained');
+});
+
+test('pairs: an open directory is narrowed, a linked one refused, and a failed write leaves nothing behind', { skip: process.platform === 'win32' }, async (t) => {
+  const dir = tmp(t); const open = path.join(dir, 'open'); fs.mkdirSync(open); fs.chmodSync(open, 0o755);
+  assert.ok(await recordPair(open, { a: 1 }));
+  assert.equal(fs.statSync(open).mode & 0o777, 0o700);
+  const link = path.join(dir, 'link'), real = path.join(dir, 'real'), logs = []; fs.mkdirSync(real); fs.symlinkSync(real, link);
+  assert.equal(await recordPair(link, { a: 1 }, (l) => logs.push(l)), null);
+  assert.deepEqual([logs, files(real)], [['pair not saved (Error)'], []]);
+  const rename = fs.promises.rename; const full = path.join(dir, 'full');
+  fs.promises.rename = async () => { throw Object.assign(new Error('full'), { code: 'ENOSPC' }); };
+  try { assert.equal(await recordPair(full, { a: 1 }, (l) => logs.push(l)), null); } finally { fs.promises.rename = rename; }
+  assert.equal(logs[1], 'pair not saved (ENOSPC)');
+  assert.deepEqual(fs.readdirSync(full, { recursive: true }).filter((f) => /json|tmp/.test(f)), []);
 });
 
 test('pairs: COMPACT_PAIRS_DIR counts only as an absolute path, for every backend', (t) => {
