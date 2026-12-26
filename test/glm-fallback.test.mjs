@@ -246,7 +246,9 @@ test('all three env call sites (summary, merge, re-compaction) take their GLM se
   const src = fs.readFileSync(path.join(here, '..', 'src', 'compactor.mjs'), 'utf8');
   const fn = (name) => { const at = src.indexOf(`export async function ${name}`); return src.slice(at, src.indexOf('\n}\n', at)); };
   // through summarizerFromEnv (the backend choice), which is glmFromEnv for a GLM setup and builds on it otherwise
-  assert.equal((fn('compactWithEnv').match(/= summarizerFromEnv\(/g) || []).length, 1);
+  // a compaction may put the chain in another order first (COMPACT_SPARE_FILE), on top of the same settings
+  assert.equal((fn('compactWithEnv').match(/= summarizerForCompaction\(/g) || []).length, 1);
+  assert.match(src.slice(src.indexOf('export function summarizerForCompaction')).split('\n}\n')[0], /glm = summarizerFromEnv\(\)/);
   assert.equal((fn('recompactWithEnv').match(/= summarizerFromEnv\(/g) || []).length, 2, 'merge and re-compaction');
   assert.equal((src.slice(src.indexOf('export function summarizerFromEnv')).match(/glmFromEnv\(extra\)/g) || []).length >= 2, true);
   assert.equal((src.match(/process\.env\.GLM_MODEL/g) || []).length, 1, 'read in one place only');
