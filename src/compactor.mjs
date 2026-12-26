@@ -2003,7 +2003,7 @@ export function glmFromEnv(extra = {}) {
     checks: (process.env.COMPACT_CHECKS || '').trim().toLowerCase() === 'off' ? 'off' : 'log',
     // quote samples of the conversation (flagged identifiers, a malformed section) in the log: COMPACT_LOG_SAMPLES=1
     logSamples: process.env.COMPACT_LOG_SAMPLES === '1',
-    // each part's exact request and raw answers as a file: COMPACT_PAIRS_DIR=/absolute/dir (pairs.mjs)
+    // each part's request and answers as a file: COMPACT_PAIRS_DIR=/absolute/dir (pairs.mjs)
     ...(path.isAbsolute((process.env.COMPACT_PAIRS_DIR || '').trim()) ? { pairsDir: process.env.COMPACT_PAIRS_DIR.trim() } : {}),
     // GLM's context window in tokens (contextChunkTokens); unset: GLM_CONTEXT_TOKENS, 0: no limit
     ...(/^\d+$/.test((process.env.COMPACT_GLM_CONTEXT_TOKENS || '').trim()) ? { contextTokens: Number(process.env.COMPACT_GLM_CONTEXT_TOKENS.trim()) } : {}),
@@ -2406,7 +2406,7 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
   // which call's answer it is.
   const ledger = [];
   let rec = null, result = null, joinedAt = -1, failure = null;
-  // the exact request and every raw answer, for a file of its own (COMPACT_PAIRS_DIR, pairs.mjs); off by default
+  // the request and each attempt's answer, for a file of its own (COMPACT_PAIRS_DIR, pairs.mjs); off by default
   const keepPair = !!(glm.pairsDir && budget.pair);
   const returned = (r) => { if (r.logged) return; r.logged = true; log(glmCallLine(tag, r, null)); glmCostCall(glm.cost, r); };
   // ret: what is returned, with `from` (the attempts whose text it holds: its own, a joined list, a spliced section; the
