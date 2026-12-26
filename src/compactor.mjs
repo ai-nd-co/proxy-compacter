@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { redact } from './redact.mjs';
 import { readArchiveFile } from './safefs.mjs';
+import { recordPair } from './pairs.mjs';
 import { cliBackendFromEnv, fitChunkTokens, parseBackendSpec, backendError, PROMPT_RESERVE_TOKENS, OUTPUT_RESERVE_TOKENS } from './backends.mjs';
 import { AGED_HEADING, agedOutNote, agedOutOf } from './archive.mjs';
 
@@ -2008,6 +2009,8 @@ export function glmFromEnv(extra = {}) {
     checks: (process.env.COMPACT_CHECKS || '').trim().toLowerCase() === 'off' ? 'off' : 'log',
     // quote samples of the conversation (flagged identifiers, a malformed section) in the log: COMPACT_LOG_SAMPLES=1
     logSamples: process.env.COMPACT_LOG_SAMPLES === '1',
+    // each part's exact request and raw answers as a file: COMPACT_PAIRS_DIR=/absolute/dir (pairs.mjs)
+    ...(path.isAbsolute((process.env.COMPACT_PAIRS_DIR || '').trim()) ? { pairsDir: process.env.COMPACT_PAIRS_DIR.trim() } : {}),
     // GLM's context window in tokens (contextChunkTokens); unset: GLM_CONTEXT_TOKENS, 0: no limit
     ...(/^\d+$/.test((process.env.COMPACT_GLM_CONTEXT_TOKENS || '').trim()) ? { contextTokens: Number(process.env.COMPACT_GLM_CONTEXT_TOKENS.trim()) } : {}),
     ...extra,
@@ -2409,6 +2412,8 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
   // which call's answer it is.
   const ledger = [];
   let rec = null, result = null, joinedAt = -1, failure = null;
+  // the exact request and every raw answer, for a file of its own (COMPACT_PAIRS_DIR, pairs.mjs); off by default
+  const keepPair = !!(glm.pairsDir && budget.pair);
   const returned = (r) => { if (r.logged) return; r.logged = true; log(glmCallLine(tag, r, null)); glmCostCall(glm.cost, r); };
   // ret: what is returned, with `from` (the attempts whose text it holds: its own, a joined list, a spliced section; the
   // ledger counts each of those calls used) and what each segment's notes are checked against (checksLine)
@@ -2448,7 +2453,7 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
         // a correction goes to the model that wrote the answer it corrects; any other call resolves as fetchGlm does
         // (one attempt, even when fetchGlm also tries the fallback model for it)
         if (glm.tries) glm.tries.n++;
-        rec = { n: a + 1, t0: Date.now(), maxTokens: body.max_tokens, budget: budgetOfPack };
+        rec = { n: a + 1, t0: Date.now(), maxTokens: body.max_tokens, budget: budgetOfPack, ...(keepPair ? { correction: pending } : {}) };
         ledger.push(rec);
         const res = await fetchGlm(glm, body, ms, { log, tag, prefer: pending ? pendingModel : null, left,
           onFailedTry: failedTryLogger(log, tag, glm, `${a + 1}a`, rec), size: budget.fitSize ?? null, force: !!budget.forceFit });
@@ -2457,6 +2462,7 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
         Object.assign(rec, { model: res.model, ms: Date.now() - rec.t0, status: res.status,
           usage: res.status === 200 ? res.data?.usage || {} : {}, stop: res.status === 200 ? res.data?.stop_reason : null,
           thinkingChars: charsOf('thinking', 'thinking'), textChars: charsOf('text', 'text') });
+        if (keepPair) rec.answer = blocks.filter((b) => b?.type === 'text').map((b) => String(b.text ?? '')).join('\n');
         returned(rec);
         glmOutputWarning(log, tag, rec, warnAt, materialChars);
         if (res.status !== 200) {
@@ -2608,6 +2614,13 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
       if (!r.logged) { if (r.ms == null) Object.assign(r, { model: body.model, ms: Date.now() - r.t0, status: 'error', usage: {} }); returned(r); }
       log(glmOutcomeLine(tag, r, used));
       glmCostOutcome(glm.cost, r, used);
+    }
+    if (keepPair && ledger.length) {
+      recordPair(glm.pairsDir, { ...budget.pair, part: pack.index + 1, parts: pack.total, ...(pack.piece ? { piece: pack.piece } : {}), budgetChars: budgetOfPack,
+        system: body.system, messages: messagesWith(''), ...(body.tools ? { tools: body.tools } : {}),
+        calls: ledger.map((r) => ({ n: r.n, model: r.model ?? null, status: r.status ?? null, stop: r.stop ?? null, usage: r.usage || {}, ms: r.ms ?? null,
+          used: from.has(r.n - 1), ...(from.has(r.n - 1) ? {} : { reason: r.reason ?? null }), correction: r.correction || '', answer: r.answer ?? null })),
+        notes: result ? result.sections : null }, log);
     }
   }
 }
@@ -3996,7 +4009,8 @@ async function compactRun({ messages, keepHead, cut, fraction, glm, chunkTokens 
     items = items.map((it) => ((it.kind === 'user' || it.kind === 'notification') && !keep({ kind: it.kind === 'notification' ? 'channel' : 'user', text: it.text })
       ? { ...it, kind: 'other' } : it));
     const budget = { glmTimeoutMs, deadlineAt: totalTimeoutMs > 0 ? t0 + totalTimeoutMs : null,
-      head: headContext(messages, head), identifierMaxComparisons, ownRefs: ownRefsOf(items) };
+      head: headContext(messages, head), identifierMaxComparisons, ownRefs: ownRefsOf(items),
+      pair: { archive: archive.path, turns: archive.turns } };
     // openItems: the list still open at the end of the earlier parts (an array, possibly empty) turns the section on;
     // null leaves it off. The cues are read from what people and this agent wrote, never from tool output.
     // openAges (parallel to openItems; anything else: all 0), openAgedOut (the list's aged-out record) and openMaxAge
