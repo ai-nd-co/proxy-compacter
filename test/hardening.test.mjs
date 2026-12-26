@@ -18,7 +18,7 @@ import { appendPrivate, checkTrustedFile, ensurePrivate, writeFileAtomic } from 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const posix = process.platform === 'win32' && 'POSIX modes and links';
 const linux = process.platform !== 'linux' && 're-reads and pins are Linux only';
-const tmp = (t) => { const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-hard-'))); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
+const tmp = (t) => { const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-hard-'))); t.after(() => fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })); return d; };
 const freePort = () => new Promise((r) => { const s = http.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
 const req = (port, p, { method = 'GET', headers = {}, body, setHost = true } = {}) => new Promise((resolve) => {
   const r = http.request({ host: '127.0.0.1', port, path: p, method, headers, setHost }, (res) => {

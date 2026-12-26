@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { secretPath, openedIs, changedPaths, rereadSettings } from '../src/trigger.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const tmp = (t) => { const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-plat-'))); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
+const tmp = (t) => { const d = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-plat-'))); t.after(() => fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })); return d; };
 
 test('secret paths: Windows separators, drive letters and case are caught like POSIX paths', () => {
   for (const p of [

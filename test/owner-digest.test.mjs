@@ -25,7 +25,7 @@ const SUMMARY = '## Releases\n- "never merge on a red check" (msg 101)\n- Ask hi
 
 const dirs = [];
 const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-odb-')); dirs.push(d); return d; };
-test.after(() => { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true }); });
+test.after(() => { for (const d of dirs) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
 test.beforeEach(() => resetDigestFailures());
 
 // A folded layout-3 block whose archive (renderArchive, written to disk) holds its messages, one user turn each.
