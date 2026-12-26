@@ -306,3 +306,32 @@ test('expandSkillReadFirst: "../" in a skill of the home directory\'s own .claud
     assert.deepEqual(expandSkillReadFirst([skill(path.join(home, '.claude', 'skills', 'messenger'), 'Read `../_shared/protocol.md` first.')], { workspaces: [home] }).files, []);
   } finally { if (was === undefined) delete process.env.HOME; else process.env.HOME = was; }
 });
+
+test('"./" and "../": the file beside the skill or role file wins over one in the workspace; a named workspace stays that workspace', { skip: POSIX }, () => {
+  const t = ws();
+  const beside = t.w('work/.claude/skills/messenger/docs/people.md', '# BESIDE\n'), named = t.w('other/docs/people.md', '# OTHER\n');
+  const files = (name, opts = {}) => expandSkillReadFirst([skill(t.skillDir, `Read ${name} first.`)], { workspaces: [t.root], roots: { other: path.join(t.dir, 'other') }, ...opts }).files;
+  assert.deepEqual(files('`docs/people.md`'), [t.people], 'without the dot: the workspace, as before');
+  // (one level deeper than a skill file may lie: refused, and the workspace copy is not taken in its place)
+  assert.deepEqual(files('`./docs/people.md`'), []);
+  const style = t.w('work/.claude/skills/messenger/style.md', '# STYLE\n'); t.w('work/style.md', '# WORKSPACE STYLE\n');
+  assert.deepEqual(files('`./style.md`'), [style]);
+  assert.deepEqual(files('the Other workspace `./docs/people.md`'), [named]);
+  assert.ok(fs.existsSync(beside));
+  // a role file: its own directory first, then the workspace
+  const role = t.w('work/prompts/tracks/shop.md', '# SHOP\n\nRead in this order: `./guide.md`, `../intro.md`, `./docs/people.md`.\n');
+  const guide = t.w('work/prompts/tracks/guide.md', '# G\n'), intro = t.w('work/prompts/intro.md', '# I\n'); t.w('work/guide.md', '# WORKSPACE G\n');
+  assert.deepEqual(expandPinned([role], { pin: PIN }).files, [role, t.base, guide, intro, t.people]);
+});
+
+test('trigger: two skills that name "../_shared/protocol.md": it is replayed once, whole', { skip: POSIX }, async () => {
+  const t = ws();
+  const shared = t.w('work/.claude/skills/_shared/protocol.md', '# PROTOCOL\nask first\n');
+  const logs = [];
+  const tr = trig(t.dir, { pin: PIN }, logs, { skills: ['messenger', 'mailer'].map((n) => skill(path.join(t.root, '.claude', 'skills', n), 'Read `../_shared/protocol.md` first.', n)) });
+  tr.onRequest('s', bodyOf(12, readCall('t1', t.role)));
+  const r = await tr.onUsage('s', { cache_read_input_tokens: 1e6 });
+  assert.ok(r, logs.join('\n'));
+  assert.deepEqual(r.reads.map((x) => x.path), [t.role, t.base, t.runbook, shared]);
+  assert.ok(r.reads.at(-1).text.includes('ask first'));
+});

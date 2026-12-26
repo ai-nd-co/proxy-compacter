@@ -649,7 +649,7 @@ Pinned files (`COMPACT_PIN`, a regex on the real path, e.g. `/prompts/tracks/[^/
 every compaction once the conversation has read one. Each pinned role file is replayed with the `_shared-base.md`
 beside it and the files its first 40 lines name as read first (backticked paths in a sentence that says "read
 first", "read in this order" or "read … before"), resolved against the workspace that holds its `prompts/`
-directory; at most 10 files, 200k characters each and 300k in all, a file over a cap logged and left out, never cut.
+directory (a name starting with `./` or `../`: against the role file's own directory first); at most 10 files, 200k characters each and 300k in all, a file over a cap logged and left out, never cut.
 Role files get the slots and the budget first, then their shared bases, then their read-first files; once a shared
 base (or a read-first file) is over the total cap, nothing below it is taken in its place. Pinned copies of one role
 file (the same name, e.g. one in a scratch worktree) collapse to one: the copy in `COMPACT_ROLE_DIR` when it is among
@@ -678,7 +678,7 @@ the role-file cue, plus "before" anywhere in the sentence ("Before sending any m
 read `b`" names `b`), and an instruction ending in ":" takes the list items right under it. A relative path resolves
 against the workspace holding the skill's `.claude/skills` (a skill in the home `~/.claude` has none), a bare name
 missing there against the skill's own directory, and a name starting with `./` or `../` against that directory first
-(for a role file: the role file's directory); the guards, the per-file cap and the total cap are those of a role's
+(only a missing file is then looked for in the workspace: one refused or over a cap is left out, not replaced); the guards, the per-file cap and the total cap are those of a role's
 read-first files (the `.claude/skills` exception only under a pinned role file's workspace or a named root, never
 because the skill's text names a directory), and these files
 share a 60k-character budget of their own. A file already pinned is not repeated. They are derived from the skill's
