@@ -26,6 +26,8 @@ test('spare: the provider used slowest against its week goes first, not the one 
 test('spare: at its floor, or without a usable figure, a provider goes behind the others in the configured order', () => {
   assert.deepEqual(order({ glm: at(8, 0.1), 'claude-cli': at(40, 6), 'codex-cli': at(50, 6) }).order, ['codex-cli', 'claude-cli:s', 'glm-x']);
   assert.deepEqual(order({ glm: at(40, 6), 'claude-cli': at(90, 1), 'codex-cli': at(50, 6) }, { floors: spareFloors('10,claude-cli=95') }).order, ['codex-cli', 'glm-x', 'claude-cli:s']);
+  // exactly at the floor is at the floor
+  assert.deepEqual(order({ glm: at(10, 0.1), 'claude-cli': at(10.1, 0.1), 'codex-cli': at(20, 6) }).order, ['claude-cli:s', 'codex-cli', 'glm-x']);
   for (const bad of [undefined, null, {}, at(101, 1), at(-1, 1), at('90', 1), at(NaN, 1), at(90, -0.1), at(90, 9), { left: 90 }, { left: 90, reset: null }]) {
     assert.deepEqual(order({ glm: at(5, 5), 'claude-cli': bad, 'codex-cli': at(20, 6) }).order, ['codex-cli', 'glm-x', 'claude-cli:s'], JSON.stringify(bad));
   }
@@ -34,8 +36,8 @@ test('spare: at its floor, or without a usable figure, a provider goes behind th
 });
 
 test('spare: models of one plan stay together in their order, and floors are read strictly', () => {
-  const r = spareOrder(['glm-x', 'glm-y', 'codex-cli'], plan, { glm: at(80, 2), 'codex-cli': at(50, 5) }, { now: NOW });
-  assert.deepEqual(r.order, ['glm-x', 'glm-y', 'codex-cli']);
+  const r = spareOrder(['codex-cli', 'glm-x', 'claude-cli:s', 'glm-y'], plan, { glm: at(80, 2), 'codex-cli': at(50, 5), 'claude-cli': at(50, 6) }, { now: NOW });
+  assert.deepEqual(r.order, ['glm-x', 'glm-y', 'codex-cli', 'claude-cli:s']);
   assert.deepEqual(spareFloors('15, codex-cli=30, glm=200, nonsense, =5'), { '*': 15, 'codex-cli': 30 });
   assert.deepEqual(spareFloors(undefined), { '*': 10 });
 });
@@ -73,6 +75,8 @@ test('spare: the summariser of a compaction is the same configuration with its c
   assert.deepEqual(chainOf(got), ['claude-cli:s', 'codex-cli:default', 'glm-x']);
   assert.deepEqual(new Set(chainOf(got)), new Set(chainOf(base)), 'no provider is lost');
   assert.deepEqual(Object.keys(got.backends), Object.keys(base.backends));
+  const rest = ({ model, fallbackModel, fallbackModels, backends, ...x }) => x;
+  assert.deepEqual(rest(got), rest(base), 'every other setting is the same');
   assert.equal(logs.length, 1);
   process.env.COMPACT_BACKEND_FALLBACK = 'claude-cli:s';
   assert.deepEqual(chainOf(summarizerForCompaction()), ['claude-cli:s', 'glm-x'], 'two providers: no leftover list');
@@ -84,7 +88,7 @@ test('spare: a compaction asks the chosen provider first and still falls back to
   const file = write(dir, { glm: { left: 20, reset: s + 5 * DAY }, 'claude-cli': { left: 60, reset: s + DAY } });
   // its own temporary directory: another test file lists the shared one
   env(t, { TMPDIR: dir, GLM_API_KEY: 'k-invented', GLM_MODEL: 'glm-x', COMPACT_LAYOUT: '1', COMPACT_BACKEND: undefined, COMPACT_BACKEND_FALLBACK: 'claude-cli:s', COMPACT_CLAUDE_BIN: bin,
-    COMPACT_BACKEND_ENV: 'FAKE_*', FAKE_CLI_RECORD: fs.mkdtempSync(path.join(dir, 'rec-')), FAKE_CLI_MODE: undefined, COMPACT_SPARE_FILE: file, COMPACT_SPARE_FLOOR: undefined });
+    COMPACT_BACKEND_ENV: 'FAKE_*', FAKE_CLI_RECORD: fs.mkdtempSync(path.join(dir, 'rec-')), FAKE_CLAUDE_MODE: undefined, COMPACT_SPARE_FILE: file, COMPACT_SPARE_FLOOR: undefined });
   const real = globalThis.fetch; let glmCalls = 0; t.after(() => { globalThis.fetch = real; resetGlmFallback(); });
   globalThis.fetch = async () => { glmCalls++; return { ok: true, status: 200, headers: { get: () => 'application/json' }, async json() {
     return { content: [{ type: 'text', text: `Task: from glm.\n- ${'detail '.repeat(80)}` }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }; } }; };
@@ -92,7 +96,8 @@ test('spare: a compaction asks the chosen provider first and still falls back to
   const go = async () => { resetGlmFallback(); resetHelpCache(); glmCalls = 0; const logs = []; const r = await compactWithEnv({ messages, keepHead: 1, cut: 3, log: (m) => logs.push(m) }); return { r, logs }; };
   const a = await go();
   assert.equal(glmCalls, 0, a.logs.join('\n'));
-  assert.ok(a.logs.some((l) => l.startsWith('spare usage: claude-cli:s first;')));
+  assert.equal(a.logs.filter((l) => l.startsWith('spare usage: claude-cli:s first;')).length, 1, 'chosen once');
+  assert.deepEqual(a.r.stats.models, ['claude-cli:s']);
   process.env.COMPACT_CLAUDE_BIN = path.join(dir, 'not-there');
   const b = await go();
   assert.ok(glmCalls >= 1 && b.r.summary.includes('from glm'), 'the provider that was first by configuration answers');
