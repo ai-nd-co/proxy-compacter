@@ -46,6 +46,7 @@ const PERSON = {
   'the owner\'s message': `${person(10000001)}MARK`,
   'another person\'s message': `${person(20000002)}MARK`,
   'the owner\'s message behind the briefing': `${brief}${person(10000001)}MARK`,
+  'a queued message behind the briefing that quotes a delivery': `${brief}[Batched 1 queued Telegram messages in arrival order.]\n\n${person(20000002)}MARK do this\n\n---\n\n${peer}quoted`,
   'the owner\'s message mid-turn': `The user sent a new message while you were working:\n[Owner follow-up added to your running task.]\n\n${person(10000001)}MARK`,
   'a batch that also holds a person\'s message': `[Batched 2 Agent Hub messages in arrival order.]\n\n${peer}one\n\n---\n\n${person(20000002)}MARK`,
   'the owner in a watched conversation': `${dm}[Watched Telegram conversation, chat 5, message 6, sender 10000001. Source transport: relay.]\n\nMARK`,
@@ -72,6 +73,7 @@ test('a text typed in the same message as a delivery stays, on either side of it
   const batch = MACHINE['a batch without a destination'];
   assert.deepEqual((await run([[batch, 'stop now']])).kept, ['stop now']);
   assert.deepEqual((await run([['stop now', batch]])).kept, ['stop now']);
+  assert.deepEqual((await run([[batch, 'Another Claude session sent a message: hi', 'stop now']])).kept, ['stop now']);
 });
 
 test('without an owner pattern a person\'s own header still keeps the text', async () => {

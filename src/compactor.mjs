@@ -438,7 +438,7 @@ export function classify(messages, keepHead, cut, { attachmentOffset = 0, skillL
   let prevDelivery = false;
   for (const it of items) {
     const prev = merged[merged.length - 1];
-    const itDelivery = deliveriesApart && it.kind === 'user' && deliveryBody(it.text) !== null;
+    const itDelivery = deliveriesApart && it.kind === 'user' && (HARNESS_LEAD.test(it.text.trimStart()) || deliveryBody(it.text) !== null);
     if (prev && it.kind === 'user' && prev.kind === 'user' && prev.msg === it.msg && !prevDelivery && !itDelivery) {
       prev.text += `\n${it.text}`; prev.poss.push(it.pos);
     } else {
@@ -4304,13 +4304,16 @@ function deliveryBody(text) {
   if (HUB_BRIEF_LEAD.test(t)) {
     for (const m of t.slice(0, 16_000).matchAll(/\r?\n---(?=\r?\n)/g)) {
       const after = stripLeadingReminders(t.slice(m.index + m[0].length));
-      if (DELIVERY_LEAD.test(after) || BRIDGE_OWNER_LEAD.test(after)) { t = after; break; }
+      // the first header after a divider is what was delivered, known or not: a later one may be a quotation in it
+      if (after.startsWith('[') || DELIVERY_LEAD.test(after)) { t = after; break; }
     }
   }
   for (let m; (m = DELIVERY_WRAP.exec(t));) t = t.slice(m[0].length).trimStart();
   return DELIVERY_LEAD.test(t) ? t : null;
 }
 function deliveryOf(text, ownerRe = null) {
+  // behind a briefing the whole text counts: a person's header is never part of the briefing
+  if (HUB_BRIEF_LEAD.test(String(text ?? '').trimStart()) && PERSON_LINE.test(text)) return 'person';
   const t = deliveryBody(text);
   if (t === null) return null;
   return PERSON_LINE.test(t) || ownerRe?.test(t) ? 'person' : 'machine';
