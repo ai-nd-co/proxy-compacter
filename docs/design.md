@@ -85,7 +85,7 @@ The returned notes are measured, not cut: when they pass that budget by more tha
 kept as written and a `WARNING notes over budget (<n> chars, budget <b>); kept as written` line is
 logged; no further GLM call is made on GLM's own answer, and nothing is truncated. The measure leaves
 out the files section, and in layout 3 the open-items section, which is rendered under its own cap
-(`MAX_OPEN_ITEMS`).
+(`COMPACT_OPEN_SHOWN`).
 
 Every summary call is logged as soon as it returns: `GLM call <n> <model>: <in> in (<cached> cached, <w> cache
 write) / <out> out (thinking <t>, text <x>; notes <c> chars, budget <b>), max <max_tokens>, stop <reason>, <s> s,
@@ -531,8 +531,8 @@ its text at the block's end (a rollback renders it the same, as one more work su
   current text: an explicit `- E n:` update, then a bullet of the returned list, then an earlier answer's validated
   bullet, then the carried copy. An item GLM writes as unchanged and nothing else (`- E3: unchanged.`) is no update:
   its text stays and it ages like any item left alone, it stays open even if the same answer's `Closed:` line names it, and a remark in parentheses
-  goes to the end of the notes with the item's text. Nothing is evicted: past `MAX_OPEN_ITEMS` (40)
-  the newest 40 are rendered after one line counting the older ones, every item stays in the stored list and GLM
+  goes to the end of the notes with the item's text. Nothing is evicted: past `COMPACT_OPEN_SHOWN` (default 40)
+  the newest are rendered after one line counting the older ones, every item stays in the stored list and GLM
   sees them all at the next compaction. An update in a section not in the asked shape (the directive rule authorizes
   nothing there) goes to the notes, above the first open-items or files heading, never into either section. Only the newest block keeps a list (`dropSuperseded`); the fold never outlines
   it, the merge layer carries the newest list of the merged blocks as it is, and GLM re-compaction never rewrites it.
@@ -550,6 +550,12 @@ its text at the block's end (a rollback renders it the same, as one more work su
   items). A proxy without age-out reads a list that has the note as no list, so before rolling back set
   `COMPACT_OPEN_MAX_AGE=0` and let each conversation compact once. That rewrites only each conversation's newest rule:
   an older stored rule with the note (one a fork could still match) stays unreadable as a list to the older proxy.
+
+- `COMPACT_OPEN_SHOWN` and `COMPACT_OPEN_MAX_AGE` go together: the items a higher age keeps are the oldest, so on a list
+  already past the limit the agent would not see them (in 176 live compactions 95 % of the items that aged out at 3
+  would have been carried to 6 unseen). A list is read back whatever number it was rendered with. A proxy from before
+  this setting reads only the default rendering, so before rolling back to one set `COMPACT_OPEN_SHOWN=40` and let each
+  conversation compact once.
 
 Three invariants hold whatever GLM answers (each has a property-style test in `test/open-items.test.mjs` sweeping the
 reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, unproven acts, HTTP 400 on retry):
