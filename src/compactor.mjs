@@ -3691,8 +3691,9 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
   // a chunk is cut only before an assistant message: one tool round (or a run of messages without an assistant turn)
   // larger than the window stays one chunk; its strings are already cut to LIMITS, so this needs ~100 parallel calls
   // (measured as planNative packed it: the joined text also counts the blank lines between its items, so a part filled up
-  // to the limit would always read as slightly over it)
-  const over = Number.isFinite(chunkTokens) ? chunks.filter((c) => c.tokens > chunkTokens) : [];
+  // to the limit would always read as slightly over it; layout 2 also needs the material itself to be over, as the
+  // preserved messages of a chunk are not part of its call)
+  const over = Number.isFinite(chunkTokens) ? chunks.filter((c) => c.tokens > chunkTokens && (summarizeAll || estTokens(c.material) > chunkTokens)) : [];
   if (over.length) say(`ALARM ${over.length} chunk(s) over the summariser's window of ~${chunkTokens} tokens of material (one message run that cannot be split): ${over.map((c) => `${c.from}..${c.to} ~${c.tokens}`).join(', ')}`);
   say(`span ${head}..${end} (${end - head} messages, layout 2): ${count('user')} user + ${count('notification')} notification preserved, ${
     materialChars} chars of material (~${estTokensFromChars(materialChars)} tok) in ${chunks.length} chunks, ${toCall.length} GLM calls`);
@@ -5158,7 +5159,7 @@ const digestBody = (glm, prompt) => ({ model: glm.model, max_tokens: glmMaxToken
   messages: [{ role: 'user', content: prompt.text }] });
 const digestKey = (glm, prompt) => {
   const body = digestBody(glm, prompt);
-  return crypto.createHash('sha256').update(JSON.stringify([glm.model, glm.fallbackModel ?? null, body.max_tokens, body.system, prompt.text])).digest('hex');
+  return crypto.createHash('sha256').update(JSON.stringify([chainOf(glm), body.max_tokens, body.system, prompt.text])).digest('hex');
 };
 async function ownerDigestCall(glm, prompt, ms, log, tag, left = () => Infinity, answersDir = null, ready = null) {
   const body = digestBody(glm, prompt);
@@ -5226,18 +5227,24 @@ function rememberAnswer(key, answer) {
 export const DIGEST_DIR = '.owner-digests';
 const DIGEST_FILE_MAX = 2 * 1024 * 1024;
 const answerFile = (dir, key) => path.join(dir, `${key}.json`);
+// What is at `p` itself, never what a link there leads to (on Windows, where ensurePrivate checks nothing, a directory
+// junction is a link too).
+const isOwn = (p, what) => { try { const st = fs.lstatSync(p); return !st.isSymbolicLink() && st[what](); } catch { return false; } };
 // this user's own directory and not a link (as for saving): anything else is neither read from nor deleted in
-const answersPrivate = (dir) => { try { return ensurePrivate(dir, { dir: true }) !== 'missing'; } catch { return false; } };
+const answersPrivate = (dir) => { try { return isOwn(dir, 'isDirectory') && ensurePrivate(dir, { dir: true }) !== 'missing'; } catch { return false; } };
 const answerSum = (a) => crypto.createHash('sha256').update(JSON.stringify([a.text, a.model])).digest('hex');
 async function saveAnswer(key, answer, dir) {
   await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
-  ensurePrivate(dir, { dir: true });
-  await writeFileAtomicAsync(answerFile(dir, key), JSON.stringify({ v: 1, key, sum: answerSum(answer), ...answer }));
+  if (!answersPrivate(dir)) throw Object.assign(new Error('not a private directory'), { code: 'NOT_PRIVATE' });
+  const data = JSON.stringify({ v: 1, key, sum: answerSum(answer), ...answer });
+  if (Buffer.byteLength(data) > DIGEST_FILE_MAX) throw Object.assign(new Error('too large to be read back'), { code: 'TOO_LARGE' });
+  await writeFileAtomicAsync(answerFile(dir, key), data);
 }
 function keptAnswer(key, dir) {
   const known = digestAnswers.get(key);
   if (known || !dir || !answersPrivate(dir)) return known ?? null;
-  const raw = readArchiveFile(answerFile(dir, key), dir, { max: DIGEST_FILE_MAX });
+  const file = answerFile(dir, key);
+  const raw = isOwn(file, 'isFile') ? readArchiveFile(file, dir, { max: DIGEST_FILE_MAX }) : null;
   if (raw === null) return null;
   let a;
   try { a = JSON.parse(raw); } catch { return null; }
@@ -5510,11 +5517,12 @@ export async function ownerMessagesWithEnv({ blocks, log, state = null, archiveD
 // (ownerDigest cachedOnly). The answers are kept in memory and as files (DIGEST_DIR): the saved rule, whose text the
 // caller has cached, is never changed. A restart loses only a call that has not finished; its messages stay as they are
 // for one more compaction. One run per conversation at a time.
-const digestRuns = new Set();
+const digestRuns = new Map(); // key -> its run (a run ends only its own entry)
 export async function ownerDigestLaterWithEnv({ blocks, log, archiveDir, key = '' } = {}) {
   if (process.env.COMPACT_OWNER_DIGEST !== '1' || digestRuns.has(key)) return null;
-  digestRuns.add(key);
-  try { return (await ownerDigestWithEnv({ blocks, log, state: { background: true }, archiveDir })).stats; } finally { digestRuns.delete(key); }
+  const run = {};
+  digestRuns.set(key, run);
+  try { return (await ownerDigestWithEnv({ blocks, log, state: { background: true }, archiveDir })).stats; } finally { if (digestRuns.get(key) === run) digestRuns.delete(key); }
 }
 
 // --- merging old layout-3 blocks with one GLM call (design decision) -----------------
