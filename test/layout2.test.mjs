@@ -258,6 +258,17 @@ test('nativeExcerpt: raw input strings stay in the corpus when the call becomes 
   assert.match(capped.corpus, /^Marker-0 z/m);
 });
 
+test('layout 2: a large message kept word for word raises no size alarm for the part around it', async () => {
+  const run = async (kept, note) => {
+    const ms = [msg('user', 'opening request'), msg('assistant', [{ type: 'text', text: 'on it' }]), msg('user', 'go on'), msg('assistant', Array.from({ length: note }, (_, i) => ({ type: 'text', text: `${i} ${'n'.repeat(1000)}` }))), msg('user', 'k'.repeat(kept)), msg('assistant', [{ type: 'text', text: 'done' }])];
+    const { glm } = nativeGlm(() => 'Task: go on.'), logs = [];
+    await compact({ messages: ms, keepHead: 2, cut: ms.length, glm: { ...glm, contextTokens: 400000 }, nativeChunkTokens: 5000, layout: 2, archive: { path: '/x/000002-000006.md', turns: 'T2-T3' }, log: (x) => logs.push(x) });
+    return logs.filter((l) => /over the summariser's window/.test(l)).length;
+  };
+  assert.equal(await run(40000, 3), 0);
+  assert.equal(await run(100, 40), 1);
+});
+
 test('layout 3: a part filled up to the window raises no size alarm; one message run larger than it still does', async () => {
   const ms = [msg('user', 'opening request: keep the hub running'), msg('assistant', [{ type: 'text', text: 'on it' }])];
   for (let i = 0; i < 40; i++) ms.push(...round(`toolu_${i}`, `${i} ${'y'.repeat(700 + i)}`));

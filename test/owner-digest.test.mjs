@@ -1275,6 +1275,11 @@ test('answers on disk: a file cut short, for another key, linked away, or withou
     fs.symlinkSync(away, file);
     await run();
     assert.equal(glm.sent.length, 2 + bad.length, 'a link out of the directory is not read');
+    fs.renameSync(file, path.join(answersDir, 'other.json'));
+    fs.symlinkSync('other.json', file);
+    await run();
+    assert.equal(glm.sent.length, 3 + bad.length, 'nor a link inside it');
+    fs.rmSync(path.join(answersDir, 'other.json'));
   }
   // cachedOnly (a compaction with its caller waiting): no call without an answer, none needed with one
   const before = glm.sent.length;
@@ -1314,11 +1319,11 @@ test('answers on disk: an answer that would not make the block shorter is not sa
   assert.deepEqual(answersIn(answersDir), []);
 });
 
-test('answers on disk: a linked directory is neither read from nor deleted in', { skip: process.platform === 'win32' }, async () => {
+test('answers on disk: a linked directory is neither read from nor deleted in', async () => {
   const dir = tmp(), real = path.join(dir, 'real'), answersDir = path.join(dir, 'link');
   const glm = stubGlm();
   await ownerDigest({ blocks: oneBlock(dir), ownerMatch: OWNER, glm, answersDir: real });
-  fs.symlinkSync(real, answersDir);
+  fs.symlinkSync(real, answersDir, 'junction'); // (the type matters on Windows only)
   resetDigestFailures();
   const long = stubGlm(() => ({ text: 'word '.repeat(4000) }));
   await ownerDigest({ blocks: oneBlock(dir), ownerMatch: OWNER, glm: long, answersDir });
@@ -1341,3 +1346,41 @@ test('answers on disk: a compaction never makes a call for an answer it found, t
   assert.deepEqual(r.pending, []);
   assert.equal(r.blocks.filter((b) => b.items.some((it) => it.kind === 'owner-digest')).length, 2);
 });
+
+test('answers on disk: an answer too large to be read back is not saved', async () => {
+  const dir = tmp(), answersDir = path.join(dir, 'answers'), logs = [];
+  const { fetch } = stubGlm();
+  const glm = { ...stubGlm(), fetch: async (...a) => { const res = await fetch(...a); const data = await res.json(); return { ...res, ok: true, status: 200, json: async () => ({ ...data, usage: { note: 'x'.repeat(2 * 1024 * 1024) } }) }; } };
+  const r = await ownerDigest({ blocks: oneBlock(dir), ownerMatch: OWNER, glm, answersDir, log: (m) => logs.push(m) });
+  assert.ok(r.blocks[0].items.some((it) => it.kind === 'owner-digest'), 'used all the same');
+  assert.ok(logs.some((l) => /kept in memory only, a restart loses it \(TOO_LARGE\)$/.test(l)), logs.join('\n'));
+  assert.deepEqual(answersIn(answersDir), []);
+});
+
+test('answers on disk: an answer of one list of fallback models is not used for another', async () => {
+  const dir = tmp(), answersDir = path.join(dir, 'answers'), glm = stubGlm();
+  const run = (fallbackModels) => ownerDigest({ blocks: oneBlock(dir), ownerMatch: OWNER, glm: { ...glm, fallbackModels }, answersDir });
+  await run(['a']);
+  await run(['b']);
+  assert.equal(glm.sent.length, 2);
+  await run(['a']);
+  assert.equal(glm.sent.length, 2);
+});
+
+test('after the save: a run that ends after a reset does not end the newer run of the same conversation', () => digestEnv(async () => {
+  const dir = tmp(), gates = [];
+  const sent = stubGlm(async () => { await new Promise((r) => { gates.push(r); }); return { text: SUMMARY }; });
+  globalThis.fetch = sent.fetch;
+  const run = (n) => ownerDigestLaterWithEnv({ blocks: four(dir, block(dir, 0, [ch(relay(n, say(n))), ch(relay(n + 1, say(n + 1)))])), log: () => {}, archiveDir: dir, key: 'k' });
+  const older = run(1);
+  await until(() => gates.length === 1, 'the older run asks');
+  resetDigestFailures();
+  const newer = run(3);
+  gates[0]();
+  await older;
+  await until(() => gates.length === 2, 'the newer run asks');
+  assert.equal(await run(5), null, 'the newer one still runs');
+  gates[1]();
+  await newer;
+  assert.equal(sent.sent.length, 2);
+}));
