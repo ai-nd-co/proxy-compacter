@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { BackgroundFile, appendPrivate, readArchiveFile, writeFileAtomic } from './safefs.mjs';
-import { agedOutNote, agedOutOf, renderAgedSection, renderArchive } from './archive.mjs';
+import { agedOutNote, agedOutOf, renderAgedSection, renderArchive, renderOpenItems, rendersOpenItems } from './archive.mjs';
 import { applyGeminiRule, compactAttachmentForRule, GEMINI_PROTOCOL, geminiToCanonical, isAnonymousGeminiSession, legacyGeminiMessages } from './gemini.mjs';
 import { applyRule, canon, changedInPrefix, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isIntactResume2, isToolChange, matchesPrefixDigests, matchRule, mediaCompatible, mediaDigests, mediaOmitConflict, mediaOmitEntries, mediaOmitFingerprint, mediaOmitPrefixHash, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking, validMediaOmit } from './substitute.mjs';
 
@@ -1108,17 +1108,12 @@ const ruleSkills = (r) => mergeSkills([...blockSkills(r?.blocks), ...(Array.isAr
 // The open items (layout 3) the newest block that has a list carries: a work summary with an `open` array of strings
 // whose text is still exactly what the list renders to (the compactor's renderOpenItems; a version without the feature
 // may have rewritten the text, and then the item is no list). [] when no block has one. Never fatal.
-// Past 40 items only the newest 40 are rendered, after one line counting the rest (compactor: MAX_OPEN_ITEMS,
-// openOverflowLine); every item stays in `open`.
-const MAX_OPEN_SHOWN = 40;
+// Past COMPACT_OPEN_SHOWN only the newest are rendered, after one line counting the rest (archive.mjs renderOpenItems);
+// every item stays in `open`.
 // Age-out (design decision): a list may also carry `ages` (per item; missing or malformed: all 0) and
 // `agedOut` (where aged-out items went), rendered as a pointer note after the list (archive.mjs agedOutNote).
-const renderOpen = (list, agedOut = []) => `## Open items\n${list.length
-  ? [...(list.length > MAX_OPEN_SHOWN ? [`- (+${list.length - MAX_OPEN_SHOWN} more open item(s), older, not shown here: kept in this compaction's stored list and carried into the next compaction)`] : []),
-    ...list.slice(-MAX_OPEN_SHOWN).map((t) => `- ${t}`)].join('\n')
-  : '- none'}${agedOut.length ? `\n${agedOutNote(agedOut)}` : ''}`;
 const isOpenList = (x) => x?.kind === 'work-summary' && Array.isArray(x.open) && x.open.every((t) => typeof t === 'string')
-  && agedOutOf(x) !== null && x.text === renderOpen(x.open, agedOutOf(x));
+  && agedOutOf(x) !== null && rendersOpenItems(x.text, x.open, agedOutOf(x));
 export function latestOpenItems(blocks) {
   return latestOpenState(blocks).open;
 }
@@ -1257,7 +1252,7 @@ export function mergeOpenList(old, it, exclude = []) {
   const withAges = Array.isArray(it.ages) && it.ages.length === it.open.length && it.ages.every((a) => Number.isInteger(a) && a >= 0);
   const open = [...add, ...it.open];
   const agedOut = withAges ? [...old.agedOut, ...agedOutOf(it)] : agedOutOf(it);
-  return { item: { kind: it.kind, open, ...(withAges ? { ages: [...addAges, ...it.ages] } : {}), ...(agedOut.length ? { agedOut } : {}), text: renderOpen(open, agedOut) }, added: add.length };
+  return { item: { kind: it.kind, open, ...(withAges ? { ages: [...addAges, ...it.ages] } : {}), ...(agedOut.length ? { agedOut } : {}), text: renderOpenItems(open, agedOut) }, added: add.length };
 }
 // The stack with `old` (the old rule's blocks) grafted in as its oldest blocks: each marked grafted="1", without its
 // skills (the new rule has its own) and without its open-items list, which is merged into the newest list of the stack
