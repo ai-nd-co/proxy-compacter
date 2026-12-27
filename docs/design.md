@@ -371,9 +371,12 @@ and does not count as a failure of the block for its back-off.
 
 **The owner digest runs after the save.** A compaction holds the caller's request, so it uses only digests that are ready
 and makes no digest call itself. Once the rule is saved, the digests its folded blocks still owe are asked for in the
-background and kept in memory; the next compaction puts them in. The saved rule is never changed (its text is the
-caller's cached prefix). Until then those messages stay as they are and are not turned into pointers. A failure or a
-restart costs one more round of the longer text, never a message. Over the hard cap room comes first: the messages
+background and kept in memory and as files in `.owner-digests` inside the archive directory; the next compaction puts
+them in, also after a restart. A file is found by a hash of the whole request (messages, prompt, model), so it can only
+answer that request; one that cannot be read or is not such an answer counts as none. An answer over 2 MiB is kept in memory only. The files are private like the archives (0700 / 0600) and hold the same kind of
+text; nothing deletes them, except an answer that did not shorten its block. The saved rule is never changed (its text is the
+caller's cached prefix). Until then those messages stay as they are and are not turned into pointers. A failure, or a
+restart during the call, costs one more round of the longer text, never a message. Over the hard cap room comes first: the messages
 become pointers at once, and their digest is made from the archive. The background call has a queue of its own
 (`withSummariserSlot`): it starts only when no compaction waits, and with `COMPACT_MAX_PARALLEL` of 2 or more it leaves
 one slot free. A compaction that makes two calls at once can still wait with the second one.
