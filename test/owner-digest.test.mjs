@@ -1369,7 +1369,8 @@ test('answers on disk: an answer of one list of fallback models is not used for 
 
 test('after the save: a run that ends after a reset does not end the newer run of the same conversation', () => digestEnv(async () => {
   const dir = tmp(), gates = [];
-  const sent = stubGlm(async () => { await new Promise((r) => { gates.push(r); }); return { text: SUMMARY }; });
+  let open = false; // every answer at once: a failed check must not leave a call waiting
+  const sent = stubGlm(async () => { if (!open) await new Promise((r) => { gates.push(r); }); return { text: SUMMARY }; });
   globalThis.fetch = sent.fetch;
   const run = (n) => ownerDigestLaterWithEnv({ blocks: four(dir, block(dir, 0, [ch(relay(n, say(n))), ch(relay(n + 1, say(n + 1)))])), log: () => {}, archiveDir: dir, key: 'k' });
   const older = run(1);
@@ -1379,8 +1380,10 @@ test('after the save: a run that ends after a reset does not end the newer run o
   gates[0]();
   await older;
   await until(() => gates.length === 2, 'the newer run asks');
-  assert.equal(await run(5), null, 'the newer one still runs');
+  const third = run(5);
+  open = true;
   gates[1]();
   await newer;
+  assert.equal(await third, null, 'the newer one was still running');
   assert.equal(sent.sent.length, 2);
 }));
