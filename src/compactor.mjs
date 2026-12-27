@@ -18,7 +18,7 @@ import { readArchiveFile } from './safefs.mjs';
 import { recordPair } from './pairs.mjs';
 import { spareOrderFromEnv } from './spare.mjs';
 import { cliBackendFromEnv, fitChunkTokens, parseBackendSpec, backendError, PROMPT_RESERVE_TOKENS, OUTPUT_RESERVE_TOKENS } from './backends.mjs';
-import { AGED_HEADING, agedOutNote, agedOutOf } from './archive.mjs';
+import { AGED_HEADING, OPEN_HEADING, agedOutOf, openOverflowLine, openShownFromEnv, renderOpenItems, rendersOpenItems } from './archive.mjs';
 
 const ANTHROPIC_VERSION = '2023-06-01';
 
@@ -2210,7 +2210,7 @@ async function fetchGlm(glm, body, ms, { log = () => {}, tag = 'GLM', prefer = n
 // The notes' size is limited on the TEXT GLM returns, never on its output (thinking is unlimited). Notes that pass the
 // budget the prompt stated by more than NOTES_OVER are kept as written and logged with a WARNING: no further GLM call
 // is made on GLM's own output, and nothing is truncated. The open-items and files sections are not counted (open items
-// have their own cap, MAX_OPEN_ITEMS).
+// have their own cap, COMPACT_OPEN_SHOWN).
 const NOTES_OVER = 1.25;
 // the open-items or files heading that ends a note's prose
 const SPECIAL_AT = (l) => OPEN_AT.test(l.trim()) || /^##\s*files to re-read\s*:?\s*$/i.test(l.trim());
@@ -3264,9 +3264,7 @@ export function takeFilePicks(note) {
 // still owed, hedges turned into facts. The notes now end with a required section listing what is still open; the
 // proxy takes it out of the notes, keeps it as a structured list on the block, and carries it into the next
 // compaction, where GLM is shown the list and names the items the new part closed. The rest are kept word for word.
-export const OPEN_HEADING = '## Open items';
-// a list GLM never closes would grow without end: past this many, the oldest go (they stay in the notes and archive)
-export const MAX_OPEN_ITEMS = 40;
+export { OPEN_HEADING, openOverflowLine, renderOpenItems };
 const openInstruction = (prev, beforeFiles) => `
 ${beforeFiles ? `Before the files section, write` : 'End the notes with'} a section "${OPEN_HEADING}": everything still open at the END of this excerpt, one "- " bullet each. Open means: a promise this agent made to someone (to tell, report, check or send something), a question put to a named person and not yet answered, a decision the owner or someone else still has to take, or a precondition that must be met before a step (a merge gate, an approval, a check before deploy or release). Write each bullet in one of these four forms, the kind first, then who owes what to whom, then the last known state and when it was seen (a time only if the excerpt gives one), with the identifiers it needs (ticket, PR, the message's own id):
 ${OPEN_FORMS}
@@ -3505,14 +3503,10 @@ export function directiveRule(t) {
   for (const [n, x] of t.replaced) replaced.set(n, x);
   return { closed, replaced };
 }
-// At most MAX_OPEN_ITEMS are rendered, the newest; the older ones stay in the block's list (`open`), are shown to GLM at
+// At most COMPACT_OPEN_SHOWN (default 40) are rendered, the newest; the older ones stay in the block's list (`open`), are shown to GLM at
 // the next compaction and carried until closed, and one line says how many are not shown (efficiency audit, finding 3:
-// the list used to be cut to its newest 40, the rest lost). The proxy's latestOpenItems renders the same way.
-export const openOverflowLine = (k) => `- (+${k} more open item(s), older, not shown here: kept in this compaction's stored list and carried into the next compaction)`;
+// the list used to be cut to its newest 40, the rest lost): renderOpenItems, shared with the proxy (archive.mjs).
 // `agedOut` (the items that aged out, by archive file): a pointer note after the list; none, and the text is as before.
-export const renderOpenItems = (list, agedOut = []) => `${OPEN_HEADING}\n${list.length
-  ? [...(list.length > MAX_OPEN_ITEMS ? [openOverflowLine(list.length - MAX_OPEN_ITEMS)] : []), ...list.slice(-MAX_OPEN_ITEMS).map((t) => `- ${t}`)].join('\n')
-  : '- none'}${agedOut.length ? `\n${agedOutNote(agedOut)}` : ''}`;
 // Near-identical open items (efficiency audit, finding 3): the same kind, the same parties and the same obligation (the
 // text before "As of"); the state may differ, which is the item restated later. The obligation is compared as written:
 // only runs of spaces and its closing punctuation are set aside. Every other difference keeps both items, since one
@@ -3543,7 +3537,7 @@ export const sameOpenItem = (a, b) => !!a && !!b && a.kind === b.kind && a.parti
 // Age-out (design decision): a list may also carry `ages` (per item, the compactions since it was added or
 // last updated; missing or malformed: every item 0) and `agedOut` (where aged-out items went, rendered as a note).
 export const isOpenItem = (it) => !!it && it.kind === 'work-summary' && Array.isArray(it.open)
-  && it.open.every((t) => typeof t === 'string') && agedOutOf(it) !== null && it.text === renderOpenItems(it.open, agedOutOf(it));
+  && it.open.every((t) => typeof t === 'string') && agedOutOf(it) !== null && rendersOpenItems(it.text, it.open, agedOutOf(it));
 const validAges = (ages, n) => Array.isArray(ages) && ages.length === n && ages.every((a) => Number.isInteger(a) && a >= 0);
 export const openAges = (it) => (validAges(it.ages, it.open.length) ? it.ages : it.open.map(() => 0));
 const openList = (it) => it.open.filter((t) => t.trim());
@@ -3913,9 +3907,9 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
       }
     }
     const agedOut = aged.length ? [...prevAgedOut, { path: openItems.archivePath, count: aged.length, after: maxAge }] : prevAgedOut;
-    // Nothing is dropped: every item stays in the block's list; past MAX_OPEN_ITEMS only the rendering is cut.
-    const overflow = Math.max(0, list.length - MAX_OPEN_ITEMS);
-    if (overflow) say(`WARNING open items: ${list.length} open, over ${MAX_OPEN_ITEMS}; the newest ${MAX_OPEN_ITEMS} are shown, the ${overflow} older one(s) stay in the stored list and are carried`);
+    // Nothing is dropped: every item stays in the block's list; past COMPACT_OPEN_SHOWN only the rendering is cut.
+    const shown = openShownFromEnv(), overflow = Math.max(0, list.length - shown);
+    if (overflow) say(`WARNING open items: ${list.length} open, over ${shown}; the newest ${shown} are shown, the ${overflow} older one(s) stay in the stored list and are carried`);
     open = { list, carried: prevOpen.length - closed.size, closed: closed.size, added: added.length, unique, merged, overflow, updated: replaced.size, missing: toCall.length > 0 && !openSeen,
       ...(maxAge > 0 ? { agedOut: aged.length } : {}) };
     openAgeOut = { maxAge, ages, agedOut, aged, full, prevAgedOut };
@@ -4048,7 +4042,7 @@ async function compactRun({ messages, keepHead, cut, fraction, glm, chunkTokens 
     const carriedAt = Array.isArray(openItems) ? openItems.map((t, i) => i).filter((i) => typeof openItems[i] === 'string' && openItems[i].trim()) : [];
     const agesIn = Array.isArray(openItems) && validAges(openAges, openItems.length) ? openAges : null;
     const open = Array.isArray(openItems) ? {
-      // every carried item, past MAX_OPEN_ITEMS too: GLM sees them all, so any of them can be closed or updated
+      // every carried item, past COMPACT_OPEN_SHOWN too: GLM sees them all, so any of them can be closed or updated
       prev: carriedAt.map((i) => openItems[i]),
       prevAges: carriedAt.map((i) => (agesIn ? agesIn[i] : 0)),
       agedOut: agedOutOf({ agedOut: openAgedOut ?? undefined }) || [],
