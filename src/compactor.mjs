@@ -4966,14 +4966,15 @@ function rememberAnswer(key, answer) {
   digestAnswers.set(key, answer);
   if (digestAnswers.size > DIGEST_KEEP) digestAnswers.delete(digestAnswers.keys().next().value);
 }
-// The same answers as files, `<dir>/<key>.json`, so a restart between two compactions does not throw away a finished
+// The same answers as files, `<dir>/<key>.digest`, so a restart between two compactions does not throw away a finished
 // call (one took 28 minutes, 2026-12-27). `dir` is DIGEST_DIR inside the archive directory: the same private place and the
 // same kind of text as the archives, and like them never deleted here, except an answer that turned out not to shorten
 // its block. The key covers the whole request, so an answer can only ever be found for the same messages, prompt and
 // model. A file that is missing, cut short or not an answer to this key counts as none: the call is made again.
 export const DIGEST_DIR = '.owner-digests';
 const DIGEST_FILE_MAX = 2 * 1024 * 1024;
-const answerFile = (dir, key) => path.join(dir, `${key}.json`);
+// (not .json: the rule store reads every .json file in the directories beside its own, and the two may share a root)
+const answerFile = (dir, key) => path.join(dir, `${key}.digest`);
 // What is at `p` itself, never what a link there leads to (on Windows, where ensurePrivate checks nothing, a directory
 // junction is a link too).
 const isOwn = (p, what) => { try { const st = fs.lstatSync(p); return !st.isSymbolicLink() && st[what](); } catch { return false; } };
