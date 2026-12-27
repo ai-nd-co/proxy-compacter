@@ -103,3 +103,26 @@ export function agedOutNote(entries) {
     ...(older ? [`Older ones are in ${older} more archive file(s) of this conversation: grep -l "${AGED_HEADING}" ${dirs.map((d) => `${shq(d)}/*.md`).join(' ')} lists them.`] : []),
     `${ask} those files for the name.`].join('\n');
 }
+
+// --- the open-items list as text (compactor.mjs writes it, trigger.mjs reads it back) ------------------------------
+export const OPEN_HEADING = '## Open items';
+// How many open items the agent sees: the newest ones; the older ones stay in the stored list, are shown to the summariser
+// and carried, and one line counts them. COMPACT_OPEN_SHOWN: a whole number from 1 to 1000; unset or anything else is 40.
+// A higher COMPACT_OPEN_MAX_AGE needs a higher number here too: the items it keeps are the oldest, so on a list already
+// past the limit they would be kept out of the agent's sight (measured on 176 live compactions: 95 % of them).
+export const OPEN_SHOWN_DEFAULT = 40;
+export function openShownFromEnv(v = process.env.COMPACT_OPEN_SHOWN) {
+  const t = String(v ?? '').trim();
+  return /^\d{1,4}$/.test(t) && Number(t) >= 1 && Number(t) <= 1000 ? Number(t) : OPEN_SHOWN_DEFAULT;
+}
+export const openOverflowLine = (k) => `- (+${k} more open item(s), older, not shown here: kept in this compaction's stored list and carried into the next compaction)`;
+export const renderOpenItems = (list, agedOut = [], shown = openShownFromEnv()) => `${OPEN_HEADING}\n${list.length
+  ? [...(list.length > shown ? [openOverflowLine(list.length - shown)] : []), ...list.slice(-shown).map((t) => `- ${t}`)].join('\n')
+  : '- none'}${agedOut.length ? `\n${agedOutNote(agedOut)}` : ''}`;
+// Whether `text` is what this list renders to, with any number shown: the setting may have changed since it was stored.
+export function rendersOpenItems(text, list, agedOut = []) {
+  if (typeof text !== 'string') return false;
+  if (text === renderOpenItems(list, agedOut, Infinity)) return true;
+  const k = Number(/^## Open items\n- \(\+(\d+) more open item\(s\), older, not shown here/.exec(text)?.[1] ?? 0);
+  return k >= 1 && k < list.length && text === renderOpenItems(list, agedOut, list.length - k);
+}
