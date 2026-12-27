@@ -14,7 +14,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { redact } from './redact.mjs';
-import { readArchiveFile } from './safefs.mjs';
+import { ensurePrivate, readArchiveFile, writeFileAtomicAsync } from './safefs.mjs';
 import { recordPair } from './pairs.mjs';
 import { spareOrderFromEnv } from './spare.mjs';
 import { cliBackendFromEnv, fitChunkTokens, parseBackendSpec, backendError, PROMPT_RESERVE_TOKENS, OUTPUT_RESERVE_TOKENS } from './backends.mjs';
@@ -3686,7 +3686,9 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
   let toCall = chunks.filter((c) => c.material.length > smallRunChars);
   // a chunk is cut only before an assistant message: one tool round (or a run of messages without an assistant turn)
   // larger than the window stays one chunk; its strings are already cut to LIMITS, so this needs ~100 parallel calls
-  const over = Number.isFinite(chunkTokens) ? chunks.filter((c) => estTokensFromChars(c.material.length) > chunkTokens) : [];
+  // (measured as planNative packed it too: the joined text alone also counts the blank lines between its items, so a part
+  // filled up to the limit would always read as slightly over it)
+  const over = Number.isFinite(chunkTokens) ? chunks.filter((c) => c.tokens > chunkTokens && estTokensFromChars(c.material.length) > chunkTokens) : [];
   if (over.length) say(`ALARM ${over.length} chunk(s) over the summariser's window of ~${chunkTokens} tokens of material (one message run that cannot be split): ${over.map((c) => `${c.from}..${c.to} ~${estTokensFromChars(c.material.length)}`).join(', ')}`);
   say(`span ${head}..${end} (${end - head} messages, layout 2): ${count('user')} user + ${count('notification')} notification preserved, ${
     materialChars} chars of material (~${estTokensFromChars(materialChars)} tok) in ${chunks.length} chunks, ${toCall.length} GLM calls`);
@@ -4546,10 +4548,11 @@ export { readArchiveFile };
 // The reader the env entry points use: inside `archiveDir` when the caller names it (the proxy always does: null when
 // it keeps no archive), otherwise inside the directory the environment configures (COMPACT_ARCHIVE_DIR, or `archive`
 // beside STORE_DIR), otherwise unchecked.
+const archiveRoot = (archiveDir) => (archiveDir !== undefined ? archiveDir
+  : process.env.COMPACT_ARCHIVE_DIR ? path.resolve(process.env.COMPACT_ARCHIVE_DIR)
+    : process.env.STORE_DIR ? path.join(path.dirname(path.resolve(process.env.STORE_DIR)), 'archive') : undefined);
 const archiveReader = (archiveDir) => {
-  const root = archiveDir !== undefined ? archiveDir
-    : process.env.COMPACT_ARCHIVE_DIR ? path.resolve(process.env.COMPACT_ARCHIVE_DIR)
-      : process.env.STORE_DIR ? path.join(path.dirname(path.resolve(process.env.STORE_DIR)), 'archive') : undefined;
+  const root = archiveRoot(archiveDir);
   return (p) => readArchiveFile(p, root);
 };
 const isPointed = (b) => typeof b.header === 'string' && (b.header.startsWith(HEADER3F_LEAD_POINTERS) || b.header.startsWith(HEADER3F_LEAD_POINTERS_MERGED));
@@ -4910,11 +4913,12 @@ const digestKey = (glm, prompt) => {
   const body = digestBody(glm, prompt);
   return crypto.createHash('sha256').update(JSON.stringify([glm.model, glm.fallbackModel ?? null, body.max_tokens, body.system, prompt.text])).digest('hex');
 };
-async function ownerDigestCall(glm, prompt, ms, log, tag, left = () => Infinity) {
+async function ownerDigestCall(glm, prompt, ms, log, tag, left = () => Infinity, answersDir = null) {
   const body = digestBody(glm, prompt);
   const key = digestKey(glm, prompt);
-  const kept = digestAnswers.get(key);
-  if (kept) { log(`${tag}: the answer accepted for this exact request at an earlier compaction is reused (no call)`); return { ...kept, reused: true, keep: () => {}, forget: () => digestAnswers.delete(key) }; }
+  const forget = () => forgetAnswer(key, answersDir);
+  const kept = keptAnswer(key, answersDir);
+  if (kept) { log(`${tag}: the answer accepted for this exact request at an earlier compaction is reused (no call)${kept.disk ? ', read from disk' : ''}`); return { ...kept, reused: true, keep: async () => {}, forget }; }
   const rec = { n: 1, t0: Date.now(), maxTokens: body.max_tokens, budget: prompt.target };
   const fail = (reason) => { if (!rec.reason) rec.reason = reason; return Object.assign(new Error(reason), { reason }); };
   let res;
@@ -4945,10 +4949,12 @@ async function ownerDigestCall(glm, prompt, ms, log, tag, left = () => Infinity)
   glmOutputWarning(log, tag, rec, glmOutputWarnTokens(glm.outputWarnTokens), prompt.inputChars);
   if (err) throw err;
   // kept by the caller only once it is used (Codex r6 #3)
-  return { text, usage: rec.usage, model: res.model, ms: rec.ms, keep: () => {
-    digestAnswers.set(key, { text, usage: rec.usage, model: res.model, ms: rec.ms });
-    if (digestAnswers.size > DIGEST_KEEP) digestAnswers.delete(digestAnswers.keys().next().value);
-  }, forget: () => digestAnswers.delete(key) };
+  return { text, usage: rec.usage, model: res.model, ms: rec.ms, forget, keep: async () => {
+    const answer = { text, usage: rec.usage, model: res.model, ms: rec.ms };
+    rememberAnswer(key, answer);
+    if (!answersDir) return;
+    try { await saveAnswer(key, answer, answersDir); } catch (e) { log(`${tag}: answer kept in memory only, a restart loses it (${e?.code || e?.name || 'error'})`); }
+  } };
 }
 
 // Failed tries per block (by archive path), in memory: the first failure is tried again at the next compaction; from the
@@ -4961,6 +4967,39 @@ export const digestBackoffMs = (n) => Math.min(48, 6 * 2 ** Math.max(0, n - 2)) 
 // paying for it again (Codex r5 #3). Only a finished answer is kept; it still has to shorten the block it goes into.
 const digestAnswers = new Map();
 const DIGEST_KEEP = 64;
+function rememberAnswer(key, answer) {
+  digestAnswers.set(key, answer);
+  if (digestAnswers.size > DIGEST_KEEP) digestAnswers.delete(digestAnswers.keys().next().value);
+}
+// The same answers as files, `<dir>/<key>.json`, so a restart between two compactions does not throw away a finished
+// call (one took 28 minutes, 2026-12-27). `dir` is DIGEST_DIR inside the archive directory: the same private place and the
+// same kind of text as the archives, and like them never deleted here, except an answer that turned out not to shorten
+// its block. The key covers the whole request, so an answer can only ever be found for the same messages, prompt and
+// model. A file that is missing, cut short or not an answer to this key counts as none: the call is made again.
+export const DIGEST_DIR = '.owner-digests';
+const DIGEST_FILE_MAX = 16 * 1024 * 1024;
+const answerFile = (dir, key) => path.join(dir, `${key}.json`);
+async function saveAnswer(key, answer, dir) {
+  await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+  ensurePrivate(dir, { dir: true });
+  await writeFileAtomicAsync(answerFile(dir, key), JSON.stringify({ v: 1, key, ...answer }));
+}
+function keptAnswer(key, dir) {
+  const known = digestAnswers.get(key);
+  if (known || !dir) return known ?? null;
+  const raw = readArchiveFile(answerFile(dir, key), dir, { max: DIGEST_FILE_MAX });
+  if (raw === null) return null;
+  let a;
+  try { a = JSON.parse(raw); } catch { return null; }
+  if (a?.v !== 1 || a.key !== key || typeof a.text !== 'string' || !a.text.trim() || typeof a.model !== 'string') return null;
+  const answer = { text: a.text, usage: a.usage && typeof a.usage === 'object' ? a.usage : {}, model: a.model, ms: Number.isFinite(a.ms) ? a.ms : 0, disk: true };
+  rememberAnswer(key, answer);
+  return answer;
+}
+function forgetAnswer(key, dir) {
+  digestAnswers.delete(key);
+  if (dir) try { fs.rmSync(answerFile(dir, key), { force: true }); } catch { /* found again: it would be refused again */ }
+}
 // A block whose summary (from the primary model) came out no shorter than the block is marked on the block itself,
 // `digestSkip: { hash, chars, before, after }` (a field of the block, not an attribute: nothing renders it, so the
 // replayed text does not change), and skipped while the hash of its summary request (model, system and prompt: every owner
@@ -4997,7 +5036,7 @@ function digestBlock(b, lead, owner, msgs, text) {
 // `cachedOnly` (a compaction, while its caller waits): only answers already kept are used, no call is made; `pending`
 // names the archives of the blocks still due, which ownerDigestLaterWithEnv summarizes once the rule is saved.
 export async function ownerDigest({ blocks, keepNewest = 3, ownerMatch = null, readFile = readArchiveFile, glm, maxBlocks = OWNER_DIGEST_MAX_BLOCKS,
-  glmTimeoutMs = 300000, deadlineAt = null, attempted = null, expect = OWNER_DIGEST_EXPECT, cachedOnly = false, log } = {}) {
+  glmTimeoutMs = 300000, deadlineAt = null, attempted = null, expect = OWNER_DIGEST_EXPECT, cachedOnly = false, answersDir = null, log } = {}) {
   const say = typeof log === 'function' ? log : () => {};
   validateBlocks(blocks);
   if (!Number.isInteger(keepNewest) || keepNewest < 0) throw new Error(`ownerDigest: keepNewest must be a whole number >= 0, got ${keepNewest}`);
@@ -5084,7 +5123,7 @@ export async function ownerDigest({ blocks, keepNewest = 3, ownerMatch = null, r
   for (const { i, mark } of remarked) cur[i] = { ...blocks[i], digestSkip: mark };
   if (waiting.length) say(`owner digest: ${waiting.length} block(s) failed twice or more in a row and wait before the next try (block ${waiting.join(', ')})`);
   if (small.length) say(`owner digest: ${small.length} folded block(s) too small for a summary to save room (block ${small.join(', ')}); left as they are`);
-  const due = cachedOnly ? chosen.filter((c) => !digestAnswers.has(digestKey(glm, c.prompt))) : [];
+  const due = cachedOnly ? chosen.filter((c) => !keptAnswer(digestKey(glm, c.prompt), answersDir)) : [];
   const owed = cachedOnly ? { pending: due.map((c) => c.b.attrs.archive) } : {};
   if (due.length) {
     say(`owner digest: ${due.length} folded block(s) are summarized after the save, for the next compaction; until then their messages stay as they are (block ${due.map((c) => c.i).join(', ')})`);
@@ -5104,7 +5143,7 @@ export async function ownerDigest({ blocks, keepNewest = 3, ownerMatch = null, r
     const tag = `owner digest: block ${c.i}`;
     const { msgs, prompt } = c;
     try {
-      const r = await ownerDigestCall(glm, prompt, Math.max(1, Math.min(glmTimeoutMs, left())), say, tag, left);
+      const r = await ownerDigestCall(glm, prompt, Math.max(1, Math.min(glmTimeoutMs, left())), say, tag, left, answersDir);
       const next = digestBlock(c.b, c.lead, c.owner, msgs, defuseTags(r.text));
       const item = next.items.find((it) => it.kind === 'owner-digest');
       validateBlocks([next]);
@@ -5130,7 +5169,7 @@ export async function ownerDigest({ blocks, keepNewest = 3, ownerMatch = null, r
         return { i: c.i, block: { ...c.b, digestSkip: mark }, marked: true };
       }
       digestFailures.delete(c.b.attrs.archive);
-      r.keep();
+      await r.keep();
       return { i: c.i, block: next, messages: msgs.length };
     } catch (e) {
       // GLM out of usage (no call made) is not this block's failure: no back-off that would outlast the window
@@ -5190,7 +5229,8 @@ export async function ownerDigestWithEnv({ blocks, log, state = null, archiveDir
   const glm = glmFromEnv({ attempts: 1, alarm: false });
   if (!glm.apiKey) { if (typeof log === 'function') log('owner digest: GLM_API_KEY not set; not summarizing'); return { blocks, stats: null }; }
   if (state?.background) glm.background = true;
-  const out = await ownerDigest({ blocks, log, glm, maxBlocks: left, readFile: archiveReader(archiveDir), keepNewest: foldKeepNewestFromEnv(), ownerMatch: process.env.COMPACT_OWNER_MATCH || null,
+  const root = archiveRoot(archiveDir);
+  const out = await ownerDigest({ blocks, log, glm, maxBlocks: left, answersDir: root ? path.join(root, DIGEST_DIR) : null, readFile: archiveReader(archiveDir), keepNewest: foldKeepNewestFromEnv(), ownerMatch: process.env.COMPACT_OWNER_MATCH || null,
     glmTimeoutMs: Number(process.env.COMPACT_GLM_TIMEOUT_MS || 300000), expect: digestExpectFromEnv(), cachedOnly: state?.digestLater === true, deadlineAt: state?.deadlineAt ?? null, attempted: state ? (state.digestTried ??= new Set()) : null });
   if (state) state.digestLeft = left - (out.stats?.calls ?? 0);
   return out;
@@ -5213,9 +5253,9 @@ export async function ownerMessagesWithEnv({ blocks, log, state = null, archiveD
 }
 
 // After a rule is saved: the digests its blocks still owe, asked for now so the next compaction finds them ready
-// (ownerDigest cachedOnly). The answers are only kept in memory: the saved rule, whose text the caller has cached, is
-// never changed, and a restart only means the messages stay as they are for one more compaction. One run per
-// conversation at a time.
+// (ownerDigest cachedOnly). The answers are kept in memory and as files (DIGEST_DIR): the saved rule, whose text the
+// caller has cached, is never changed. A restart loses only a call that has not finished; its messages stay as they are
+// for one more compaction. One run per conversation at a time.
 const digestRuns = new Set();
 export async function ownerDigestLaterWithEnv({ blocks, log, archiveDir, key = '' } = {}) {
   if (process.env.COMPACT_OWNER_DIGEST !== '1' || digestRuns.has(key)) return null;

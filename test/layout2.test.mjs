@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { compact, classify, planNative, nativeExcerpt, frameExcerpt, renderStack, validateBlocks, recompactOldest,
   NATIVE_CHUNK_TOKENS } from '../src/compactor.mjs';
+import { PROMPT_RESERVE_TOKENS, OUTPUT_RESERVE_TOKENS } from '../src/backends.mjs';
 
 const msg = (role, content) => ({ role, content });
 const CHANNEL = '<channel source="watch" watch="hub" ts="2026-10-06T20:00:00Z">\n[hub] coordinator → me: check the path /srv/queue-box\n</channel>';
@@ -255,4 +256,28 @@ test('nativeExcerpt: raw input strings stay in the corpus when the call becomes 
     msg('user', [{ type: 'tool_result', tool_use_id: 't', content: 'ok' }])], 0, 2, new Map());
   assert.ok(capped.messages[0].content[0].input.truncated_input);
   assert.match(capped.corpus, /^Marker-0 z/m);
+});
+
+test('layout 3: a part filled up to the window raises no size alarm; one message run larger than it still does', async () => {
+  const ms = [msg('user', 'opening request: keep the hub running'), msg('assistant', [{ type: 'text', text: 'on it' }])];
+  for (let i = 0; i < 40; i++) ms.push(...round(`toolu_${i}`, `${i} ${'y'.repeat(700 + i)}`));
+  const est = (n) => Math.ceil(n / 3.5);
+  const itemsOf = (m) => classify(m, 2, m.length, { skillLoads: true, deliveriesApart: true });
+  const plannedOf = (m) => itemsOf(m).reduce((n, it) => n + est(it.text.length), 0);
+  const items = itemsOf(ms);
+  assert.ok(items.every((it) => it.kind === 'other'));
+  // as planNative counts the part, and as the joined text of the prompt reads: the blank lines make the second larger
+  const planned = plannedOf(ms), joined = est(items.map((it) => it.text).join('\n\n').length);
+  assert.ok(joined > planned, `${joined} > ${planned}`);
+  const run = async (ms, tokens) => {
+    const { glm, calls } = nativeGlm(() => `Task: keep the hub running.\n${'- looked at a directory and wrote down what is in it\n'.repeat(200)}`);
+    const logs = [];
+    await compact({ messages: ms, keepHead: 2, cut: ms.length, glm: { ...glm, contextTokens: Math.ceil(tokens / 0.85) + PROMPT_RESERVE_TOKENS + OUTPUT_RESERVE_TOKENS, maxTokensCap: OUTPUT_RESERVE_TOKENS }, layout: 3, archive: { path: '/x/000002-000082.md', turns: 'T2-T81' }, log: (x) => logs.push(x) });
+    assert.ok(logs.some((l) => l.includes(`holds about ${tokens} tokens`)), logs.join('\n'));
+    return { calls: calls.length, alarms: logs.filter((l) => /over the summariser's window/.test(l)).length };
+  };
+  assert.deepEqual(await run(ms, planned), { calls: 1, alarms: 0 });
+  // one round alone, a hundred tokens larger than the window: it goes in one call, and that is said
+  const lone = [...ms.slice(0, 2), msg('assistant', Array.from({ length: 10 }, (_, i) => ({ type: 'text', text: `${i} ${'z'.repeat(2500)}` })))];
+  assert.deepEqual(await run(lone, plannedOf(lone) - 100), { calls: 1, alarms: 1 });
 });
