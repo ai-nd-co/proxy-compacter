@@ -1241,7 +1241,7 @@ test('after the save: the trigger asks for room only over the hard cap', async (
 });
 
 // Answers on disk: a restart between two compactions does not pay for a finished summary again.
-const answersIn = (dir) => { try { return fs.readdirSync(dir).filter((n) => n.endsWith('.json')).map((n) => path.join(dir, n)); } catch { return []; } };
+const answersIn = (dir) => { try { return fs.readdirSync(dir).filter((n) => n.endsWith('.digest')).map((n) => path.join(dir, n)); } catch { return []; } };
 const oneBlock = (dir) => four(dir, block(dir, 0, [ch(relay(1, say(1))), ch(relay(2, say(2)))]));
 
 test('answers on disk: a finished summary survives a restart, the next compaction uses it without a call', () => digestEnv(async () => {
@@ -1294,11 +1294,11 @@ test('answers on disk: a file cut short, for another key, linked away, or withou
     fs.symlinkSync(away, file);
     await run();
     assert.equal(glm.sent.length, 2 + bad.length, 'a link out of the directory is not read');
-    fs.renameSync(file, path.join(answersDir, 'other.json'));
-    fs.symlinkSync('other.json', file);
+    fs.renameSync(file, path.join(answersDir, 'other.digest'));
+    fs.symlinkSync('other.digest', file);
     await run();
     assert.equal(glm.sent.length, 3 + bad.length, 'nor a link inside it');
-    fs.rmSync(path.join(answersDir, 'other.json'));
+    fs.rmSync(path.join(answersDir, 'other.digest'));
   }
   // cachedOnly (a compaction with its caller waiting): no call without an answer, none needed with one
   const before = glm.sent.length;
@@ -1406,3 +1406,13 @@ test('after the save: a run that ends after a reset does not end the newer run o
   assert.equal(await third, null, 'the newer one was still running');
   assert.equal(sent.sent.length, 2);
 }));
+
+test('answers on disk: a rule store that shares the directory leaves the answers alone', async () => {
+  const dir = tmp(), logs = [], glm = stubGlm(), answersDir = path.join(dir, DIGEST_DIR);
+  await ownerDigest({ blocks: oneBlock(dir), ownerMatch: OWNER, glm, answersDir });
+  const before = fs.readdirSync(answersDir);
+  assert.equal(before.length, 1);
+  new RuleStore(dir, (m) => logs.push(m)).matchAny([{ role: 'user', content: 'a question' }, { role: 'assistant', content: 'an answer' }], 'abc-1');
+  assert.deepEqual(fs.readdirSync(answersDir), before, logs.join('\n'));
+  assert.deepEqual(logs.filter((l) => /corrupt/.test(l)), []);
+});
