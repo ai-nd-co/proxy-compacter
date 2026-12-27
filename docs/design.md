@@ -555,7 +555,8 @@ its text at the block's end (a rollback renders it the same, as one more work su
   already past the limit the agent would not see them (in 176 live compactions 95 % of the items that aged out at 3
   would have been carried to 6 unseen). A list is read back whatever number it was rendered with. A proxy from before
   this setting reads only the default rendering, so before rolling back to one set `COMPACT_OPEN_SHOWN=40` and let each
-  conversation compact once.
+  conversation compact once. As above, that rewrites only the newest rule: an older one (a fork could still match it) stays
+  unreadable as a list to the older proxy, so prefer turning the setting back to 40 over an older build.
 
 Three invariants hold whatever GLM answers (each has a property-style test in `test/open-items.test.mjs` sweeping the
 reply shapes the audit used: short, below-minimum, list-only, rewrites, typos, unproven acts, HTTP 400 on retry):
