@@ -3690,10 +3690,10 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
   let toCall = chunks.filter((c) => c.material.length > smallRunChars);
   // a chunk is cut only before an assistant message: one tool round (or a run of messages without an assistant turn)
   // larger than the window stays one chunk; its strings are already cut to LIMITS, so this needs ~100 parallel calls
-  // (measured as planNative packed it too: the joined text alone also counts the blank lines between its items, so a part
-  // filled up to the limit would always read as slightly over it)
-  const over = Number.isFinite(chunkTokens) ? chunks.filter((c) => c.tokens > chunkTokens && estTokensFromChars(c.material.length) > chunkTokens) : [];
-  if (over.length) say(`ALARM ${over.length} chunk(s) over the summariser's window of ~${chunkTokens} tokens of material (one message run that cannot be split): ${over.map((c) => `${c.from}..${c.to} ~${estTokensFromChars(c.material.length)}`).join(', ')}`);
+  // (measured as planNative packed it: the joined text also counts the blank lines between its items, so a part filled up
+  // to the limit would always read as slightly over it)
+  const over = Number.isFinite(chunkTokens) ? chunks.filter((c) => c.tokens > chunkTokens) : [];
+  if (over.length) say(`ALARM ${over.length} chunk(s) over the summariser's window of ~${chunkTokens} tokens of material (one message run that cannot be split): ${over.map((c) => `${c.from}..${c.to} ~${c.tokens}`).join(', ')}`);
   say(`span ${head}..${end} (${end - head} messages, layout 2): ${count('user')} user + ${count('notification')} notification preserved, ${
     materialChars} chars of material (~${estTokensFromChars(materialChars)} tok) in ${chunks.length} chunks, ${toCall.length} GLM calls`);
 
@@ -5160,11 +5160,11 @@ const digestKey = (glm, prompt) => {
   const body = digestBody(glm, prompt);
   return crypto.createHash('sha256').update(JSON.stringify([glm.model, glm.fallbackModel ?? null, body.max_tokens, body.system, prompt.text])).digest('hex');
 };
-async function ownerDigestCall(glm, prompt, ms, log, tag, left = () => Infinity, answersDir = null) {
+async function ownerDigestCall(glm, prompt, ms, log, tag, left = () => Infinity, answersDir = null, ready = null) {
   const body = digestBody(glm, prompt);
   const key = digestKey(glm, prompt);
   const forget = () => forgetAnswer(key, answersDir);
-  const kept = keptAnswer(key, answersDir);
+  const kept = ready ?? keptAnswer(key, answersDir);
   if (kept) { log(`${tag}: the answer accepted for this exact request at an earlier compaction is reused (no call)${kept.disk ? ', read from disk' : ''}`); return { ...kept, reused: true, keep: async () => {}, forget }; }
   const rec = { n: 1, t0: Date.now(), maxTokens: body.max_tokens, budget: prompt.target };
   const fail = (reason) => { if (!rec.reason) rec.reason = reason; return Object.assign(new Error(reason), { reason }); };
@@ -5224,28 +5224,31 @@ function rememberAnswer(key, answer) {
 // its block. The key covers the whole request, so an answer can only ever be found for the same messages, prompt and
 // model. A file that is missing, cut short or not an answer to this key counts as none: the call is made again.
 export const DIGEST_DIR = '.owner-digests';
-const DIGEST_FILE_MAX = 16 * 1024 * 1024;
+const DIGEST_FILE_MAX = 2 * 1024 * 1024;
 const answerFile = (dir, key) => path.join(dir, `${key}.json`);
+// this user's own directory and not a link (as for saving): anything else is neither read from nor deleted in
+const answersPrivate = (dir) => { try { return ensurePrivate(dir, { dir: true }) !== 'missing'; } catch { return false; } };
+const answerSum = (a) => crypto.createHash('sha256').update(JSON.stringify([a.text, a.model])).digest('hex');
 async function saveAnswer(key, answer, dir) {
   await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
   ensurePrivate(dir, { dir: true });
-  await writeFileAtomicAsync(answerFile(dir, key), JSON.stringify({ v: 1, key, ...answer }));
+  await writeFileAtomicAsync(answerFile(dir, key), JSON.stringify({ v: 1, key, sum: answerSum(answer), ...answer }));
 }
 function keptAnswer(key, dir) {
   const known = digestAnswers.get(key);
-  if (known || !dir) return known ?? null;
+  if (known || !dir || !answersPrivate(dir)) return known ?? null;
   const raw = readArchiveFile(answerFile(dir, key), dir, { max: DIGEST_FILE_MAX });
   if (raw === null) return null;
   let a;
   try { a = JSON.parse(raw); } catch { return null; }
-  if (a?.v !== 1 || a.key !== key || typeof a.text !== 'string' || !a.text.trim() || typeof a.model !== 'string') return null;
+  if (a?.v !== 1 || a.key !== key || typeof a.text !== 'string' || !a.text.trim() || typeof a.model !== 'string' || a.sum !== answerSum(a)) return null;
   const answer = { text: a.text, usage: a.usage && typeof a.usage === 'object' ? a.usage : {}, model: a.model, ms: Number.isFinite(a.ms) ? a.ms : 0, disk: true };
   rememberAnswer(key, answer);
   return answer;
 }
 function forgetAnswer(key, dir) {
   digestAnswers.delete(key);
-  if (dir) try { fs.rmSync(answerFile(dir, key), { force: true }); } catch { /* found again: it would be refused again */ }
+  if (dir && answersPrivate(dir)) try { fs.rmSync(answerFile(dir, key), { force: true }); } catch { /* found again: it would be refused again */ }
 }
 // A block whose summary (from the primary model) came out no shorter than the block is marked on the block itself,
 // `digestSkip: { hash, chars, before, after }` (a field of the block, not an attribute: nothing renders it, so the
@@ -5257,7 +5260,8 @@ const digestLarger = new Map();
 export const OWNER_DIGEST_EXPECT_MAX = 10;
 // a mark read from a rule: a summary length a block could hold (an empty or absurd one is no mark; Codex r2 #3)
 const validMark = (m) => !!m && typeof m.hash === 'string' && Number.isInteger(m.chars) && m.chars >= 1 && m.chars <= 2_000_000;
-export function resetDigestFailures() { digestFailures.clear(); digestAnswers.clear(); digestLarger.clear(); }
+// (as a restart does: a run still saving its answer is forgotten too, or it would hold back the next one of that key)
+export function resetDigestFailures() { digestFailures.clear(); digestAnswers.clear(); digestLarger.clear(); digestRuns.clear(); }
 // the primary model is part of it: a new model gets its own try (Codex r2 #2)
 const digestHash = (prompt, model) => crypto.createHash('sha256').update(JSON.stringify([model, prompt.system, prompt.text])).digest('hex');
 
@@ -5371,7 +5375,9 @@ export async function ownerDigest({ blocks, keepNewest = 3, ownerMatch = null, r
   for (const { i, mark } of remarked) cur[i] = { ...blocks[i], digestSkip: mark };
   if (waiting.length) say(`owner digest: ${waiting.length} block(s) failed twice or more in a row and wait before the next try (block ${waiting.join(', ')})`);
   if (small.length) say(`owner digest: ${small.length} folded block(s) too small for a summary to save room (block ${small.join(', ')}); left as they are`);
-  const due = cachedOnly ? chosen.filter((c) => !keptAnswer(digestKey(glm, c.prompt), answersDir)) : [];
+  // the answer itself is held from here on, so nothing that happens to the memory in between can turn it into a call
+  if (cachedOnly) for (const c of chosen) c.ready = keptAnswer(digestKey(glm, c.prompt), answersDir);
+  const due = cachedOnly ? chosen.filter((c) => !c.ready) : [];
   const owed = cachedOnly ? { pending: due.map((c) => c.b.attrs.archive) } : {};
   if (due.length) {
     say(`owner digest: ${due.length} folded block(s) are summarized after the save, for the next compaction; until then their messages stay as they are (block ${due.map((c) => c.i).join(', ')})`);
@@ -5391,7 +5397,7 @@ export async function ownerDigest({ blocks, keepNewest = 3, ownerMatch = null, r
     const tag = `owner digest: block ${c.i}`;
     const { msgs, prompt } = c;
     try {
-      const r = await ownerDigestCall(glm, prompt, Math.max(1, Math.min(glmTimeoutMs, left())), say, tag, left, answersDir);
+      const r = await ownerDigestCall(glm, prompt, Math.max(1, Math.min(glmTimeoutMs, left())), say, tag, left, answersDir, c.ready);
       const next = digestBlock(c.b, c.lead, c.owner, msgs, defuseTags(r.text));
       const item = next.items.find((it) => it.kind === 'owner-digest');
       validateBlocks([next]);
