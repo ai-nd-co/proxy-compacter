@@ -8,7 +8,8 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { compact, compactWithEnv, takeOpenItems, takeFilePicks, openItemCues, renderOpenItems, openItem, openItemsOf, isOpenItem,
-  dropSuperseded, foldBlock3, foldOldest, mergeOldest, recompactOldest, renderStack, validateBlocks, MAX_OPEN_ITEMS, OPEN_HEADING, openUnits } from '../src/compactor.mjs';
+  dropSuperseded, foldBlock3, foldOldest, mergeOldest, recompactOldest, renderStack, validateBlocks, OPEN_HEADING, openUnits } from '../src/compactor.mjs';
+import { OPEN_SHOWN_DEFAULT, openShownFromEnv, rendersOpenItems } from '../src/archive.mjs';
 import { RuleStore, Trigger, latestOpenItems } from '../src/trigger.mjs';
 
 const msg = (role, content) => ({ role, content });
@@ -202,7 +203,7 @@ test('carry forward: earlier items are shown labelled; the closed ones go, the r
 });
 
 test('carry forward: past the cap nothing is dropped; the newest are rendered, one line counts the rest, all are carried', async () => {
-  const prev = Array.from({ length: MAX_OPEN_ITEMS }, (_, i) => `owner ${i} owes item ${i}`);
+  const prev = Array.from({ length: OPEN_SHOWN_DEFAULT }, (_, i) => `owner ${i} owes item ${i}`);
   const logs = [];
   const { glm, calls } = glmSeq([OPEN_ANSWER]);
   const r = await compact({ messages: span(), keepHead: 2, cut: span().length, glm, layout: 3, archive: ARCH, openItems: prev, log: (m) => logs.push(m) });
@@ -211,7 +212,7 @@ test('carry forward: past the cap nothing is dropped; the newest are rendered, o
   assert.deepEqual(it.open, [...prev, ...BULLETS]);
   // the rendering: the overflow line, then the newest 40
   const shown = it.text.split('\n').slice(1);
-  assert.equal(shown.length, MAX_OPEN_ITEMS + 1);
+  assert.equal(shown.length, OPEN_SHOWN_DEFAULT + 1);
   assert.match(shown[0], /^- \(\+3 more open item\(s\), older, not shown here: kept in this compaction's stored list and carried into the next compaction\)$/);
   assert.equal(shown[1], '- owner 3 owes item 3');
   assert.deepEqual(shown.slice(-3), BULLETS.map((b) => `- ${b}`));
@@ -988,4 +989,32 @@ test('cost log: an earlier answer kept as the best so far is the call used; the 
   assert.match(lines[1], /GLM call 2 m: \? in \/ \? out .*HTTP 400, .*outcome pending$/);
   assert.deepEqual(outcomeLines(logs), ['part 1/1: GLM call 1 outcome: used', 'part 1/1: GLM call 2 outcome: discarded (HTTP 400)']);
   assert.ok(logs.includes('GLM total: 2 call(s), 100 in (0 cached, 0 cache write) / 10 out; discarded 1 call(s), 0 in / 0 out; usage unknown for 1 call(s)'), logs.join('\n'));
+});
+
+test('COMPACT_OPEN_SHOWN: how many are rendered; a list stored under another number is still read whole', async () => {
+  assert.deepEqual([undefined, '', '0', '-1', '1.5', 'all', '1001', '99999'].map((v) => openShownFromEnv(v ?? '')), Array(8).fill(OPEN_SHOWN_DEFAULT));
+  assert.deepEqual(['1', ' 150 ', '1000'].map(openShownFromEnv), [1, 150, 1000]);
+  const list = Array.from({ length: 90 }, (_, i) => `owner ${i} owes item ${i}`);
+  const aged = [{ path: '/x/000001-000002.md', count: 2, after: 6 }];
+  const saved = process.env.COMPACT_OPEN_SHOWN;
+  try {
+    process.env.COMPACT_OPEN_SHOWN = '60';
+    const { glm } = glmSeq([OPEN_ANSWER]);
+    const r = await compact({ messages: span(), keepHead: 2, cut: span().length, glm, layout: 3, archive: ARCH, openItems: list });
+    assert.equal(openOf(r).text.split('\n').length, 1 + 1 + 60);
+    for (const now of ['150', '40', '1', '60']) {
+      process.env.COMPACT_OPEN_SHOWN = now;
+      assert.deepEqual(latestOpenItems(r.blocks), [...list, ...BULLETS], `read at ${now}`);
+      assert.deepEqual(openItemsOf(r.blocks), [...list, ...BULLETS]);
+    }
+  } finally { if (saved === undefined) delete process.env.COMPACT_OPEN_SHOWN; else process.env.COMPACT_OPEN_SHOWN = saved; }
+  for (const shown of [1, 40, 89, 90, 200]) for (const a of [[], aged]) assert.ok(rendersOpenItems(renderOpenItems(list, a, shown), list, a), `shown ${shown}`);
+  // anything else is no list: a line changed, a count that does not fit, the note missing
+  const text = renderOpenItems(list, aged, 40);
+  for (const bad of [text.replace('item 89', 'item 88'), text.replace('(+50 more', '(+49 more'), text.replace('(+50 more', '(+90 more'), text.replace('(+50 more', '(+0 more'), renderOpenItems(list, [], 40), '', null]) {
+    assert.equal(rendersOpenItems(bad, list, aged), false);
+  }
+  // an item whose own words are the counting line is an item like any other
+  const odd = ['(+1 more open item(s), older, not shown here: as the agent wrote it', 'owner 1 owes item 1'];
+  assert.ok(rendersOpenItems(renderOpenItems(odd), odd));
 });
