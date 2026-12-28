@@ -2317,8 +2317,8 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
   const quotesAt = [];
   const corpusFor = (i) => `${materialOf(parts[i])}\n${prompt.context}${quotes}`;
   let openRetries = 0;
-  // The correction asked for the list alone (one segment, notes the caller can publish): the notes already written are
-  // kept as they are and only their list is replaced, instead of paying for the whole summary a second time.
+  // The correction asked for the list alone (one segment, notes the caller can publish without their old list): the notes
+  // already written are kept as they are and only their list is replaced, instead of paying for the whole summary twice.
   let listOnly = false;
   const callMs = budget.glmTimeoutMs ?? 300000;
   const left = () => (budget.deadlineAt ? budget.deadlineAt - Date.now() : Infinity);
@@ -2504,6 +2504,17 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
           lastErr = new Error(`GLM returned ${segs.length === 1 ? 'an unusable shape' : 'notes for the wrong segments'}`);
           continue;
         }
+        if (listOnly && accepted) {
+          // Only the list was asked for, so only the list is taken, however long the answer is or whatever else it holds.
+          // One in the asked shape counts even when the check still finds that nothing is open: its closures are real.
+          const note = standAlone(sections[0], corpusFor(pack.segments[0]));
+          const why = budget.openCheck(note), list = takeOpenItems(note, budget.prevCount ?? Infinity);
+          if (list.items && !list.malformed) save(0, note, a);
+          if (why) log(`${tag}: ${why.log}${glm.logSamples !== false ? why.detail || '' : ''}; WARNING open items still incomplete after the correction; keeping the notes`);
+          const out = withBestOpen(accepted);
+          if (out.spliceAt.includes(a)) log(`${tag}: the corrected open-items list joins the earlier notes`);
+          return ret(out);
+        }
         const starved = pack.segments
           .map((i, k) => ({ seg: parts[i].seg, got: sections[k].length, need: minNoteChars(materialOf(parts[i]).length) }))
           .filter((x) => x.got < x.need);
@@ -2521,10 +2532,6 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
             joinedAt = a;
             return ret(out);
           }
-        }
-        if (starved.length && listOnly && accepted) {
-          log(`${tag}: WARNING open items still incomplete after the correction; keeping the notes`);
-          return ret(withBestOpen(accepted));
         }
         if (starved.length) {
           // GLM spent the call on thinking: more headroom, then the caller's fallback
@@ -2585,7 +2592,7 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
         }
         if (openAsked) {
           accepted = { at: a, sections: sections.slice(), usage: data.usage || {}, why: 'open-items' };
-          listOnly = segs.length === 1 && (!budget.usable || budget.usable(sections[0], pack.segments[0]));
+          listOnly = segs.length === 1 && (!budget.usable || budget.usable(budget.withoutOpen(sections[0]), pack.segments[0]));
           pending = `\n\nCORRECTION. ${openWhy.ask} ${listOnly ? `Your notes are kept as they are: answer with the "${OPEN_HEADING}" section alone, its heading and its lines, and nothing before or after it.` : 'Rewrite the notes.'}`;
           pendingModel = res.model;
           // the next call's corpus gets the quotes its own correction shows, never an earlier one (Codex r4)
