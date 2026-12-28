@@ -1789,8 +1789,8 @@ export class Trigger {
       const saved = this.calibration().get(session);
       this.state.set(session, { session, lock: null, lastBody: null, nextTryAt: 0, scale: saved?.scale ?? 1, applied: saved?.applied ?? null });
       // (a record written before `est` was kept: the calibration came from the same answer, so it gives the estimate back,
-      // unless it stands at its limit)
-      if (saved?.usage) this.state.get(session).usageSample = { ...saved.usage, ...(saved.usage.est ? {} : (saved.scale ?? 1) < 4 ? { est: saved.usage.total / (saved.scale ?? 1) } : {}) };
+      // unless it stands at one of its limits)
+      if (saved?.usage) this.state.get(session).usageSample = { ...saved.usage, ...(saved.usage.est ? {} : saved.scale > 1 && saved.scale < 4 ? { est: saved.usage.total / saved.scale } : {}) };
     }
     return this.state.get(session);
   }
@@ -2105,11 +2105,12 @@ export class Trigger {
   // The size a request is taken to have at most: over the cap by this, the provider is asked; when it does not answer,
   // this counts. Measured on 720 live conversations over 100k tokens: the real size was at most 2.17 times the estimate
   // (1.97 for those over 400k), so three times is the margin. Only a request that grew from the last answered one is
-  // measured from its real size; one that did not grow is a rewind or an edit, and that size says nothing about it.
+  // measured from its real size (plus 2% of the cap, for what an
+  // estimate does not see, such as one picture put in another's place); one that did not grow is a rewind or an edit, and that size says nothing about it.
   boundOf(session, est, hash) {
     const s = this.st(session), u = s.usageSample, scale = Math.max(1, s.scale);
     if (!u || !(u.est > 0) || !(u.total > 0) || u.appliedHash !== hash || est <= u.est) return est * Math.max(3, 1.3 * scale);
-    return u.total + 4 * (est - u.est) * scale;
+    return u.total + 4 * (est - u.est) * scale + this.hardCap * 0.02;
   }
 
   // Sizes the provider stated, by the exact request they belong to: never another request's, and never mixed with the
@@ -2120,6 +2121,7 @@ export class Trigger {
     this.counted.delete(fp);
     this.counted.set(fp, Math.max(known, tokens));
     while (this.counted.size > 4096) this.counted.delete(this.counted.keys().next().value);
+    return Math.max(known, tokens);
   }
 
   // Blocking path: compact before forwarding while the substituted request would still exceed the hard cap
@@ -2201,7 +2203,7 @@ export class Trigger {
         if (Number.isFinite(stated)) { size = stated; if (stated <= this.hardCap) { this.log(`[compact] ${session}: really ${stated} tokens, not over the hard cap; sent`); return 'under'; } }
         const out = this.summarizerOut();
         const tries = ++held.tries;
-        why = failed ?? (out ? 'no summariser can answer' : 'no new summary was published');
+        why = failed ?? (out ? 'no summariser can answer' : 'no new summary was published') + (measure && !Number.isFinite(stated) ? '; the provider did not state the size' : '');
         let wait = Math.min(HOLD_WAIT_MAX_MS, this.holdRetryMs * 2 ** Math.min(20, tries - 1));
         if (out) wait = Math.min(wait, Math.max(this.holdRetryMs, out.until - Date.now()));
         this.log(`${tries === 2 ? 'ALARM ' : ''}[compact] ${session}: still ~${Math.ceil(size)} tokens after try ${tries}, over hard cap ${this.hardCap} (${why}); request held ${Math.round((performance.now() - held.since) / 1000)} s, next try in ${Math.round(wait / 1000)} s`);

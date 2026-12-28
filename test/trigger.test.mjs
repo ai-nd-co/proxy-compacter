@@ -449,13 +449,14 @@ test('a real size saved before its estimate was kept still sizes the first reque
   const trigger = new Trigger({ store: new RuleStore(dir), trigger: 1e9, log: () => {} });
   assert.equal(trigger.st('session').usageSample.est, 400_000);
   assert.equal(trigger.sizeOf('session', 410_000, h), 615_000);
-  assert.equal(trigger.boundOf('session', 410_000, h), 660_000, 'far under the cap: nobody has to be asked');
+  assert.equal(trigger.boundOf('session', 410_000, h), 678_000, 'far under the cap: nobody has to be asked');
   assert.equal(trigger.boundOf('session', 410_000, 'b'.repeat(64)), 1_230_000, 'another rule: no real size known');
   assert.equal(trigger.boundOf('session', 100_000, h), 300_000, 'a rewind is not held for what the longer one was');
 });
 
 test('a refusal outlives a smaller count of the same request that arrives later', () => {
   const trigger = new Trigger({ store: new RuleStore(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-'))), trigger: 1e9, log: () => {} });
-  trigger.noteCount('fp', 1_000_010); trigger.noteCount('fp', 940_000);
+  trigger.noteCount('fp', 1_000_010);
+  assert.equal(trigger.noteCount('fp', 940_000), 1_000_010, 'and decides');
   assert.equal(trigger.counted.get('fp'), 1_000_010);
 });

@@ -74,7 +74,7 @@ async function proxy(t, upPort, env = {}) {
       COMPACT_FRACTION: '0.75', COMPACT_HARD_CAP: '2000', COMPACT_HOLD_RETRY_MS: '50', ...env },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
-  const p = { port, proc, log: '' };
+  const p = { port, proc, dir, log: '' };
   proc.stderr.on('data', (c) => (p.log += c));
   p.exited = new Promise((r) => proc.on('exit', r));
   t.after(async () => { proc.kill('SIGKILL'); await p.exited; fs.rmSync(dir, { recursive: true, force: true }); });
@@ -227,6 +227,24 @@ test('a model whose own window is smaller than the cap: its refusal is handed on
   assert.match(r.body, /210000 tokens > 200000/);
   assert.equal(up.seen.length, 1);
   assert.match(p.log, /ERROR #1 400/, 'and logged');
+});
+
+test('a failed substitution is measured by what it restores, not by the smaller request it replaced', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const up = await upstream(t, { tokens: (b) => (compacted(b) ? 700 : 3000) });
+  const p = await proxy(t, up.port);
+  assert.equal((await post(p.port, body()).done).status, 200);
+  // a fork of the conversation borrows its summary, and its marker cannot be written
+  const store = path.join(p.dir, 'store');
+  for (const d of fs.readdirSync(store)) if (fs.statSync(path.join(store, d)).isDirectory()) fs.chmodSync(path.join(store, d), 0o500);
+  fs.chmodSync(store, 0o500);
+  let r;
+  try { r = await post(p.port, body({ sid: 'nl-2' })).done; } finally {
+    fs.chmodSync(store, 0o700);
+    for (const d of fs.readdirSync(store)) if (fs.statSync(path.join(store, d)).isDirectory()) fs.chmodSync(path.join(store, d), 0o700);
+  }
+  assert.match(p.log, /substitute failed/, 'the case this is about');
+  assert.equal(up.seen.length, 1, 'nothing sent for it');
+  assert.equal(r.cut, true, 'cut off, the caller retries');
 });
 
 test('a count of 0 is no answer', async (t) => {

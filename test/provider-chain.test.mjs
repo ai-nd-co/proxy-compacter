@@ -739,7 +739,7 @@ test('proxy: with no summariser able to answer, a request over the hard cap stay
   const req = http.request({ host: '127.0.0.1', port: proxyPort, path: '/v1/messages', method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer test' } }, () => {});
   req.on('error', () => {});
   req.end(body);
-  await until(() => /over hard cap 2000 \(no summariser can answer\); request held/.test(log));
+  await until(() => /over hard cap 2000 \(no summariser can answer; the provider did not state the size\); request held/.test(log));
   req.destroy();
   await until(() => /not forwarded/.test(log));
   assert.equal(seen.length, 0);
