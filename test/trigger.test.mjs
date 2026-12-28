@@ -446,12 +446,16 @@ test('a real size saved before its estimate was kept still sizes the first reque
   const h = 'a'.repeat(64);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-'));
   fs.writeFileSync(path.join(dir, 'calibration.json'), JSON.stringify({ session: { scale: 1.5, applied: h, at: Date.now(), usage: { at: Date.now(), total: 600_000, appliedHash: h } } }));
-  const trigger = new Trigger({ store: new RuleStore(dir), trigger: 1e9, log: () => {} });
+  const trigger = new Trigger({ store: new RuleStore(dir), trigger: 1e9, hardCap: 950_000, log: () => {} });
   assert.equal(trigger.st('session').usageSample.est, 400_000);
   assert.equal(trigger.sizeOf('session', 410_000, h), 615_000);
-  assert.equal(trigger.boundOf('session', 410_000, h), 678_000, 'far under the cap: nobody has to be asked');
+  assert.equal(trigger.boundOf('session', 410_000, h), 707_500, 'far under the cap: nobody has to be asked');
   assert.equal(trigger.boundOf('session', 410_000, 'b'.repeat(64)), 1_230_000, 'another rule: no real size known');
   assert.equal(trigger.boundOf('session', 100_000, h), 300_000, 'a rewind is not held for what the longer one was');
+  // twenty large pictures in place of twenty small ones: 28k tokens more, of which the estimate sees 1,400
+  trigger.st('session').usageSample = { est: 923_000, total: 923_000, appliedHash: h };
+  trigger.st('session').scale = 1;
+  assert.ok(trigger.boundOf('session', 924_400, h) > trigger.hardCap, 'close to the cap: the provider is asked');
 });
 
 test('a refusal outlives a smaller count of the same request that arrives later', () => {
