@@ -52,6 +52,7 @@ async function upstream(t, mark, usageTokens = 5000, delayMs = () => 0) {
   const srv = http.createServer((req, res) => {
     const chunks = []; req.on('data', (c) => chunks.push(c)); req.on('end', async () => {
       const raw = Buffer.concat(chunks).toString('utf8');
+      if (req.url.includes('count_tokens')) { res.end(JSON.stringify({ input_tokens: Math.round(req.headers['content-length'] / 4) })); return; }
       seen.push({ raw, body: JSON.parse(raw), markAtArrival: fs.existsSync(mark), at: Date.now() });
       const d = delayMs(seen.length);
       await (typeof d === 'number' ? sleep(d) : d);
@@ -164,7 +165,7 @@ test('a failed compaction is retried once; a second failure forwards the request
   assert.equal(up.seen.length, 2);
   assert.equal(up.seen[1].raw, b, 'forwarded as it would have been: byte-identical');
   assert.match(p.log, /idle-wake compaction: iw-1-[0-9a-f]{10} attempt 1 failed \(stub failure 1\); retrying once/);
-  assert.match(p.log, /idle-wake compaction failed: iw-1-[0-9a-f]{10} after \d+\.\d s \(stub failure 2\); forwarded uncompacted/);
+  assert.match(p.log, /idle-wake compaction failed: iw-1-[0-9a-f]{10} after \d+\.\d s \(stub failure 2\); the request goes on uncompacted unless it is over the hard cap/);
   assert.equal(count(p.log, /\[compact\] iw-1-[0-9a-f]{10}: start at/g), 2, 'exactly two attempts');
 });
 

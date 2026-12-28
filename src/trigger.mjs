@@ -1619,19 +1619,18 @@ export class Trigger {
   // A failure there is logged and the blocks are kept as they were.
   // `changedFiles`: carry an index of the files the compacted span changed (paths only) after the summary.
   // `triggerFloor`: the earliest the growth-based headroom may start a background compaction (default: `trigger`, i.e.
-  // never earlier than the configured trigger). `contextLimit`: the model's real context window; a request the
-  // provider refused as too long without a size is taken to be just over it.
+  // never earlier than the configured trigger).
   // `graft` (optional, parseGraftList): the one-time graft list (COMPACT_GRAFT); `validate`: the compactor's
   // validateBlocks, applied to an old rule's blocks and to the grafted stack.
-  constructor({ store, compact, recompact = null, pointers = null, digestLater = null, render = null, dedupe = null, trigger = 400_000, triggerFloor = trigger, fraction = 0.5, hardCap = 900_000, contextLimit = 1_000_000, blockingMs = 1_500_000, summaryBudget = 150_000, retryMs = 600_000, holdRetryMs = 15_000, changedFiles = false, reads = 0, pin = null, roleDir = null, roots = {}, readRoots = null, minSpan = 0, archiveDir = null, graft = null, validate = null, idleSecs = 3600, idleMinTokens = 0, openerLeads = [], log = console.error }) {
+  constructor({ store, compact, recompact = null, pointers = null, digestLater = null, render = null, dedupe = null, trigger = 400_000, triggerFloor = trigger, fraction = 0.5, hardCap = 900_000, blockingMs = 1_500_000, summaryBudget = 150_000, retryMs = 600_000, holdRetryMs = 15_000, changedFiles = false, reads = 0, pin = null, roleDir = null, roots = {}, readRoots = null, minSpan = 0, archiveDir = null, graft = null, validate = null, idleSecs = 3600, idleMinTokens = 0, openerLeads = [], log = console.error }) {
     this.openerLeads = Array.isArray(openerLeads) ? openerLeads : [];
     Object.assign(this, { store, compact, recompact, pointers, digestLater, render, dedupe, trigger, triggerFloor, fraction, hardCap, blockingMs, summaryBudget, retryMs, holdRetryMs, changedFiles, reads, pin, roleDir, roots, readRoots, minSpan, archiveDir, validate, log });
+    this.counted = new Map(); // fingerprint of a request as sent -> its real size as the provider stated it
     this.holds = new Map(); // session -> how long and how often its over-cap requests have waited
     // Idle-wake compaction: off unless `idleMinTokens` > 0 (then nothing below reads or writes the last-seen file).
     this.idleMs = Number(idleSecs) > 0 ? Number(idleSecs) * 1000 : 3_600_000;
     this.idleMinTokens = Number(idleMinTokens) > 0 ? Number(idleMinTokens) : 0;
     // Below the hard cap no blocking compaction would run first, so a refusal could never be cured by a retry.
-    this.contextLimit = Math.max(contextLimit, hardCap);
     this.state = new Map();
     if (graft instanceof Map) {
       this.graft = graft; this.grafting = new Set(); this.graftDone = this.readGraftDone();
@@ -1789,7 +1788,8 @@ export class Trigger {
       // a restart keeps the calibration and the stack to carry on (CALIBRATION_FILE)
       const saved = this.calibration().get(session);
       this.state.set(session, { session, lock: null, lastBody: null, nextTryAt: 0, scale: saved?.scale ?? 1, applied: saved?.applied ?? null });
-      if (saved?.usage) this.state.get(session).usageSample = { ...saved.usage };
+      // (a record written before `est` was kept: the calibration came from the same answer, so it gives the estimate back)
+      if (saved?.usage) this.state.get(session).usageSample = { ...saved.usage, est: saved.usage.est ?? saved.usage.total / (saved.scale ?? 1) };
     }
     return this.state.get(session);
   }
@@ -2090,20 +2090,39 @@ export class Trigger {
   // can be far off in both directions: `scale` lifts one that reads low, but one that reads high (pictures counted as
   // text: 1.5M estimated, 0.2M real, live 2026-12-13, 482 requests) was never brought down, and a request that is never
   // let through over the cap must not be held for that. With the last answer's real size under the same rule, only what
-  // was added since is estimated.
-  sizeOf(session, est, hash) {
+  // was added since is estimated. `real`: the size the provider stated for exactly this request; it always wins.
+  sizeOf(session, est, hash, real = null) {
+    if (Number.isFinite(real)) return real;
     const s = this.st(session), u = s.usageSample, scaled = est * s.scale;
-    if (!u || !(u.est > 0) || !(u.total > 0) || u.appliedHash !== hash) return scaled;
+    if (!u || !(u.est > 0) || !(u.total > 0)) return scaled;
+    // another rule since: its estimate is wrong in the same direction as the last one was
+    if (u.appliedHash !== hash) return u.total < u.est ? est * Math.max(0.1, u.total / u.est) : scaled;
     // (a request shorter than that one: a rewind)
     return est < u.est ? Math.min(scaled, u.total) : u.total + (est - u.est) * Math.max(1, s.scale);
+  }
+
+  // The most a request can really be: an estimate can read half, and what was added since the last real count may be
+  // the part it reads worst. Over the cap by this measure, the provider is asked; when it does not answer, this counts.
+  boundOf(session, est, hash) {
+    const s = this.st(session), u = s.usageSample, scale = Math.max(1, s.scale);
+    if (!u || !(u.est > 0) || !(u.total > 0) || u.appliedHash !== hash) return est * Math.max(2, 1.3 * scale);
+    return u.total + 4 * Math.max(0, est - u.est) * scale;
+  }
+
+  // Sizes the provider stated, by the exact request they belong to: never another request's, and never mixed with the
+  // usage of answered requests, which calibrates the estimate.
+  noteCount(fp, tokens) {
+    this.counted.delete(fp);
+    this.counted.set(fp, tokens);
+    while (this.counted.size > 256) this.counted.delete(this.counted.keys().next().value);
   }
 
   // Blocking path: compact before forwarding while the substituted request would still exceed the hard cap
   // (a resumed huge session, a lost store, a retained tail that outgrew the cap). Returns the last new rule or null.
   // `deadline` (performance.now() time): until when this one try is waited for; holdUntilUnder() tries again after it.
-  async ensureUnder(session, body, estimate = (rule) => this.forwardedEstimate(body.messages, rule) + overheadEstimate(body), deadline = performance.now() + this.blockingMs) {
+  async ensureUnder(session, body, estimate = (rule) => this.forwardedEstimate(body.messages, rule) + overheadEstimate(body), deadline = performance.now() + this.blockingMs, { real = () => null, gone = () => false } = {}) {
     if (!this.compact) return null;
-    const size = () => { const r = this.store.matchAny(body.messages, session)?.rule || null; return this.sizeOf(session, estimate(r), ruleIdOf(r)); };
+    const size = () => { const r = this.store.matchAny(body.messages, session)?.rule || null; return this.sizeOf(session, estimate(r), ruleIdOf(r), real(r)); };
     if (size() <= this.hardCap) return null;
     // a compaction that cannot be answered is not waited for (live 2026-12-18/19: requests held 2-40 min each)
     if (this.summarizerOut()) return null;
@@ -2111,7 +2130,7 @@ export class Trigger {
       let last = null;
       for (let i = 0; i < 4 && body && performance.now() < deadline; i++) {
         const now = this.store.matchAny(body.messages, session)?.rule || null;
-        const total = this.sizeOf(session, estimate(now), ruleIdOf(now));
+        const total = this.sizeOf(session, estimate(now), ruleIdOf(now), real(now));
         if (total <= this.hardCap || performance.now() >= deadline) break;
         this.log(`[compact] ${session}: blocking compaction, forwarded estimate over hard cap ${this.hardCap}`);
         const r = await this.run(session, body, total, true, deadline);
@@ -2127,13 +2146,14 @@ export class Trigger {
       const timeout = new Promise((resolve) => {
         const expire = () => {
           const remaining = deadline - performance.now();
-          if (remaining > 0) timer = setTimeout(expire, Math.ceil(remaining));
+          // (a caller that left: a waiter still queued lets go of its history; a running compaction goes on)
+          if (remaining > 0 && !gone()) timer = setTimeout(expire, Math.min(1000, Math.ceil(remaining)));
           else resolve(null);
         };
         expire();
       });
       return await Promise.race([work, timeout]);
-    } finally { clearTimeout(timer); body = null; estimate = null; }
+    } finally { clearTimeout(timer); body = null; estimate = null; real = null; }
   }
 
   // A request over the hard cap is never sent on as it is (owner's rule): it waits here until a compaction has brought
@@ -2145,12 +2165,12 @@ export class Trigger {
   // only once a try has failed, so an estimate that reads high does not hold a request for good.
   // The caller leaves and returns every five minutes, so the count of tries and the time held belong to the conversation
   // (`holds`), not to one request; a hold nobody came back to for HOLD_ALARM_MS is over.
-  async holdUntilUnder(session, body, estimate, { gone = () => false, quit = () => false, measure = null } = {}) {
+  async holdUntilUnder(session, body, estimate, { gone = () => false, quit = () => false, measure = null, real = () => null } = {}) {
     for (const [k, h] of this.holds) if (performance.now() - h.last > HOLD_ALARM_MS && !h.waiting) this.holds.delete(k);
     const held = this.holds.get(session) || { since: performance.now(), last: 0, tries: 0, waiting: 0, alarmed: false };
     this.holds.set(session, held);
     held.waiting++;
-    const over = () => { const r = this.store.matchAny(body.messages, session)?.rule || null; return this.sizeOf(session, estimate(r), ruleIdOf(r)); };
+    const over = () => { const r = this.store.matchAny(body.messages, session)?.rule || null; return this.sizeOf(session, estimate(r), ruleIdOf(r), real(r)); };
     let why = 'its compaction is still running';
     const alarm = setTimeout(() => {
       if (held.alarmed) return;
@@ -2165,14 +2185,14 @@ export class Trigger {
     try {
       for (;;) {
         let failed = null, settled = false;
-        const work = this.ensureUnder(session, body, estimate).catch((e) => { failed = e?.message ?? String(e); }).finally(() => { settled = true; });
+        const work = this.ensureUnder(session, body, estimate, undefined, { real, gone }).catch((e) => { failed = e?.message ?? String(e); }).finally(() => { settled = true; });
         while (!settled && !gone()) await Promise.race([work, left(1000)]);
         if (gone()) return 'gone';
         let size = over();
-        if (size <= this.hardCap) { this.holds.delete(session); return 'under'; }
-        const real = measure ? await measure() : null;
+        if (size <= this.hardCap) return 'under';
+        const stated = measure ? await measure() : null;
         if (gone()) return 'gone';
-        if (Number.isFinite(real)) { size = real; if (real <= this.hardCap) { this.holds.delete(session); this.log(`[compact] ${session}: really ${real} tokens, not over the hard cap; sent`); return 'under'; } }
+        if (Number.isFinite(stated)) { size = stated; if (stated <= this.hardCap) { this.log(`[compact] ${session}: really ${stated} tokens, not over the hard cap; sent`); return 'under'; } }
         const out = this.summarizerOut();
         const tries = ++held.tries;
         why = failed ?? (out ? 'no summariser can answer' : 'no new summary was published');
@@ -2185,23 +2205,8 @@ export class Trigger {
     } finally { clearTimeout(alarm); held.waiting--; held.last = performance.now(); }
   }
 
-  // Whether the size of a request that looks small enough has to be asked for: what was added since the last real count
-  // is only estimated, and an estimate can read half. Past the client's own limit (~967k for a 1M window) the client
-  // compacts the whole conversation itself, so a request that could be over the cap at twice its estimated growth (with
-  // no real count under this rule: at 1.3 times its estimate) is counted by the provider first.
-  unsure(session, est, hash) {
-    const s = this.st(session), u = s.usageSample;
-    if (!u || !(u.est > 0) || !(u.total > 0) || u.appliedHash !== hash) return est * s.scale * 1.3 > this.hardCap;
-    return u.total + 2 * Math.max(0, est - u.est) * Math.max(1, s.scale) > this.hardCap;
-  }
-
-  // The provider's own count of a request replaces what was known, for this rule and this estimate, so whatever is
-  // decided next measures from the truth. NaN (refused as too long, size not stated): just over the context window.
-  noteReal(session, est, hash, tokens) {
-    const s = this.st(session), total = Number.isFinite(tokens) && tokens > 0 ? tokens : this.contextLimit + 1;
-    if (est > 0) s.scale = Math.min(4, Math.max(1, total / est));
-    s.usageSample = { at: Date.now(), total, appliedHash: hash, ...(est > 0 ? { est } : {}) };
-  }
+  // A request of this conversation goes out: whatever was held is over, unless another one of it still waits.
+  admitted(session) { if (!(this.holds.get(session)?.waiting > 0)) this.holds.delete(session); }
 
   // --- idle-wake compaction (COMPACT_IDLE_MIN_TOKENS) ---
   idleSeenFile() { return path.join(this.store.dir, IDLE_SEEN_FILE); }
@@ -2336,7 +2341,7 @@ export class Trigger {
     try { r = await settled; } finally { s.idleWake = null; ref.body = null; }
     const held = Math.round(performance.now() - t0);
     if (r.outcome === 'failed') {
-      this.log(`idle-wake compaction failed: ${session} after ${(held / 1000).toFixed(1)} s (${r.error}); forwarded uncompacted`);
+      this.log(`idle-wake compaction failed: ${session} after ${(held / 1000).toFixed(1)} s (${r.error}); the request goes on uncompacted unless it is over the hard cap`);
     } else if (r.outcome === 'skipped') {
       this.log(`idle-wake compaction: ${session} not compacting after the running compaction: ${r.error}; request waited ${(held / 1000).toFixed(1)} s`);
     } else {

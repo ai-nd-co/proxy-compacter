@@ -42,7 +42,7 @@ test('a caller that times out during a blocking compaction is not forwarded; its
   const seen = [];
   const upstream = http.createServer((req, res) => {
     let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
-      if (req.url.includes('count_tokens')) { res.writeHead(404); res.end(); return; } // the size question, not a forwarded request
+      if (req.url.includes('count_tokens')) { res.end(JSON.stringify({ input_tokens: Math.round(req.headers['content-length'] / 4) })); return; }
       seen.push(JSON.parse(b));
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 10 } }));
@@ -79,7 +79,7 @@ test('thinking-drop ALARM only after substitution; drops on unsubstituted reques
     `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 5, cache_read_input_tokens: 10 }, input_transformations: Array.from({ length: drops }, (_, i) => ({ type: 'thinking_dropped', path: `messages.${i}.content.0`, reason: 'prefix_binding_mismatch' })) } })}\n\n`,
     `event: message_stop\ndata: {"type":"message_stop"}\n\n`,
   ].join('');
-  const upstream = http.createServer((req, res) => { req.resume(); req.on('end', () => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end(sse(3)); }); });
+  const upstream = http.createServer((req, res) => { req.resume(); req.on('end', () => { if (req.url.includes('count_tokens')) { res.end(JSON.stringify({ input_tokens: Math.round(req.headers['content-length'] / 4) })); return; } res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end(sse(3)); }); });
   const upPort = await listen(upstream);
   const probe = http.createServer(); const proxyPort = await listen(probe); probe.close();
   const store = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-e2e-'));
@@ -105,6 +105,7 @@ test('substituted requests: drop_block + beta header sent; post-swap thinking ke
   const SIG = 'SIGNED-UNDER-RULE-' + 'q'.repeat(40);
   const upstream = http.createServer((req, res) => {
     let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
+      if (req.url.includes('count_tokens')) { res.end(JSON.stringify({ input_tokens: Math.round(req.headers['content-length'] / 4) })); return; }
       seen.push({ body: JSON.parse(b), beta: req.headers['anthropic-beta'] || '' });
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.end([
@@ -204,6 +205,7 @@ test('replay: head, refs pair, one Skill batch with the exact texts, reads with 
   const seen = [];
   const upstream = http.createServer((req, res) => {
     let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
+      if (req.url.includes('count_tokens')) { res.end(JSON.stringify({ input_tokens: Math.round(req.headers['content-length'] / 4) })); return; }
       seen.push(JSON.parse(b));
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 10 } }));
@@ -294,7 +296,7 @@ test('tool additions from the compacted span are replayed after the head, only w
   const seen = [];
   const upstream = http.createServer((req, res) => {
     let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
-      if (req.url.includes('count_tokens')) { res.writeHead(404); res.end(); return; } // the size question, not a forwarded request
+      if (req.url.includes('count_tokens')) { res.end(JSON.stringify({ input_tokens: Math.round(req.headers['content-length'] / 4) })); return; }
       seen.push(JSON.parse(b));
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 10 } }));
@@ -355,6 +357,7 @@ test('a rule without a stored tool state replays the state derived from the matc
   const seen = [];
   const upstream = http.createServer((req, res) => {
     let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
+      if (req.url.includes('count_tokens')) { res.end(JSON.stringify({ input_tokens: Math.round(req.headers['content-length'] / 4) })); return; }
       seen.push(JSON.parse(b));
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 10 } }));
@@ -415,6 +418,7 @@ test('backfilled rule: new thinking is kept on the next turn; a withdrawn top-le
   const SIG = 'SIGNED-UNDER-REBUILT-PREFIX-' + 'z'.repeat(40);
   const upstream = http.createServer((req, res) => {
     let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
+      if (req.url.includes('count_tokens')) { res.end(JSON.stringify({ input_tokens: Math.round(req.headers['content-length'] / 4) })); return; }
       seen.push(JSON.parse(b));
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.end([
@@ -483,6 +487,7 @@ test('stored tool state: thinking signed with the replayed tool message is not k
   const SIG = 'SIGNED-WITH-TOOL-STATE-' + 'w'.repeat(40);
   const upstream = http.createServer((req, res) => {
     let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
+      if (req.url.includes('count_tokens')) { res.end(JSON.stringify({ input_tokens: Math.round(req.headers['content-length'] / 4) })); return; }
       seen.push(JSON.parse(b));
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.end([
@@ -570,6 +575,7 @@ test('open items: a promise, a question with its owner and a merge gate reach th
   const seen = [];
   const upstream = http.createServer((req, res) => {
     let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
+      if (req.url.includes('count_tokens')) { res.end(JSON.stringify({ input_tokens: Math.round(req.headers['content-length'] / 4) })); return; }
       seen.push(JSON.parse(b));
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 10 } }));
@@ -629,7 +635,7 @@ test('drops on a no-rule request of a session substituted before are noted once,
     `event: message_stop\ndata: {"type":"message_stop"}\n\n`,
   ].join('');
   let drops = 2;
-  const upstream = http.createServer((req, res) => { req.resume(); req.on('end', () => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end(sse(drops)); }); });
+  const upstream = http.createServer((req, res) => { req.resume(); req.on('end', () => { if (req.url.includes('count_tokens')) { res.end(JSON.stringify({ input_tokens: Math.round(req.headers['content-length'] / 4) })); return; } res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end(sse(drops)); }); });
   const upPort = await listen(upstream);
   const probe = http.createServer(); const proxyPort = await listen(probe); probe.close();
   const store = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-e2e-'));
@@ -669,6 +675,7 @@ test('a frozen signature journal: a new conversation of the session strips only 
   const SIG = 'SIGNED-UNDER-SUMMARY-' + 's'.repeat(40);
   const upstream = http.createServer((req, res) => {
     let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
+      if (req.url.includes('count_tokens')) { res.end(JSON.stringify({ input_tokens: Math.round(req.headers['content-length'] / 4) })); return; }
       seen.push({ body: JSON.parse(b), beta: req.headers['anthropic-beta'] || '' });
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.end([

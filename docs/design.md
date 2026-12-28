@@ -46,15 +46,17 @@ under the cap (`holdUntilUnder`):
   so about 55 minutes in all; its retry joins the compaction that is running, and tries and time are counted per
   conversation. After that its turn ends with an error and the next message waits again. A 529 would not make it wait:
   three tries within two seconds, then the turn ends.
-- The size is the last real usage plus the estimated growth since. When the request could be over the cap although it
-  looks smaller, and when a try has failed, the provider counts it first (`/v1/messages/count_tokens`, the caller's own
-  credentials, Anthropic requests only); without an answer the estimate decides.
-- A 400 or 413 that says the prompt is too long is not handed on: the stated size replaces ours (none stated: just over
-  `COMPACT_CONTEXT_LIMIT`, default 1000000), the request is held,
-  compacted and sent again. If a substitution fails on a request over the cap, the connection is cut and the caller
-  retries.
+- The size is the last real usage plus the estimated growth since. An estimate can read half, so whenever the request
+  could be over the cap at four times its estimated growth (without a real size under this rule: at twice its estimate)
+  the provider counts it first (`/v1/messages/count_tokens`, the caller's own credentials, 30 s at most). Without an
+  answer that upper bound counts, and it is asked again after every failed try. A count belongs to exactly the request
+  it was made for. Gemini requests are not counted: their calibrated estimate decides.
+- A 400 or 413 that says the prompt is too long is not handed on: exactly that request is never sent again, it is held,
+  compacted and sent smaller. A refusal by a model whose own window is smaller than the cap is handed on. If a
+  substitution fails on a request that could be over the cap, the connection is cut and the caller retries.
 - Finished parts of a failed or abandoned compaction are kept in memory for two hours (at most 64), so the next try asks
-  only for the missing ones. A part is reused only for exactly the same text and settings.
+  only for the missing ones. A part is reused only for exactly the same text and settings, and
+  a compaction that completes leaves none behind.
 `count_tokens` uses saved rules immediately.
 
 Idle-wake compaction (`COMPACT_IDLE_MIN_TOKENS`, unset = off): a main-thread request (one whose cache breakpoints ask

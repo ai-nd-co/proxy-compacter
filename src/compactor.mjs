@@ -1814,7 +1814,7 @@ function alarmOutage(glm, log, tag) {
   const key = plansOf(glm).sort().join(',');   // the same chain in another order is the same outage
   if (out && glm.alarm !== false && !outageAlarmed.has(key)) {
     outageAlarmed.add(key);
-    log(`ALARM ${tag}: no summariser can answer: ${chainOf(glm).map((x) => outOf(glm, x)).filter((w, i, a) => a.findIndex((v) => v.key === w.key) === i).map((w) => `${w.key} ${w.why} until ${iso(w.until)}`).join(', ')}; compactions fail at once and requests over the hard cap are forwarded without waiting, until ${iso(out.until)}`);
+    log(`ALARM ${tag}: no summariser can answer: ${chainOf(glm).map((x) => outOf(glm, x)).filter((w, i, a) => a.findIndex((v) => v.key === w.key) === i).map((w) => `${w.key} ${w.why} until ${iso(w.until)}`).join(', ')}; compactions fail at once and requests over the hard cap stay held, until ${iso(out.until)}`);
   }
 }
 // The models one call tries, in order: `prefer` first (a correction goes to the model whose answer it corrects), then
@@ -2639,7 +2639,7 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
 // Finished parts, kept across the attempts of one compaction. One part that fails fails the whole compaction (the proxy
 // does not publish half a summary), and the next attempt used to ask for every part again: text a summariser had already
 // written was thrown away and paid for twice. The key is the exact request (system, messages, tools) plus the lengths
-// that decide whether an answer is accepted, so a part is reused only for the very same material and prompt. A part still
+// and lists that decide whether an answer is accepted, so a part is reused only for the very same material and prompt. A part still
 // being written when another one failed is joined, not asked for a second time. A failed part is never kept. In memory
 // only: at most PART_NOTES_MAX parts, none older than PART_NOTES_MS.
 const PART_NOTES_MAX = 64, PART_NOTES_MS = 2 * 3600_000;
@@ -2648,7 +2648,11 @@ export const partKey = (o) => crypto.createHash('sha256').update(JSON.stringify(
 export async function keepPart(key, make, { now = Date.now() } = {}) {
   for (const [k, v] of partNotes) if (now - v.at > PART_NOTES_MS) partNotes.delete(k);
   const had = partNotes.get(key);
-  if (had) { const reused = had.done ? 'finished' : 'running'; return { r: await had.p, reused }; }
+  if (had) {
+    const reused = had.done ? 'finished' : 'running';
+    // a running part that then fails was the other attempt's, with its deadline: this attempt asks on its own
+    try { return { r: await had.p, reused }; } catch { return keepPart(key, make); }
+  }
   const entry = { at: now, done: false, p: make() };
   partNotes.set(key, entry);
   while (partNotes.size > PART_NOTES_MAX) partNotes.delete(partNotes.keys().next().value);
@@ -3792,7 +3796,9 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
     calls++;
     try {
       const asked = sub.prompt(parts, pack, nativeBudgetChars);
-      const key = partKey({ system: NATIVE_SYSTEM, messages: asked.messages, tools: asked.tools, chars: c.material.length, force });
+      const key = partKey({ system: NATIVE_SYSTEM, messages: asked.messages, tools: asked.tools, chars: c.material.length, force,
+        cap: glmMaxTokensCap(glm.maxTokensCap), layout: openItems ? 3 : 2, pickFiles, prevOpen, cues: openItems?.cues ?? null });
+      if (glm.keepParts instanceof Set) glm.keepParts.add(key);
       const ask = () => glmSummarize(parts, pack, glm, say, sub);
       const { r, reused } = glm.keepParts ? await keepPart(key, ask) : { r: await ask(), reused: null };
       c.key = key;
@@ -4213,7 +4219,8 @@ async function compactRun({ messages, keepHead, cut, fraction, glm, chunkTokens 
 export async function compactWithEnv({ messages, keepHead, cut, fraction, attachmentOffset, archive, pickFiles, openItems, openAges, openAgedOut, archivesAgedOut, log } = {}) {
   const glm = summarizerForCompaction((m) => { if (typeof log === 'function') log(m); });
   if (!cliOnly(glm) && !process.env.GLM_API_KEY) throw new Error('compactWithEnv: GLM_API_KEY not set');
-  return compact({
+  glm.keepParts = new Set(); // the keys of this compaction's parts
+  const made = await compact({
     messages, keepHead, cut, fraction, log,
     attachmentOffset: attachmentOffset ?? Number(process.env.COMPACT_ATTACHMENT_OFFSET || 0),
     layout: Number(process.env.COMPACT_LAYOUT || 1),
@@ -4232,6 +4239,10 @@ export async function compactWithEnv({ messages, keepHead, cut, fraction, attach
     totalTimeoutMs: Number(process.env.COMPACT_TOTAL_TIMEOUT_MS || 1500000),
     glm,
   });
+  // Kept parts are for the attempt after a failed one. This one is complete: whatever the caller decides about it, the
+  // next compaction writes its own (a block refused for being too long must not come back word for word).
+  for (const k of glm.keepParts) partNotes.delete(k);
+  return made;
 }
 
 // COMPACT_OPEN_MAX_AGE: a non-negative decimal integer; unset, empty or anything else is the default, 3
@@ -5615,7 +5626,7 @@ export async function recompactWithEnv({ blocks, budgetTokens, log } = {}) {
   }
   const f = foldOldest({ blocks, budgetTokens, log, keepNewest });
   if (process.env.COMPACT_RECOMPACT_GLM !== '1' || estTokensFromChars(renderStack(f.blocks).length) <= budgetTokens) return f;
-  const glm = summarizerFromEnv({ keepParts: true });
+  const glm = summarizerFromEnv();
   if (!cliOnly(glm) && !process.env.GLM_API_KEY) throw new Error('recompactWithEnv: GLM_API_KEY not set');
   const r = await recompactOldest({
     blocks: f.blocks, budgetTokens, log,
