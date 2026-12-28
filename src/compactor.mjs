@@ -2317,6 +2317,9 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
   const quotesAt = [];
   const corpusFor = (i) => `${materialOf(parts[i])}\n${prompt.context}${quotes}`;
   let openRetries = 0;
+  // The correction asked for the list alone (one segment, notes the caller can publish): the notes already written are
+  // kept as they are and only their list is replaced, instead of paying for the whole summary a second time.
+  let listOnly = false;
   const callMs = budget.glmTimeoutMs ?? 300000;
   const left = () => (budget.deadlineAt ? budget.deadlineAt - Date.now() : Infinity);
   let lastErr;
@@ -2519,6 +2522,10 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
             return ret(out);
           }
         }
+        if (starved.length && listOnly && accepted) {
+          log(`${tag}: WARNING open items still incomplete after the correction; keeping the notes`);
+          return ret(withBestOpen(accepted));
+        }
         if (starved.length) {
           // GLM spent the call on thinking: more headroom, then the caller's fallback
           lastErr = Object.assign(new Error(`GLM starved segment(s) ${starved.map((x) => `${x.seg} (${x.got} chars, need ${x.need})`).join(', ')}`),
@@ -2578,7 +2585,8 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
         }
         if (openAsked) {
           accepted = { at: a, sections: sections.slice(), usage: data.usage || {}, why: 'open-items' };
-          pending = `\n\nCORRECTION. ${openWhy.ask} Rewrite the notes.`;
+          listOnly = segs.length === 1 && (!budget.usable || budget.usable(sections[0], pack.segments[0]));
+          pending = `\n\nCORRECTION. ${openWhy.ask} ${listOnly ? `Your notes are kept as they are: answer with the "${OPEN_HEADING}" section alone, its heading and its lines, and nothing before or after it.` : 'Rewrite the notes.'}`;
           pendingModel = res.model;
           // the next call's corpus gets the quotes its own correction shows, never an earlier one (Codex r4)
           pendingQuotes = [...new Set(newQuotes.split('\n').filter(Boolean))].map((q) => `\n${q}`).join('');

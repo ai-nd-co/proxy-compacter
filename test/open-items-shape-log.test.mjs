@@ -70,7 +70,7 @@ test('shape log: long and multi-line offending text is cut to 160 chars and kept
   assert.ok(dirty.includes('"a b c d [31me f g"'), dirty);
 });
 
-test('shape log: the log line names the reason and line; the ask, the retry and the error text are unchanged', async () => {
+test('shape log: the log line names the reason and line; the ask names the shape only and wants the list alone', async () => {
   const prev = ['a owes b x', 'c owes d y'];
   const bad = `${BODY}\n${OPEN_HEADING}\n- Alice owes a reply\nNo further actions (marker-7Q).`;
   const good = `${BODY}\n${OPEN_HEADING}\n- Alice owes a reply`;
@@ -83,9 +83,21 @@ test('shape log: the log line names the reason and line; the ask, the retry and 
   assert.ok(line, logs.join('\n'));
   assert.ok(line.endsWith(`"${OPEN_HEADING}" is not in the asked shape: stray non-bullet line "No further actions (marker-7Q)."`), line);
   const ask = `Your "${OPEN_HEADING}" section is not in the asked shape: it must hold only "- " bullets (a wrapped bullet indented under it), "- E3: …" updates, and one "Closed:" line with nothing but labels (or "Closed: none"). Rewrite the section in that shape.`;
-  assert.ok(lastText(calls[1]).includes(JSON.stringify(`CORRECTION. ${ask} Rewrite the notes.`).slice(1, -1)), 'the ask is byte-identical');
+  assert.ok(lastText(calls[1]).includes(JSON.stringify(`CORRECTION. ${ask} Your notes are kept as they are: answer with the "${OPEN_HEADING}" section alone`).slice(1, -1)), 'the ask is byte-identical');
   assert.ok(!lastText(calls[1]).includes('stray non-bullet line'), 'the reason is never sent to GLM');
   // the retry's error text (it can be thrown) keeps the bare reason, never what GLM wrote
   const retry = logs.find((l) => / retry 1 in /.test(l));
   assert.ok(retry && retry.includes(`(GLM's open items were incomplete ("${OPEN_HEADING}" is not in the asked shape))`), retry);
 });
+
+for (const [name, answer, items] of [['a good list alone', `${OPEN_HEADING}\n- Alice owes a reply`, ['Alice owes a reply']], ['a list that is still wrong', `${OPEN_HEADING}\nNo list at all.`, null]]) {
+  test(`only the open items were wrong, the correction answers with ${name}: the first notes are published, two calls in all`, async () => {
+    const { glm, calls } = glmSeq([`${BODY}\n${OPEN_HEADING}\n- Alice owes a reply\nNo further actions.`, answer]);
+    const logs = [], ms = span();
+    const r = await compact({ messages: ms, keepHead: 2, cut: ms.length, glm, layout: 3, archive: ARCH, openItems: [], log: (m) => logs.push(m) });
+    assert.equal(calls.length, 2, logs.join('\n'));
+    assert.ok(r.summary.includes(BODY.trim().slice(0, 200)), 'the first notes, word for word');
+    if (items) for (const x of items) assert.ok(r.summary.includes(x));
+    else assert.ok(logs.some((l) => /WARNING open items still incomplete after the correction; keeping the notes/.test(l)), logs.join('\n'));
+  });
+}
