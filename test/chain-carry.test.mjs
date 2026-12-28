@@ -508,7 +508,7 @@ test('proxy: after a fallback drops the effort message, the request is forwarded
   const upstream = http.createServer((req, res) => {
     let b = ''; req.on('data', (c) => (b += c));
     req.on('end', () => {
-      if (req.url.includes('count_tokens')) { res.writeHead(404); res.end(); return; } // the size question, not a forwarded request
+      if (req.url.includes('count_tokens')) { res.end(JSON.stringify({ input_tokens: Math.round(req.headers['content-length'] / 4) })); return; } // the size question, not a forwarded request
       seen.push(JSON.parse(b));
       res.writeHead(200, { 'content-type': 'application/json' });
       // the fallback model's answer carries a signed thinking block

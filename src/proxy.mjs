@@ -743,7 +743,7 @@ function handle(req, res, kind) {
         });
       } catch (e) { out = { why: e?.name || 'error' }; } finally { stop(); }
       if (!Number.isFinite(out?.tokens)) { console.error(`#${n} ${session}: real size unknown (count_tokens: ${out?.why}); counted as the most it can be`); return null; }
-      trigger.noteCount(fpOf(cand), out.tokens);
+      out.tokens = trigger.noteCount(fpOf(cand), out.tokens);
       console.error(`#${n} ${session}: counted by the provider: ${out.tokens} tokens (estimate ${Math.ceil(cand.estimate)})`);
       return out.tokens;
     };
@@ -860,7 +860,7 @@ function handle(req, res, kind) {
         // Never forward thinking that may be bound to a summary (Anthropic): strip all of it (reasoning lost, request valid).
         // by its kind only: a parse error's message quotes the request
         console.error(`ALARM #${n} substitute failed (${/^[A-Za-z]{1,40}$/.test(e?.name || '') ? e.name : 'error'}); ${isGemini ? 'forwarding original' : 'stripping all thinking from the original'}`);
-        body = received; applied = null; rule = null; binding = false; substitutionFailed = true;
+        body = received; applied = null; rule = null; binding = false; substitutionFailed = true; sentFp = null;
         if (!isGemini) {
           try { const o = JSON.parse(body); if (Array.isArray(o.messages)) { o.messages = stripAllThinking(o.messages); body = Buffer.from(JSON.stringify(o)); } } catch {}
         }
@@ -872,9 +872,9 @@ function handle(req, res, kind) {
         // (a restored history was not measured by overCap)
         const own = main && compact && trigger.counted.size ? trigger.counted.get(sentFp ? sentFp() : fpOf({ body })) ?? null : null;
         const size = own ?? (substitutionFailed && !isGemini ? trigger.boundOf(session, fwdEst, null) : trigger.sizeOf(session, fwdEst, ruleIdOf(rule)));
-        if (size > trigger.hardCap && main && compact && substitutionFailed) {
-          // only a failed substitution gets here (hold() lets nothing else past): cut off, the caller retries it whole
-          console.error(`ALARM #${n} ${session}: ~${Math.ceil(size)} tokens, over hard cap ${trigger.hardCap}, and it could not be substituted; not forwarded, the caller retries`);
+        if (size > trigger.hardCap && main && compact) {
+          // a failed substitution, or a refusal of the same request that arrived meanwhile: cut off, the caller retries it whole
+          console.error(`ALARM #${n} ${session}: ~${Math.ceil(size)} tokens, over hard cap ${trigger.hardCap}${substitutionFailed ? ', and it could not be substituted' : ''}; not forwarded, the caller retries`);
           res.destroy();
           return;
         }
