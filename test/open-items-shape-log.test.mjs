@@ -116,11 +116,21 @@ for (const [name, answer, want, warned] of [
   });
 }
 
-test('notes too short to publish without their wrong list are written again, not the list alone', async () => {
+for (const pickFiles of [3, 0]) test(`notes too short to publish without their wrong list are written again, not the list alone (file picks ${pickFiles})`, async () => {
   const { glm, calls } = glmSeq([`Task: watch.\n${OPEN_HEADING}\n- E2: ${'Bob said yes '.repeat(60)}\n- E2: Bob said no`, `${BODY}\n${OPEN_HEADING}\n- E2: Bob said no`]);
   const ms = span();
-  const r = await compact({ messages: ms, keepHead: 2, cut: ms.length, glm, layout: 3, pickFiles: 3, archive: ARCH, openItems: PREV });
+  const r = await compact({ messages: ms, keepHead: 2, cut: ms.length, glm, layout: 3, ...(pickFiles ? { pickFiles } : {}), archive: ARCH, openItems: PREV });
   assert.ok(lastText(calls[1]).includes('Rewrite the notes.'));
   assert.ok(r.summary.includes(BODY.trim()));
   assert.deepEqual(openOf(r), ['Alice owes a reply', 'Bob said no']);
+});
+
+test('a list that cannot join the notes is not counted as joined: the summary is asked for again', async () => {
+  const { glm, calls } = glmSeq([`Task: watch.\n${OPEN_HEADING}\n- E2: ${'Bob said yes '.repeat(60)}\n- E2: Bob said no`, `${OPEN_HEADING}\nClosed: none\n- E2: Bob sent half of the report`,
+    `${BODY}\n${OPEN_HEADING}\n- E2: Bob sent half of the report`]);
+  const logs = [], ms = span();
+  const r = await compact({ messages: ms, keepHead: 2, cut: ms.length, glm: { ...glm, attempts: 3 }, layout: 3, pickFiles: 3, archive: ARCH, openItems: PREV, log: (m) => logs.push(m) });
+  assert.equal(calls.length, 3, logs.join('\n'));
+  assert.ok(r.summary.includes(BODY.trim()));
+  assert.deepEqual(openOf(r), ['Alice owes a reply', 'Bob sent half of the report']);
 });

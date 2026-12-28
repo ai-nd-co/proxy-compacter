@@ -2527,7 +2527,7 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
           pack.segments.forEach((i, k) => save(k, sections[k], a));
           const out = withBestOpen(accepted);
           // returned now only when the notes it makes can be published; otherwise the retries go on (Codex r8)
-          if (!budget.usable || pack.segments.every((i, k) => budget.usable(out.sections[k], i))) {
+          if (out.spliceAt.includes(a) && (!budget.usable || pack.segments.every((i, k) => budget.usable(out.sections[k], i)))) {
             log(`${tag}: the corrected answer is only its open-items list; it joins the earlier notes`);
             joinedAt = a;
             return ret(out);
@@ -2592,7 +2592,8 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
         }
         if (openAsked) {
           accepted = { at: a, sections: sections.slice(), usage: data.usage || {}, why: 'open-items' };
-          listOnly = segs.length === 1 && (!budget.usable || budget.usable(budget.withoutOpen(sections[0]), pack.segments[0]));
+          const seg = pack.segments[0], bare = budget.withoutOpen(sections[0]);
+          listOnly = segs.length === 1 && (budget.usable ? budget.usable(bare, seg) : bare.length >= minNoteChars(materialOf(parts[seg]).length));
           pending = `\n\nCORRECTION. ${openWhy.ask} ${listOnly ? `Your notes are kept as they are: answer with the "${OPEN_HEADING}" section alone, its heading and its lines, and nothing before or after it.` : 'Rewrite the notes.'}`;
           pendingModel = res.model;
           // the next call's corpus gets the quotes its own correction shows, never an earlier one (Codex r4)
