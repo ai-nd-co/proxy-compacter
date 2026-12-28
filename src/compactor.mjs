@@ -1701,7 +1701,7 @@ export const answerChunkTokens = (glm) => (glm?.model ? capacityOf(glm, orderOf(
 // so an overloaded primary does not cost every call a failed round trip; then the primary is tried again.
 // Every GLM call passes fetchGlm. Without a fallback model it is fetchJson, unchanged.
 const glmBreaker = new Map();   // model -> { seq: the call order when it tripped, until: when it is tried first again }
-export function resetGlmFallback() { glmBreaker.clear(); glmRecovered.clear(); planOut.clear(); planRecovered.clear(); outageAlarmed.clear(); }
+export function resetGlmFallback() { glmBreaker.clear(); glmRecovered.clear(); planOut.clear(); planRecovered.clear(); outageAlarmed.clear(); partNotes.clear(); }
 // orders calls and trips strictly (a clock can give a call and a later trip the same millisecond)
 let glmSeq = 0;
 const glmRecovered = new Map();   // model -> the seq of its newest answered call
@@ -2634,6 +2634,26 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
         notes: result ? result.sections : null }, log);
     }
   }
+}
+
+// Finished parts, kept across the attempts of one compaction. One part that fails fails the whole compaction (the proxy
+// does not publish half a summary), and the next attempt used to ask for every part again: text a summariser had already
+// written was thrown away and paid for twice. The key is the exact request (system, messages, tools) plus the lengths
+// that decide whether an answer is accepted, so a part is reused only for the very same material and prompt. A part still
+// being written when another one failed is joined, not asked for a second time. A failed part is never kept. In memory
+// only: at most PART_NOTES_MAX parts, none older than PART_NOTES_MS.
+const PART_NOTES_MAX = 64, PART_NOTES_MS = 2 * 3600_000;
+const partNotes = new Map(); // key -> { at, done, p }
+export const partKey = (o) => crypto.createHash('sha256').update(JSON.stringify(o)).digest('hex');
+export async function keepPart(key, make, { now = Date.now() } = {}) {
+  for (const [k, v] of partNotes) if (now - v.at > PART_NOTES_MS) partNotes.delete(k);
+  const had = partNotes.get(key);
+  if (had) { const reused = had.done ? 'finished' : 'running'; return { r: await had.p, reused }; }
+  const entry = { at: now, done: false, p: make() };
+  partNotes.set(key, entry);
+  while (partNotes.size > PART_NOTES_MAX) partNotes.delete(partNotes.keys().next().value);
+  try { const r = await entry.p; entry.done = true; entry.at = Date.now(); return { r, reused: null }; }
+  catch (e) { if (partNotes.get(key) === entry) partNotes.delete(key); throw e; }
 }
 
 async function mapLimit(xs, limit, fn) {
@@ -3771,11 +3791,18 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
     }) };
     calls++;
     try {
-      const r = await glmSummarize(parts, pack, glm, say, sub);
+      const asked = sub.prompt(parts, pack, nativeBudgetChars);
+      const key = partKey({ system: NATIVE_SYSTEM, messages: asked.messages, tools: asked.tools, chars: c.material.length, force });
+      const ask = () => glmSummarize(parts, pack, glm, say, sub);
+      const { r, reused } = glm.keepParts ? await keepPart(key, ask) : { r: await ask(), reused: null };
+      c.key = key;
       c.note = r.sections[0];
       if (r.validated?.[0]) c.validated = r.validated[0];
-      usage.input_tokens += r.usage.input_tokens || 0;
-      usage.output_tokens += r.usage.output_tokens || 0;
+      if (reused) say(`${label}: notes kept from the attempt before (${reused}), not asked for again`);
+      else {
+        usage.input_tokens += r.usage.input_tokens || 0;
+        usage.output_tokens += r.usage.output_tokens || 0;
+      }
     } catch (e) {
       if (e.code === 'TOO_LARGE' && !force) {
         calls--;
@@ -3814,7 +3841,7 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
       note = t.note;
       // the notes must stand on their own once the file list is out: a reply that is mostly a list is not a summary.
       // Measured here, before the open-items section is read, as it was before that section existed (Codex r3).
-      if (note.length < minNoteChars(c.material.length)) { say(`part ${toCall.indexOf(c) + 1}: notes too short once the file list is taken out (${note.length} chars)`); delete c.note; continue; }
+      if (note.length < minNoteChars(c.material.length)) { say(`part ${toCall.indexOf(c) + 1}: notes too short once the file list is taken out (${note.length} chars)`); delete c.note; partNotes.delete(c.key); continue; }
     }
     if (openItems) {
       const o = takeOpenItems(note, prevOpen.length);
@@ -5588,7 +5615,7 @@ export async function recompactWithEnv({ blocks, budgetTokens, log } = {}) {
   }
   const f = foldOldest({ blocks, budgetTokens, log, keepNewest });
   if (process.env.COMPACT_RECOMPACT_GLM !== '1' || estTokensFromChars(renderStack(f.blocks).length) <= budgetTokens) return f;
-  const glm = summarizerFromEnv();
+  const glm = summarizerFromEnv({ keepParts: true });
   if (!cliOnly(glm) && !process.env.GLM_API_KEY) throw new Error('recompactWithEnv: GLM_API_KEY not set');
   const r = await recompactOldest({
     blocks: f.blocks, budgetTokens, log,

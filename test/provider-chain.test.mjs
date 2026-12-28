@@ -212,7 +212,7 @@ test('concurrent parts share the outage: a plan that ran out for one call is ski
   assert.ok(models.length <= 3, 'none after it');
 });
 
-test('all out means no hold at the hard cap: ensureUnder returns at once, the background trigger waits for the window', async () => {
+test('all out: no try at the hard cap is started and ensureUnder returns at once, the background trigger waits for the window', async () => {
   const dir = fs.mkdtempSync(path.join(root, 'store-'));
   const u = (t) => ({ role: 'user', content: [{ type: 'text', text: t }] });
   const a = (t) => ({ role: 'assistant', content: [{ type: 'text', text: t }] });
@@ -231,7 +231,7 @@ test('all out means no hold at the hard cap: ensureUnder returns at once, the ba
   assert.equal(await t.ensureUnder('abc-1', b), null);
   assert.ok(Date.now() - t0 < 200, 'not held');
   assert.equal(compactions, 0, 'no compaction started');
-  assert.equal(logs.filter((x) => /no summariser can answer \(glm, claude-cli out of usage\) until .*forwarded at once/.test(x)).length, 1, logs.join('\n'));
+  assert.equal(logs.filter((x) => /no summariser can answer \(glm, claude-cli out of usage\) until .*stay held/.test(x)).length, 1, logs.join('\n'));
   // the background trigger: no start, next try at the window's end
   const t2 = new Trigger({ store: new RuleStore(fs.mkdtempSync(path.join(root, 'store-'))), trigger: 10, fraction: 0.5, log: () => {},
     compact: async () => { compactions++; return { summary: 'S' }; } });
@@ -709,12 +709,13 @@ test('merge planning along the chain: the merge is planned for the model that an
   assert.equal(claude.prompts.length, 1, 'only the compaction that found GLM out');
 });
 
-// --- the proxy, a real process: every summariser out, a request over the hard cap is forwarded at once -------------
-test('proxy: with no summariser able to answer, a request over the hard cap is forwarded at once, no compaction started', async (t) => {
+// --- the proxy, a real process: every summariser out, a request over the hard cap stays held -------------
+test('proxy: with no summariser able to answer, a request over the hard cap stays held, no compaction started', async (t) => {
   const listen = (srv) => new Promise((r) => srv.listen(0, '127.0.0.1', () => r(srv.address().port)));
   const seen = [];
   const upstream = http.createServer((req, res) => {
     let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
+      if (req.url.includes('count_tokens')) { res.writeHead(404); res.end(); return; }
       seen.push(JSON.parse(b));
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 10 } }));
@@ -735,17 +736,13 @@ test('proxy: with no summariser able to answer, a request over the hard cap is f
   const messages = [{ role: 'user', content: [{ type: 'text', text: 'context' }] }];
   for (let i = 0; i < 20; i++) messages.push({ role: 'assistant', content: [{ type: 'text', text: `answer ${i} ${'x'.repeat(400)}` }] }, { role: 'user', content: [{ type: 'text', text: `question ${i}` }] });
   const body = JSON.stringify({ model: 'm', metadata: { user_id: JSON.stringify({ session_id: 'e2e-out' }) }, tools: [{ name: 'T' }], messages, stream: false });
-  const t0 = Date.now();
-  const status = await new Promise((resolve) => {
-    const req = http.request({ host: '127.0.0.1', port: proxyPort, path: '/v1/messages', method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer test' } },
-      (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
-    req.on('error', () => resolve('error'));
-    req.end(body);
-  });
-  assert.equal(status, 200);
-  assert.ok(Date.now() - t0 < 3000, `forwarded after ${Date.now() - t0} ms`);
-  assert.equal(seen.length, 1);
-  assert.equal(seen[0].messages.length, messages.length, 'forwarded as it came, not compacted');
+  const req = http.request({ host: '127.0.0.1', port: proxyPort, path: '/v1/messages', method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer test' } }, () => {});
+  req.on('error', () => {});
+  req.end(body);
+  await until(() => /over hard cap 2000 \(no summariser can answer\); request held/.test(log));
+  req.destroy();
+  await until(() => /not forwarded/.test(log));
+  assert.equal(seen.length, 0);
   assert.match(log, /no summariser can answer \(glm out of usage, claude-cli not logged in \(CLI_AUTH\)\) until/);
   assert.ok(!log.includes('outage stub: compaction started'), log);
   assert.ok(!/blocking compaction, forwarded estimate/.test(log), log);
