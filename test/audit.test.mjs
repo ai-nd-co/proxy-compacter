@@ -249,17 +249,17 @@ test('proxy: a non-streaming JSON answer that is pretty-printed and newline-ende
 });
 
 test('proxy: a request over the hard cap that cannot be cut is held, and sent once the provider counts it under the cap', async (t) => {
-  let seen = 0, tokens = 2500;
+  let seen = 0, tokens = null;
   const upstream = http.createServer((req, res) => {
     req.resume();
-    if (req.url.includes('count_tokens')) { res.end(JSON.stringify({ input_tokens: tokens })); return; }
+    if (req.url.includes('count_tokens')) { res.statusCode = tokens ? 200 : 503; res.end(JSON.stringify({ input_tokens: tokens })); return; }
     seen++; res.end('{}');
   });
   const { port, state } = await startProxy(t, upstream, { COMPACT_HARD_CAP: '2000', COMPACT_HOLD_RETRY_MS: '100' });
   const request = { ...body(1), messages: body(1).messages.slice(0, 3), system: 'x'.repeat(10000) };
   assert.ok(requestEstimate(request) > 2000, 'the request is over the hard cap');
   const response = post(port, JSON.stringify(request));
-  await until(() => /still ~2500 tokens after try 2, over hard cap 2000/.test(state.log));
+  await until(() => /still ~\d+ tokens after try 2, over hard cap 2000/.test(state.log));
   assert.match(state.log, /no valid cut yet/);
   assert.equal(seen, 0, 'held, not forwarded');
   tokens = 1900;
@@ -305,7 +305,7 @@ test('proxy: a request whose wait for a compaction runs out stays held and goes 
   const upstream = http.createServer((req, res) => {
     let raw = ''; req.on('data', (c) => { raw += c; });
     req.on('end', () => {
-      if (req.url.includes('count_tokens')) { res.writeHead(500); res.end('{}'); return; }
+      if (req.url.includes('count_tokens')) { res.end(JSON.stringify({ input_tokens: Math.round(req.headers['content-length'] / 4) })); return; }
       seen.push(raw.length); res.end('{}');
     });
   });

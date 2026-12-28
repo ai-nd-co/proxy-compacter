@@ -140,10 +140,8 @@ test('blocking deadline covers waiting behind an active background compaction', 
   assert.equal(runs, 1, 'the expired waiter starts no round after the lock is released');
 });
 
-test('the context limit is never below the hard cap, and a late answer to an older request keeps the newer calibration', () => {
+test('a late answer to an older request keeps the newer calibration', () => {
   const store = new RuleStore(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-')));
-  assert.equal(new Trigger({ store, hardCap: 900, contextLimit: 800, log: () => {} }).contextLimit, 900);
-  assert.equal(new Trigger({ store, hardCap: 900, log: () => {} }).contextLimit, 1_000_000);
   const trigger = new Trigger({ store, trigger: 1e9, log: () => {} });
   trigger.onUsage('session', { input_tokens: 1000 }, body(4), 1000, null, { requestAt: 2000 });
   assert.equal(trigger.st('session').scale, 1);
@@ -442,4 +440,15 @@ test('the rule-saved log line names the GLM model(s) that answered, when the com
     const line = logs.find((x) => /rule saved/.test(x));
     assert.match(line, want, line);
   }
+});
+
+test('a real size saved before its estimate was kept still sizes the first request after a restart', () => {
+  const h = 'a'.repeat(64);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pc-'));
+  fs.writeFileSync(path.join(dir, 'calibration.json'), JSON.stringify({ session: { scale: 1.5, applied: h, at: Date.now(), usage: { at: Date.now(), total: 600_000, appliedHash: h } } }));
+  const trigger = new Trigger({ store: new RuleStore(dir), trigger: 1e9, log: () => {} });
+  assert.equal(trigger.st('session').usageSample.est, 400_000);
+  assert.equal(trigger.sizeOf('session', 410_000, h), 615_000);
+  assert.equal(trigger.boundOf('session', 410_000, h), 660_000, 'far under the cap: nobody has to be asked');
+  assert.equal(trigger.boundOf('session', 410_000, 'b'.repeat(64)), 820_000, 'another rule: no real size known');
 });

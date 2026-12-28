@@ -179,3 +179,61 @@ test('a stop during the pause between two tries cuts the caller off instead of l
   await p.exited;
   assert.equal(up.seen.length, 0);
 });
+
+// --- found in the audit of this change ------------------------------------------------------------------------------
+const refusal = (n, max) => ({ status: 400, json: { type: 'error', error: { type: 'invalid_request_error', message: `prompt is too long: ${n} tokens > ${max} maximum` } } });
+
+test('a count belongs to exactly the request it was made for: a smaller one of the same conversation frees nothing', async (t) => {
+  const small = (b) => JSON.stringify(b.messages).includes('small one');
+  const up = await upstream(t, { tokens: (b) => (small(b) ? 900 : 3000), usage: 900 });
+  const p = await proxy(t, up.port, { COMPACT_TEST_FAIL: '99', COMPACT_HOLD_RETRY_MS: '150' });
+  const big = post(p.port, body());
+  await until(() => /after try 1,/.test(p.log));
+  const r = await post(p.port, body().replace('question 20', 'small one 20')).done;   // the same length, another text
+  assert.equal(r.status, 200);
+  await until(() => /after try 4,/.test(p.log));
+  assert.equal(up.seen.length, 1);
+  assert.ok(small(up.seen[0]), 'only the small one went out');
+  assert.equal(big.status, null, 'still held');
+});
+
+test('no count and no real size known: held for a compaction, because the estimate can read half', async (t) => {
+  const up = await upstream(t);                                           // count_tokens answers 500
+  const p = await proxy(t, up.port, { COMPACT_HARD_CAP: '4500' });      // the estimate is ~2,600
+  const r = await post(p.port, body()).done;
+  assert.equal(r.status, 200);
+  assert.equal(up.seen.length, 1);
+  assert.ok(compacted(up.seen[0]));
+  assert.match(p.log, /real size unknown \(count_tokens: HTTP 500\)/);
+});
+
+test('a refused request is never sent a second time, whatever the count says', async (t) => {
+  const up = await upstream(t, { tokens: 100, answer: (n, b) => (compacted(b) ? null : refusal(1000010, 1000000)) });
+  const p = await proxy(t, up.port, { COMPACT_HARD_CAP: '900000', COMPACT_TEST_FAIL: '2' });
+  const r = await post(p.port, body()).done;
+  assert.equal(r.status, 200);
+  assert.deepEqual(up.seen.map(compacted), [false, true]);
+  // nor when the same request comes again: its size is known now
+  assert.equal((await post(p.port, body()).done).status, 200);
+  assert.deepEqual(up.seen.map(compacted), [false, true, true]);
+});
+
+test('a model whose own window is smaller than the cap: its refusal is handed on', async (t) => {
+  const up = await upstream(t, { answer: () => refusal(210000, 200000) });
+  const p = await proxy(t, up.port, { COMPACT_HARD_CAP: '900000' });
+  const r = await post(p.port, body()).done;
+  assert.equal(r.status, 400);
+  assert.match(r.body, /210000 tokens > 200000/);
+  assert.equal(up.seen.length, 1);
+  assert.match(p.log, /ERROR #1 400/, 'and logged');
+});
+
+test('a very long error answer arrives whole', async (t) => {
+  const json = { type: 'error', error: { type: 'invalid_request_error', message: 'bad '.repeat(500000) } };
+  const up = await upstream(t, { answer: () => ({ status: 400, json }) });
+  const p = await proxy(t, up.port, { COMPACT_HARD_CAP: '900000' });
+  const r = await post(p.port, body()).done;
+  assert.equal(r.status, 400);
+  assert.equal(r.cut, false);
+  assert.deepEqual(JSON.parse(r.body), json);
+});

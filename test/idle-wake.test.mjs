@@ -130,7 +130,7 @@ test('a compaction that never finishes is bounded by blockingMs and the request 
   const r = await t.idleWake('k', body(10), { idleMs: 4e6, context: big });
   assert.equal(r.outcome, 'failed');
   assert.ok(Date.now() - t0 < 2000);
-  assert.match(logs.join('\n'), /idle-wake compaction failed: k after \d+\.\d s \(not done within 0 s\); forwarded uncompacted/);
+  assert.match(logs.join('\n'), /idle-wake compaction failed: k after \d+\.\d s \(not done within 0 s\); the request goes on uncompacted unless it is over the hard cap/);
   assert.equal(t.st('k').idleWake, null);
 });
 
