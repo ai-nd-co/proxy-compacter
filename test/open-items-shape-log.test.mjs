@@ -90,14 +90,37 @@ test('shape log: the log line names the reason and line; the ask names the shape
   assert.ok(retry && retry.includes(`(GLM's open items were incomplete ("${OPEN_HEADING}" is not in the asked shape))`), retry);
 });
 
-for (const [name, answer, items] of [['a good list alone', `${OPEN_HEADING}\n- Alice owes a reply`, ['Alice owes a reply']], ['a list that is still wrong', `${OPEN_HEADING}\nNo list at all.`, null]]) {
+// Only the list was wrong: the notes stay whatever comes back, and only its list is taken.
+const openOf = (r) => r.blocks[0].items.find((x) => Array.isArray(x.open))?.open ?? null;
+const PREV = ['Alice owes a reply', 'Bob owes the report'];
+const WRONG = `${BODY}\n${OPEN_HEADING}\n- Carol owes a review\nNo further actions.`;
+const REWRITE = 'Task: another text altogether.\n- a second summary nobody asked for '.padEnd(1500, 'and more of it ');
+for (const [name, answer, want, warned] of [
+  ['a good list alone', `${OPEN_HEADING}\nClosed: E1\n- E2: Bob sent half of the report\n- Carol owes a second review`, ['Bob sent half of the report', 'Carol owes a second review'], false],
+  ['a whole new summary with a good list', `${REWRITE}\n${OPEN_HEADING}\nClosed: E1\n- Carol owes a second review`, ['Bob owes the report', 'Carol owes a second review'], false],
+  ['closures and nothing open, although the excerpt reads as having open items', `${OPEN_HEADING}\nClosed: E1\n- none`, ['Bob owes the report'], true],
+  ['a list that is still wrong', `${OPEN_HEADING}\nNo list at all.`, null, true],
+  ['a long list under another heading', `### Open items\n${'- Dave owes a very long answer to a question\n'.repeat(40)}`, null, true],
+]) {
   test(`only the open items were wrong, the correction answers with ${name}: the first notes are published, two calls in all`, async () => {
-    const { glm, calls } = glmSeq([`${BODY}\n${OPEN_HEADING}\n- Alice owes a reply\nNo further actions.`, answer]);
+    const { glm, calls } = glmSeq([WRONG, answer]);
     const logs = [], ms = span();
-    const r = await compact({ messages: ms, keepHead: 2, cut: ms.length, glm, layout: 3, archive: ARCH, openItems: [], log: (m) => logs.push(m) });
+    const r = await compact({ messages: ms, keepHead: 2, cut: ms.length, glm, layout: 3, archive: ARCH, openItems: PREV, log: (m) => logs.push(m) });
     assert.equal(calls.length, 2, logs.join('\n'));
-    assert.ok(r.summary.includes(BODY.trim().slice(0, 200)), 'the first notes, word for word');
-    if (items) for (const x of items) assert.ok(r.summary.includes(x));
-    else assert.ok(logs.some((l) => /WARNING open items still incomplete after the correction; keeping the notes/.test(l)), logs.join('\n'));
+    assert.ok(r.summary.includes(BODY.trim()), 'the first notes, word for word');
+    assert.ok(!/another text altogether|Dave owes/.test(r.summary), 'nothing but the list of the second answer');
+    if (want) assert.deepEqual(openOf(r), want);
+    else for (const x of PREV) assert.ok(openOf(r).includes(x), 'every carried item stays');
+    assert.equal(logs.some((l) => /WARNING open items still incomplete after the correction; keeping the notes/.test(l)), warned, logs.join('\n'));
+    assert.equal(logs.some((l) => /corrected open-items list joins the earlier notes/.test(l)), !!want, logs.join('\n'));
   });
 }
+
+test('notes too short to publish without their wrong list are written again, not the list alone', async () => {
+  const { glm, calls } = glmSeq([`Task: watch.\n${OPEN_HEADING}\n- E2: ${'Bob said yes '.repeat(60)}\n- E2: Bob said no`, `${BODY}\n${OPEN_HEADING}\n- E2: Bob said no`]);
+  const ms = span();
+  const r = await compact({ messages: ms, keepHead: 2, cut: ms.length, glm, layout: 3, pickFiles: 3, archive: ARCH, openItems: PREV });
+  assert.ok(lastText(calls[1]).includes('Rewrite the notes.'));
+  assert.ok(r.summary.includes(BODY.trim()));
+  assert.deepEqual(openOf(r), ['Alice owes a reply', 'Bob said no']);
+});
