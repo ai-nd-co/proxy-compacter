@@ -34,13 +34,30 @@ keepHead, cut, fraction })` is the same with GLM taken from the environment (`GL
 body both, and `COMPACT_TOTAL_TIMEOUT_MS` (default 1500000) bounds the whole compaction, so a
 stalled endpoint fails the swap instead of hanging the client. A blocking request shares one
 `COMPACT_TOTAL_TIMEOUT_MS` deadline across the wait for the session lock and all compaction rounds.
-The blocking deadline uses the default when the setting is unset or non-positive. If the request that
-would be sent still exceeds `COMPACT_HARD_CAP`, it is forwarded as before and logged; Claude Code's own
-compaction is the safety net. Only a main-thread request still estimated over `COMPACT_CONTEXT_LIMIT`
-(default 1000000, the model's real context window, which the API would reject anyway; never below the hard
-cap) while a compaction for it is still running gets a retryable HTTP 529 `overloaded_error`, so that round
-can finish and save a rule for the retry; a retry that finds no newer rule is forwarded, so 529s never loop.
-With no compaction running it is forwarded and the API answers it.
+The blocking deadline uses the default when the setting is unset or non-positive.
+
+A main-thread request over `COMPACT_HARD_CAP` never goes upstream: Claude Code would compact the whole conversation
+itself close to its window, which replaces everything by one short summary. It is held until a compaction has brought it
+under the cap (`holdUntilUnder`):
+- Each try has a deadline of its own. After a failed one the next starts after `COMPACT_HOLD_RETRY_MS` (default 15000),
+  doubling to five minutes, or as soon as the first out-of-usage window ends. The second failed try, and ten minutes of
+  waiting, log an `ALARM`.
+- The wait is silent. Claude Code (2.1.355, measured) leaves a silent request after 305 s and comes back up to ten times,
+  so about 55 minutes in all; its retry joins the compaction that is running, and tries and time are counted per
+  conversation. After that its turn ends with an error and the next message waits again. A 529 would not make it wait:
+  three tries within two seconds, then the turn ends.
+- The size is the last real usage plus the estimated growth since. An estimate can read half, so whenever the request
+  could be over the cap at four times its estimated growth plus 5% of the cap (without a real size under this rule, or when it did
+  not grow: at three times its estimate)
+  the provider counts it first (`/v1/messages/count_tokens`, the caller's own credentials, 30 s at most). Without an
+  answer that upper bound counts, and it is asked again after every failed try. A count belongs to exactly the request
+  it was made for. Gemini requests are not counted: their calibrated estimate decides.
+- A 400 or 413 that says the prompt is too long is not handed on: exactly that request is never sent again, it is held,
+  compacted and sent smaller. A refusal by a model whose own window is smaller than the cap is handed on. If a
+  substitution fails on a request that could be over the cap, the connection is cut and the caller retries.
+- Finished parts of a failed or abandoned compaction are kept in memory for two hours (at most 64), so the next try asks
+  only for the missing ones. A part is reused only for exactly the same text and settings, and
+  after a compaction that completed at most once more. Layouts 2 and 3 only.
 `count_tokens` uses saved rules immediately.
 
 Idle-wake compaction (`COMPACT_IDLE_MIN_TOKENS`, unset = off): a main-thread request (one whose cache breakpoints ask
@@ -53,8 +70,8 @@ That usage survives a restart in `<store>/calibration.json`, kept with idle-wake
 request of it was sent) at least half the threshold, not only those forwarded under a rule: the estimate alone runs well below the real context, and a wake
 right after a restart was otherwise sized too small and let through uncompacted. Another request of the
 same conversation waits for the same compaction; a compaction already running is joined. A failed compaction is tried
-once more; a second failure (or `COMPACT_TOTAL_TIMEOUT_MS`) forwards the request under its current rule and logs
-`idle-wake compaction failed … forwarded uncompacted`. When each conversation was last requested is kept in
+once more; a second failure (or `COMPACT_TOTAL_TIMEOUT_MS`) forwards the request under its current rule, unless it
+is over the hard cap, and logs `idle-wake compaction failed … forwarded uncompacted`. When each conversation was last requested is kept in
 `<store>/idle-seen.json` (refreshed at most once a minute per key); after a restart a conversation with no record is
 not idle. A graceful stop writes what both files' throttles still hold (the last send, the last usage); an arrival held
 in an idle wake is never recorded, so a restart mid-hold leaves the retry idle. The request is held the way the hard-cap path holds one: no bytes go to the client until the upstream
@@ -364,9 +381,8 @@ nothing (as for the busy breaker). The state is in memory and shared by every pa
 two calls that fail busy (out-of-usage answers cost nothing and do not count), so a part's attempts (4) are not
 multiplied by the chain; the back-off before the next attempt honours the `Retry-After` of busy answers only, a spent
 plan's is its window's. When every plan is out, no call is made: one `ALARM … no summariser can answer` line, naming
-each plan's reason, the compaction fails at once (`NO_PROVIDER`), and the trigger does not hold requests over
-the hard cap: they are forwarded, the client's own compaction takes over, and the background trigger tries again when
-the first window ends. The owner digest has a chain of its own (GLM only): GLM out of usage there raises no such ALARM
+each plan's reason, the compaction fails at once (`NO_PROVIDER`), and requests over
+the hard cap stay held and try again when the first window ends, as the background trigger does. The owner digest has a chain of its own (GLM only): GLM out of usage there raises no such ALARM
 and does not count as a failure of the block for its back-off.
 
 **The owner digest runs after the save.** A compaction holds the caller's request, so it uses only digests that are ready

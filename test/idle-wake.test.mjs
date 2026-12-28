@@ -130,7 +130,7 @@ test('a compaction that never finishes is bounded by blockingMs and the request 
   const r = await t.idleWake('k', body(10), { idleMs: 4e6, context: big });
   assert.equal(r.outcome, 'failed');
   assert.ok(Date.now() - t0 < 2000);
-  assert.match(logs.join('\n'), /idle-wake compaction failed: k after \d+\.\d s \(not done within 0 s\); forwarded uncompacted/);
+  assert.match(logs.join('\n'), /idle-wake compaction failed: k after \d+\.\d s \(not done within 0 s\); the request goes on uncompacted unless it is over the hard cap/);
   assert.equal(t.st('k').idleWake, null);
 });
 
@@ -189,12 +189,12 @@ test('restart between requests: the last real context is persisted for a convers
   t.onUsage('k', { input_tokens: 10_000, cache_read_input_tokens: 660_000 }, null, 450_000, null, { requestAt: T });
   await t.settled();
   const saved = JSON.parse(fs.readFileSync(file, 'utf8')).k;
-  assert.deepEqual(saved.usage, { at: T, total: 670_000, appliedHash: null });
+  assert.deepEqual(saved.usage, { at: T, total: 670_000, appliedHash: null, est: 450_000 });
   assert.ok(Math.abs(saved.scale - 670 / 450) < 1e-9);
   assert.equal(saved.applied, null);
   // a restarted proxy has it before the conversation's first request
   const t2 = new Trigger({ store: new RuleStore(dir), idleMinTokens: 500_000, log: () => {} });
-  assert.deepEqual(t2.st('k').usageSample, { at: T, total: 670_000, appliedHash: null });
+  assert.deepEqual(t2.st('k').usageSample, { at: T, total: 670_000, appliedHash: null, est: 450_000 });
   assert.ok(Math.abs(t2.st('k').scale - 670 / 450) < 1e-9);
   assert.equal(t2.st('small').usageSample, undefined);
   assert.equal(t2.st('worker').usageSample, undefined);

@@ -19,7 +19,7 @@ const CAPTURE_DIR = process.env.CAPTURE_DIR || '';
 const USAGE_LOG = process.env.USAGE_LOG || '';
 const CLIENT_KEY_HEADER = 'x-proxy-compacter-key';
 const HOP = new Set(['host', 'connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'content-length', 'te', 'trailer', CLIENT_KEY_HEADER, AGENT_HEADER]);
-const positive = (v) => (Number(v) > 0 ? Number(v) : undefined);
+const positive = (v) => (Number(v) > 0 && Number.isFinite(Number(v)) ? Number(v) : undefined);
 
 // The upstream receives the client's credentials: cleartext only to this machine itself.
 const isLoopbackHost = (h) => /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\]|::1)$/i.test(String(h || ''));
@@ -57,6 +57,15 @@ const MAX_BUFFERED = whole(process.env.COMPACT_MAX_BUFFERED_BYTES, 512 * 1024 * 
 let active = 0, buffered = 0;
 // the unauthenticated connectivity checks have their own small budget and a short deadline
 const MAX_HELLO = 8, HELLO_MS = 10_000;
+// what count_tokens accepts of a request, and how long its answer is waited for
+const COUNT_FIELDS = ['model', 'system', 'messages', 'tools', 'tool_choice', 'thinking'], COUNT_MS = 30_000;
+// a provider's answer that the request is over the model's context window, with the size it counted when it says so
+const TOO_LONG = /prompt is too long|input token count.{0,40}exceeds/i, TOO_LONG_TOKENS = /(\d{5,})\s*tokens?\s*>|token count \(?(\d{5,})/i;
+// what such a refusal says: how long the request is (or that much and more, when it gives no number) and, if stated, the most it may be
+const statedSize = (text, limit) => {
+  const m = TOO_LONG_TOKENS.exec(text), n = m ? Number(m[1] ?? m[2]) : NaN, max = />\s*(\d{5,})/.exec(text);
+  return { size: n, tokens: Math.max(Number.isFinite(n) ? n : 0, limit + 1), max: max ? Number(max[1]) : Infinity };
+};
 let hellos = 0;
 // The Host a local client sends (a DNS-rebound page sends its own name), and no browser: a page's request carries Origin
 // or Sec-Fetch-Site/Dest/User (Node's own fetch sends only Sec-Fetch-Mode, which is allowed).
@@ -129,9 +138,10 @@ const trigger = store && new Trigger({
   // Earliest start for the growth-based headroom; unset = the trigger itself (no earlier start).
   triggerFloor: positive(process.env.COMPACT_TRIGGER_FLOOR),
   fraction: Number(process.env.COMPACT_FRACTION || 0.5),
-  hardCap: Number(process.env.COMPACT_HARD_CAP || 900_000),
-  // The model's real context window: a request estimated over it while its compaction runs gets a 529 (see refuse()).
-  contextLimit: positive(process.env.COMPACT_CONTEXT_LIMIT) ?? 1_000_000,
+  hardCap: positive(process.env.COMPACT_HARD_CAP) ?? 900_000,
+  // The model's real context window: the size a request the provider refused as too long is taken to have at least.
+  // the first pause between two tries of a request held over the hard cap; it doubles up to 5 minutes
+  holdRetryMs: positive(process.env.COMPACT_HOLD_RETRY_MS) ?? 15_000,
   blockingMs: totalTimeoutMs > 0 ? Math.min(2 ** 31 - 1, totalTimeoutMs) : 1_500_000,
   // Index of files each compacted span changed (paths only), after the summary. On unless COMPACT_CHANGED_FILES=0.
   changedFiles: process.env.COMPACT_CHANGED_FILES !== '0',
@@ -164,7 +174,7 @@ const trigger = store && new Trigger({
   openerLeads: String(process.env.COMPACT_OPENER_LEADS || '').split('|').map((x) => x.trim()).filter(Boolean),
 });
 
-// every summariser out of usage: requests over the hard cap are not held for a compaction that cannot be answered
+// every summariser out of usage: a held request makes no call that cannot be answered and tries again when one can
 if (trigger) trigger.outage = compactor?.summarizerOutageWithEnv || null;
 
 let seq = 0;
@@ -563,14 +573,86 @@ function handle(req, res, kind) {
     chunks.length = 0;
     let body = received;
     let applied = null, session = null, main = false, rule = null, substitutionFailed = false, env = null, binding = false, parsed = null;
-    let fwdEst = 0, requestAt, idleTracked = false, holdDeadline;
-    // Over the model's real context window the API rejects the request anyway. While a compaction for this conversation
-    // is still running, a retryable 529 lets it publish its rule for the retry. With none running a retry could never
-    // shrink, so the request is forwarded and the API answers it (no retry loop while GLM is down). Side requests get
-    // no blocking compaction and are always forwarded. At most one refusal per rule state: a retry that finds no newer
-    // rule than the refused attempt (a round that failed, a stale calibration) is forwarded, so 529s cannot loop.
-    const refuse = () => main && fwdEst * trigger.st(session).scale > trigger.contextLimit && Boolean(trigger.st(session).lock)
-      && trigger.st(session).refusedUnder !== ruleIdOf(rule);
+    let fwdEst = 0, requestAt, idleTracked = false;
+    // A main request over the hard cap is never sent on: it waits until a compaction has brought it under (owner's rule;
+    // the client's own compaction would replace the whole conversation by one short summary). hold() is that wait.
+    // The wait is silent: Claude Code leaves after 305 s without a byte and comes back, up to ten times (measured on
+    // 2.1.355), and its retry joins the compaction that is running. A 529 is no way to make it wait: three tries within
+    // two seconds, then the turn ends with an error.
+    const upstreamHeaders = (buf, bind) => {
+      const headers = {};
+      for (const [k, v] of Object.entries(req.headers)) if (!HOP.has(k)) headers[k] = v;
+      headers['content-length'] = buf.length;
+      delete headers['accept-encoding']; // the usage tee reads the stream
+      if (isMsg && betaSent(bind, headers['anthropic-beta']) && !hasBeta(headers['anthropic-beta']))
+        headers['anthropic-beta'] = headers['anthropic-beta'] ? `${headers['anthropic-beta']},${BINDING_BETA}` : BINDING_BETA;
+      return headers;
+    };
+    // The provider's own count of what would be sent, with the caller's credentials (free of charge); null when it cannot
+    // say. Anthropic requests only.
+    const countReal = async (cand) => {
+      if (clientGone || released) return null;
+      let out = null, stop = () => {};
+      try {
+        const o = JSON.parse(cand.body), pick = {};
+        for (const k of COUNT_FIELDS) if (o[k] !== undefined) pick[k] = o[k];
+        const buf = Buffer.from(JSON.stringify(pick));
+        out = await new Promise((resolve) => {
+          const r = (UPSTREAM.protocol === 'http:' ? http : https).request({ hostname: UPSTREAM_HOST, port: UPSTREAM.port || (UPSTREAM.protocol === 'http:' ? 80 : 443),
+            path: req.url.replace(/^\/v1\/messages/, '/v1/messages/count_tokens'), method: 'POST', headers: upstreamHeaders(buf, cand.binding) }, (ur) => {
+            let t = '';
+            ur.on('data', (c) => { if (t.length < 65536) t += c; });
+            ur.on('error', () => resolve({ why: 'reset' }));
+            ur.on('end', () => {
+              if (ur.statusCode !== 200 && TOO_LONG.test(t)) { const x = statedSize(t, trigger.hardCap); resolve({ tokens: x.max < trigger.hardCap && x.size > 0 ? x.size : x.tokens }); return; }
+              try { const v = JSON.parse(t).input_tokens; resolve(ur.statusCode === 200 && Number.isSafeInteger(v) && v > 0 ? { tokens: v } : { why: `HTTP ${ur.statusCode}` }); } catch { resolve({ why: `HTTP ${ur.statusCode}` }); }
+            });
+          });
+          // for the whole answer, however slowly it comes; ended early when the caller leaves
+          const timer = setTimeout(() => { r.destroy(); resolve({ why: 'timed out' }); }, COUNT_MS);
+          const left = () => { r.destroy(); resolve({ why: 'the caller left' }); };
+          res.once('close', left);
+          stop = () => { clearTimeout(timer); res.off('close', left); };
+          r.on('error', (e) => resolve({ why: e.code || e.name }));
+          r.end(buf);
+        });
+      } catch (e) { out = { why: e?.name || 'error' }; } finally { stop(); }
+      if (!Number.isFinite(out?.tokens)) { console.error(`#${n} ${session}: real size unknown (count_tokens: ${out?.why}); counted as the most it can be`); return null; }
+      out.tokens = trigger.noteCount(fpOf(cand), out.tokens);
+      console.error(`#${n} ${session}: counted by the provider: ${out.tokens} tokens (estimate ${Math.ceil(cand.estimate)})`);
+      return out.tokens;
+    };
+    const fpOf = (cand) => (cand.fp ??= crypto.createHash('sha256').update(cand.body).digest('hex'));
+    // What is known of the size of exactly this request: stated by the provider, or, when it would not say, the most it
+    // can be. null: not asked yet.
+    const bounded = new Map();
+    const known = (cand) => trigger.counted.get(fpOf(cand)) ?? bounded.get(fpOf(cand)) ?? null;
+    // the stated size; asked once per request, and again after every failed try as long as there was no answer
+    const stated = async (cand) => trigger.counted.get(fpOf(cand)) ?? countReal(cand);
+    // Whether a request may not go yet. When it could be over the cap, the provider counts it first.
+    const overCap = async (cand) => {
+      const hash = ruleIdOf(cand.rule), size = trigger.sizeOf(session, cand.estimate, hash);
+      const most = Math.max(size, trigger.boundOf(session, cand.estimate, hash));
+      if (most <= trigger.hardCap && !trigger.counted.has(trigger.counted.size ? fpOf(cand) : '')) return false;
+      const n = await stated(cand);
+      if (Number.isFinite(n)) return n > trigger.hardCap;
+      bounded.set(fpOf(cand), most);
+      return true;
+    };
+    // the request to send, under the cap; null: the caller left or was cut off
+    const hold = async () => {
+      for (;;) {
+        const outcome = await trigger.holdUntilUnder(session, parsed, (candidate) => prepare(candidate).estimate,
+          { gone: () => clientGone || released, quit: () => stopping, measure: () => stated(prepare(matched())), real: (candidate) => known(prepare(candidate)) });
+        if (outcome === 'gone') { console.error(`#${n} caller disconnected during compaction; not forwarded`); return null; }
+        if (outcome === 'quit') { console.error(`#${n} held request cut off at stop; the caller retries it`); res.destroy(); return null; }
+        // Rules and thinking journals may have changed while the request was waiting.
+        prepared = undefined;
+        const cand = prepare(matched());
+        if (!await overCap(cand)) { if (clientGone || released) return null; return cand; }
+      }
+    };
+    let prepare = null, prepared, preparedFor, matched = null, sentFp = null;
     const messagePath = req.method === 'POST' && /^\/v1\/messages(\/count_tokens)?(?:\?|$)/.exec(req.url);
     const isMsg = Boolean(messagePath);
     const isCount = Boolean(messagePath?.[1]);
@@ -581,9 +663,8 @@ function handle(req, res, kind) {
         if (session) trigger?.noteAgent(session, req.headers[AGENT_HEADER], parsed);
         main = !isCount && isMainThread(parsed);
         const betas = String(req.headers['anthropic-beta'] || '').split(',').map((b) => b.trim());
-        const matched = () => store && Array.isArray(parsed.messages) ? store.matchAny(parsed.messages, session)?.rule || null : null;
-        let prepared, preparedFor;
-        const prepare = (candidate) => {
+        matched = () => store && Array.isArray(parsed.messages) ? store.matchAny(parsed.messages, session)?.rule || null : null;
+        prepare = (candidate) => {
           if (prepared && candidate === preparedFor) return prepared;
           const next = substitute(received, parsed, session, betas, candidate);
           preparedFor = candidate;
@@ -604,53 +685,45 @@ function handle(req, res, kind) {
             const st = trigger.st(session), u = st.usageSample;
             return u && u.appliedHash === ruleIdOf(next.rule) ? { tokens: u.total, source: 'usage' } : { tokens: next.estimate * st.scale, source: 'estimate' };
           };
-          // one hold budget (COMPACT_TOTAL_TIMEOUT_MS) for the idle wake and a hard-cap compaction after it
           const deadline = performance.now() + trigger.blockingMs;
           const woke = await trigger.idleWake(session, parsed, { idleMs, context, deadline })
             .catch((e) => { console.error(`#${n} idle-wake compaction failed: ${e.message}; forwarded uncompacted`); return null; });
           if (woke) {
-            holdDeadline = deadline;
             if (clientGone || released) { console.error(`#${n} caller disconnected during idle-wake compaction; not forwarded`); return; }
             prepared = undefined;
             next = prepare(matched());
           }
           idleTracked = true;
         }
-        if (main && compact && next.estimate * trigger.st(session).scale > trigger.hardCap) {
-          await trigger.ensureUnder(session, parsed, (candidate) => prepare(candidate).estimate, holdDeadline)
-            .catch((e) => console.error(`#${n} blocking compaction failed: ${e.message}`));
-          // The caller may have given up (timeout) while this request waited on a blocking compaction. Forwarding it
-          // now would be a full-size call whose answer nobody receives; its retry gets the new rule instead.
-          if (clientGone || released) { console.error(`#${n} caller disconnected during compaction; not forwarded`); return; }
-          // Rules and thinking journals may have changed while the request was waiting.
-          prepared = undefined;
-          next = prepare(matched());
-        }
+        if (main && compact && await overCap(next)) next = await hold();
+        if (!next || clientGone || released) return;
+        if (main && compact) { trigger.admitted(session); sentFp = () => fpOf(next); }
         ({ body, applied, rule, env = null, binding = false, estimate: fwdEst } = next);
-        if (rule && !refuse()) store.markSubstituted(session);
+        if (rule) store.markSubstituted(session);
         // log only: why a conversation that has rules (or whose session has) matched none
         if (main && !rule && trigger) { try { const d = trigger.diagnoseMiss(session, parsed.messages); if (d) console.error(`note #${n} ${d}`); } catch (e) { console.error(`note #${n} miss diagnostic failed: ${e.message}`); } }
       } catch (e) {
         // Never forward thinking that may be bound to a summary: strip all of it (reasoning lost, request valid).
         // by its kind only: a parse error's message quotes the request
         console.error(`ALARM #${n} substitute failed (${/^[A-Za-z]{1,40}$/.test(e?.name || '') ? e.name : 'error'}); stripping all thinking from the original`);
-        body = received; applied = null; rule = null; binding = false; substitutionFailed = true;
+        body = received; applied = null; rule = null; binding = false; substitutionFailed = true; sentFp = null;
         try { const o = JSON.parse(body); if (Array.isArray(o.messages)) { o.messages = stripAllThinking(o.messages); body = Buffer.from(JSON.stringify(o)); } } catch {}
         if (!isCount && parsed && trigger) {
-          try { fwdEst = requestEstimate(body === received ? parsed : JSON.parse(body)); } catch { fwdEst = 0; }
+          try { fwdEst = requestEstimate(body === received ? parsed : JSON.parse(body)); } catch { fwdEst = Infinity; }
         }
       }
       if (!isCount && parsed && trigger) {
-        const scaled = fwdEst * trigger.st(session).scale;
-        // Over the hard cap the request is forwarded as before: Claude Code's own compaction is the safety net.
-        if (refuse()) {
-          console.error(`#${n} ${session}: forwarded estimate ~${Math.ceil(scaled)} over context limit ${trigger.contextLimit} while a compaction runs; 529`);
-          trigger.st(session).refusedUnder = ruleIdOf(rule);
-          res.writeHead(529, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'Context remains over the model context limit after compaction. Retry the request.' } }));
+        // (a restored history was not measured by overCap)
+        const own = main && compact && trigger.counted.size ? trigger.counted.get(sentFp ? sentFp() : fpOf({ body })) ?? null : null;
+        const size = own ?? (substitutionFailed ? trigger.boundOf(session, fwdEst, null) : trigger.sizeOf(session, fwdEst, ruleIdOf(rule)));
+        if (size > trigger.hardCap && main && compact) {
+          // a failed substitution, or a refusal of the same request that arrived meanwhile: cut off, the caller retries it whole
+          console.error(`ALARM #${n} ${session}: ~${Math.ceil(size)} tokens, over hard cap ${trigger.hardCap}${substitutionFailed ? ', and it could not be substituted' : ''}; not forwarded, the caller retries`);
+          res.destroy();
           return;
         }
-        if (scaled > trigger.hardCap) console.error(`#${n} ${session}: forwarded estimate ~${Math.ceil(scaled)} over hard cap ${trigger.hardCap}${scaled > trigger.contextLimit ? ` and context limit ${trigger.contextLimit}` : ''} after compaction; forwarding — client compaction is the safety net`);
+        if (size > trigger.hardCap) console.error(`#${n} ${session}: forwarded estimate ~${Math.ceil(size)} over hard cap ${trigger.hardCap} (${main ? 'compaction is off' : 'not a main request'})`);
+        if (!Number.isFinite(fwdEst)) fwdEst = 0;
       }
       if (CAPTURE_DIR) try {
         fs.mkdirSync(CAPTURE_DIR, { recursive: true, mode: 0o700 });
@@ -660,44 +733,84 @@ function handle(req, res, kind) {
       } catch (e) { console.error(`capture write failed: ${e.code || e.message}`); }
       console.error(`#${n} ${pathOnly(req.url)} ${body.length}B session=${session} main=${main} applied=${applied}`);
     }
-    const headers = {};
-    for (const [k, v] of Object.entries(req.headers)) if (!HOP.has(k)) headers[k] = v;
-    headers['content-length'] = body.length;
-    delete headers['accept-encoding']; // the usage tee reads the stream
-    if (isMsg && betaSent(binding, headers['anthropic-beta']) && !hasBeta(headers['anthropic-beta']))
-      headers['anthropic-beta'] = headers['anthropic-beta'] ? `${headers['anthropic-beta']},${BINDING_BETA}` : BINDING_BETA;
-    // the caller's connection closed while this request waited: nothing goes upstream
-    if (released) return;
-    up = (UPSTREAM.protocol === 'http:' ? http : https).request({ hostname: UPSTREAM_HOST, port: UPSTREAM.port || (UPSTREAM.protocol === 'http:' ? 80 : 443), path: req.url, method: req.method, headers }, (ur) => {
-      const h = { ...ur.headers };
-      delete h['transfer-encoding']; delete h['connection'];
-      res.writeHead(ur.statusCode, h);
-      if (isMsg && !isCount) usageTee(ur, { n, url: pathOnly(req.url), session, main, applied, ruleApplied: Boolean(rule), substitutionFailed, bytes: body.length, t: new Date().toISOString() },
-        // no new background compaction once stopping: the exit would cut it (the usage is still recorded for the next process)
-        main && trigger ? (u) => {
-          trigger.onUsage(session, u, parsed, fwdEst, ruleIdOf(rule), { requestAt, lastCompactionMs: rule?.made?.ms, start: !stopping });
-        } : null,
-        rule ? (k) => store.addSig(rule, `${k}:${env}`) : null);
-      // The upstream can die after its headers (a reset mid-stream). Unhandled, that 'error' on the response stream
-      // takes the whole process down; handled, only this answer is cut and the client retries it.
-      ur.on('error', (e) => { console.error(`upstream response error #${n}: ${e.code || e.message}`); res.destroy(); });
-      ur.pipe(res);
-    });
-    // Before the answer started: a 502 the client retries. After it started (a reset mid-stream): cut the client's
-    // connection too. Ending it cleanly handed the client a truncated answer as if it were complete.
-    up.on('error', (e) => {
-      console.error(`upstream error #${n}: ${e.code || e.name}`);
-      if (res.headersSent) { res.destroy(); return; }
-      res.writeHead(502); res.end();
-    });
-    // (the caller going away mid-response stops the upstream generation: onDone above)
-    if (rule && !isCount && !appliedRules.has(rule)) {
-      appliedRules.add(rule);
-      console.error(`[compact] ${session}: rule first applied prefixLen=${rule.prefixLen} hash=${applied} request=#${n}`);
-    }
-    // the cache is written when the request goes out: the last-seen time of an idle-wake conversation is recorded here
-    if (idleTracked) trigger.seenSent(session);
-    up.end(body);
+    const send = () => {
+      const headers = upstreamHeaders(body, binding);
+      // the caller's connection closed while this request waited: nothing goes upstream
+      if (released) return;
+      up = (UPSTREAM.protocol === 'http:' ? http : https).request({ hostname: UPSTREAM_HOST, port: UPSTREAM.port || (UPSTREAM.protocol === 'http:' ? 80 : 443), path: req.url, method: req.method, headers }, (ur) => {
+        // The provider counted more than its window: our size was wrong. Handing that answer on makes the client compact
+        // the whole conversation itself; the request waits for our compaction instead and is sent again.
+        if (main && compact && !isCount && (ur.statusCode === 400 || ur.statusCode === 413)) {
+          const got = [];
+          let bytes = 0, passed = false;
+          const meta = { n, url: pathOnly(req.url), session, main, applied, ruleApplied: Boolean(rule), substitutionFailed, bytes: body.length, t: new Date().toISOString() };
+          usageTee(ur, meta, null, null);   // logs the refusal
+          const eh = { ...ur.headers };
+          delete eh['transfer-encoding']; delete eh['connection'];
+          ur.on('error', (e) => { console.error(`upstream response error #${n}: ${e.code || e.message}`); res.destroy(); });
+          ur.on('data', (c) => {
+            bytes += c.length;
+            if (passed) { res.write(c); return; }
+            got.push(c);
+            if (bytes > 1024 * 1024) { passed = true; res.writeHead(ur.statusCode, eh); for (const x of got) res.write(x); got.length = 0; }   // no such refusal is this long
+          });
+          ur.on('end', () => {
+            if (passed) { res.end(); return; }
+            const answer = Buffer.concat(got), text = answer.toString('utf8');
+            // (a model with a window smaller than the cap is not ours to compact for: its answer is handed on)
+            if (TOO_LONG.test(text) && prepare && statedSize(text, trigger.hardCap).max >= trigger.hardCap) {
+              if (substitutionFailed || !sentFp) { console.error(`ALARM #${n} ${session}: refused as too long and it could not be substituted; connection cut, the caller retries`); res.destroy(); return; }
+              resendSmaller(text).catch((e) => { console.error(`#${n} resend failed: ${e?.name || 'error'}`); res.destroy(); });
+              return;
+            }
+            res.writeHead(ur.statusCode, eh);
+            res.end(answer);
+          });
+          return;
+        }
+        const h = { ...ur.headers };
+        delete h['transfer-encoding']; delete h['connection'];
+        res.writeHead(ur.statusCode, h);
+        if (isMsg && !isCount) usageTee(ur, { n, url: pathOnly(req.url), session, main, applied, ruleApplied: Boolean(rule), substitutionFailed, bytes: body.length, t: new Date().toISOString() },
+          // no new background compaction once stopping: the exit would cut it (the usage is still recorded for the next process)
+          main && trigger ? (u) => {
+            trigger.onUsage(session, u, parsed, fwdEst, ruleIdOf(rule), { requestAt, lastCompactionMs: rule?.made?.ms, start: !stopping });
+          } : null,
+          rule ? (k) => store.addSig(rule, `${k}:${env}`) : null);
+        // The upstream can die after its headers (a reset mid-stream). Unhandled, that 'error' on the response stream
+        // takes the whole process down; handled, only this answer is cut and the client retries it.
+        ur.on('error', (e) => { console.error(`upstream response error #${n}: ${e.code || e.message}`); res.destroy(); });
+        ur.pipe(res);
+      });
+      // Before the answer started: a 502 the client retries. After it started (a reset mid-stream): cut the client's
+      // connection too. Ending it cleanly handed the client a truncated answer as if it were complete.
+      up.on('error', (e) => {
+        console.error(`upstream error #${n}: ${e.code || e.name}`);
+        if (res.headersSent) { res.destroy(); return; }
+        res.writeHead(502); res.end();
+      });
+      // (the caller going away mid-response stops the upstream generation: onDone above)
+      if (rule && !isCount && !appliedRules.has(rule)) {
+        appliedRules.add(rule);
+        console.error(`[compact] ${session}: rule first applied prefixLen=${rule.prefixLen} hash=${applied} request=#${n}`);
+      }
+      // the cache is written when the request goes out: the last-seen time of an idle-wake conversation is recorded here
+      if (idleTracked) trigger.seenSent(session);
+      up.end(body);
+    };
+    const resendSmaller = async (text) => {
+      const { size, tokens } = statedSize(text, trigger.hardCap);
+      console.error(`#${n} ${session}: the provider refused the request as too long (${Number.isFinite(size) ? `${size} tokens` : 'size not stated'}); held for a compaction, then sent again`);
+      trigger.noteCount(sentFp(), tokens);   // exactly this request is never sent again
+      const next = await hold();
+      if (!next || clientGone || released) return;
+      trigger.admitted(session);
+      sentFp = () => fpOf(next);
+      ({ body, applied, rule, env = null, binding = false, estimate: fwdEst } = next);
+      if (rule) store.markSubstituted(session);
+      send();
+    };
+    send();
   };
   // the bytes stay charged while this handler still holds the body (a compaction it waits on), however the caller left
   req.on('end', () => { busy = true; run().catch((e) => {
@@ -725,4 +838,4 @@ server.on('checkContinue', (req, res) => {
 });
 server.on('connection', track);
 server.closeIdleConnections = closeIdle; // server.close() calls it
-server.listen(PORT, '127.0.0.1', () => { writeControlFile(); console.error(`proxy on 127.0.0.1:${PORT} -> ${UPSTREAM.origin} store=${process.env.STORE_DIR || 'none (pass-through)'} trigger=${trigger?.trigger} fraction=${trigger?.fraction} hardCap=${trigger?.hardCap} contextLimit=${trigger?.contextLimit} triggerFloor=${trigger?.triggerFloor} minSpan=${trigger?.minSpan}${trigger?.idleMinTokens ? ` idleWake=${trigger.idleMinTokens}@${trigger.idleMs / 1000}s` : ''} maxParallel=${compactor?.summariserSlots?.().limit || "off"} archive=${trigger?.archiveDir || 'off'} changedFiles=${trigger?.changedFiles ? 'on' : 'off'} reads=${trigger?.reads ?? 0} pin=${trigger?.pin ? "on" : "off"}${trigger?.roleDir ? ` roleDir=${trigger.roleDir}` : ''}${Object.keys(trigger?.roots || {}).length ? ` readFirstRoots=${Object.keys(trigger.roots).join(',')}` : ''}${trigger?.readRoots ? ` readRoots=${trigger.readRoots.join(path.delimiter) || 'none'}` : ''} clientKey=${CLIENT_KEY ? 'required' : 'off'} compactor=${process.env.COMPACTOR || 'none'} drain=${DRAIN_MS}`); });
+server.listen(PORT, '127.0.0.1', () => { writeControlFile(); console.error(`proxy on 127.0.0.1:${PORT} -> ${UPSTREAM.origin} store=${process.env.STORE_DIR || 'none (pass-through)'} trigger=${trigger?.trigger} fraction=${trigger?.fraction} hardCap=${trigger?.hardCap} triggerFloor=${trigger?.triggerFloor} minSpan=${trigger?.minSpan}${trigger?.idleMinTokens ? ` idleWake=${trigger.idleMinTokens}@${trigger.idleMs / 1000}s` : ''} maxParallel=${compactor?.summariserSlots?.().limit || "off"} archive=${trigger?.archiveDir || 'off'} changedFiles=${trigger?.changedFiles ? 'on' : 'off'} reads=${trigger?.reads ?? 0} pin=${trigger?.pin ? "on" : "off"}${trigger?.roleDir ? ` roleDir=${trigger.roleDir}` : ''}${Object.keys(trigger?.roots || {}).length ? ` readFirstRoots=${Object.keys(trigger.roots).join(',')}` : ''}${trigger?.readRoots ? ` readRoots=${trigger.readRoots.join(path.delimiter) || 'none'}` : ''} clientKey=${CLIENT_KEY ? 'required' : 'off'} compactor=${process.env.COMPACTOR || 'none'} drain=${DRAIN_MS}`); });

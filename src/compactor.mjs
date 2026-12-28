@@ -1701,7 +1701,7 @@ export const answerChunkTokens = (glm) => (glm?.model ? capacityOf(glm, orderOf(
 // so an overloaded primary does not cost every call a failed round trip; then the primary is tried again.
 // Every GLM call passes fetchGlm. Without a fallback model it is fetchJson, unchanged.
 const glmBreaker = new Map();   // model -> { seq: the call order when it tripped, until: when it is tried first again }
-export function resetGlmFallback() { glmBreaker.clear(); glmRecovered.clear(); planOut.clear(); planRecovered.clear(); outageAlarmed.clear(); }
+export function resetGlmFallback() { glmBreaker.clear(); glmRecovered.clear(); planOut.clear(); planRecovered.clear(); outageAlarmed.clear(); partNotes.clear(); }
 // orders calls and trips strictly (a clock can give a call and a later trip the same millisecond)
 let glmSeq = 0;
 const glmRecovered = new Map();   // model -> the seq of its newest answered call
@@ -1814,7 +1814,7 @@ function alarmOutage(glm, log, tag) {
   const key = plansOf(glm).sort().join(',');   // the same chain in another order is the same outage
   if (out && glm.alarm !== false && !outageAlarmed.has(key)) {
     outageAlarmed.add(key);
-    log(`ALARM ${tag}: no summariser can answer: ${chainOf(glm).map((x) => outOf(glm, x)).filter((w, i, a) => a.findIndex((v) => v.key === w.key) === i).map((w) => `${w.key} ${w.why} until ${iso(w.until)}`).join(', ')}; compactions fail at once and requests over the hard cap are forwarded without waiting, until ${iso(out.until)}`);
+    log(`ALARM ${tag}: no summariser can answer: ${chainOf(glm).map((x) => outOf(glm, x)).filter((w, i, a) => a.findIndex((v) => v.key === w.key) === i).map((w) => `${w.key} ${w.why} until ${iso(w.until)}`).join(', ')}; compactions fail at once and requests over the hard cap stay held, until ${iso(out.until)}`);
   }
 }
 // The models one call tries, in order: `prefer` first (a correction goes to the model whose answer it corrects), then
@@ -2634,6 +2634,31 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
         notes: result ? result.sections : null }, log);
     }
   }
+}
+
+// Finished parts, kept across the attempts of one compaction. One part that fails fails the whole compaction (the proxy
+// does not publish half a summary), and the next attempt used to ask for every part again: text a summariser had already
+// written was thrown away and paid for twice. The key is the exact request (system, messages, tools) plus the lengths
+// and lists that decide whether an answer is accepted, so a part is reused only for the very same material and prompt. A part still
+// being written when another one failed is joined, not asked for a second time. A failed part is never kept. In memory
+// only: at most PART_NOTES_MAX parts, none older than PART_NOTES_MS.
+const PART_NOTES_MAX = 64, PART_NOTES_MS = 2 * 3600_000;
+const partNotes = new Map(); // key -> { at, done, p }
+export const partKey = (o) => crypto.createHash('sha256').update(JSON.stringify(o)).digest('hex');
+export async function keepPart(key, make, { now = Date.now() } = {}) {
+  for (const [k, v] of partNotes) if (now - v.at > PART_NOTES_MS) partNotes.delete(k);
+  const had = partNotes.get(key);
+  if (had) {
+    if (had.last) partNotes.delete(key);
+    const reused = had.done ? 'finished' : 'running';
+    // a running part that then fails was the other attempt's, with its deadline: this attempt asks on its own
+    try { return { r: await had.p, reused }; } catch { return keepPart(key, make); }
+  }
+  const entry = { at: now, done: false, p: make() };
+  partNotes.set(key, entry);
+  while (partNotes.size > PART_NOTES_MAX) partNotes.delete(partNotes.keys().next().value);
+  try { const r = await entry.p; entry.done = true; entry.at = Date.now(); return { r, reused: null }; }
+  catch (e) { if (partNotes.get(key) === entry) partNotes.delete(key); throw e; }
 }
 
 async function mapLimit(xs, limit, fn) {
@@ -3771,11 +3796,21 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
     }) };
     calls++;
     try {
-      const r = await glmSummarize(parts, pack, glm, say, sub);
+      const asked = sub.prompt(parts, pack, nativeBudgetChars);
+      const key = partKey({ system: NATIVE_SYSTEM, messages: asked.messages, tools: asked.tools, chars: c.material.length, force,
+        cap: glmMaxTokensCap(glm.maxTokensCap), layout: openItems ? 3 : 2, pickFiles, prevOpen, cues: openItems?.cues ?? null });
+      if (glm.keepParts instanceof Set) glm.keepParts.add(key);
+      const ask = () => glmSummarize(parts, pack, glm, say, sub);
+      const { r, reused } = glm.keepParts ? await keepPart(key, ask) : { r: await ask(), reused: null };
+      c.key = key;
       c.note = r.sections[0];
+      if (c.note.length < minNoteChars(c.material.length)) partNotes.delete(key);   // nothing worth keeping
       if (r.validated?.[0]) c.validated = r.validated[0];
-      usage.input_tokens += r.usage.input_tokens || 0;
-      usage.output_tokens += r.usage.output_tokens || 0;
+      if (reused) say(`${label}: notes kept from the attempt before (${reused}), not asked for again`);
+      else {
+        usage.input_tokens += r.usage.input_tokens || 0;
+        usage.output_tokens += r.usage.output_tokens || 0;
+      }
     } catch (e) {
       if (e.code === 'TOO_LARGE' && !force) {
         calls--;
@@ -3814,7 +3849,7 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
       note = t.note;
       // the notes must stand on their own once the file list is out: a reply that is mostly a list is not a summary.
       // Measured here, before the open-items section is read, as it was before that section existed (Codex r3).
-      if (note.length < minNoteChars(c.material.length)) { say(`part ${toCall.indexOf(c) + 1}: notes too short once the file list is taken out (${note.length} chars)`); delete c.note; continue; }
+      if (note.length < minNoteChars(c.material.length)) { say(`part ${toCall.indexOf(c) + 1}: notes too short once the file list is taken out (${note.length} chars)`); delete c.note; partNotes.delete(c.key); continue; }
     }
     if (openItems) {
       const o = takeOpenItems(note, prevOpen.length);
@@ -4186,7 +4221,8 @@ async function compactRun({ messages, keepHead, cut, fraction, glm, chunkTokens 
 export async function compactWithEnv({ messages, keepHead, cut, fraction, attachmentOffset, archive, pickFiles, openItems, openAges, openAgedOut, archivesAgedOut, log } = {}) {
   const glm = summarizerForCompaction((m) => { if (typeof log === 'function') log(m); });
   if (!cliOnly(glm) && !process.env.GLM_API_KEY) throw new Error('compactWithEnv: GLM_API_KEY not set');
-  return compact({
+  glm.keepParts = new Set(); // the keys of this compaction's parts
+  const made = await compact({
     messages, keepHead, cut, fraction, log,
     attachmentOffset: attachmentOffset ?? Number(process.env.COMPACT_ATTACHMENT_OFFSET || 0),
     layout: Number(process.env.COMPACT_LAYOUT || 1),
@@ -4205,6 +4241,10 @@ export async function compactWithEnv({ messages, keepHead, cut, fraction, attach
     totalTimeoutMs: Number(process.env.COMPACT_TOTAL_TIMEOUT_MS || 1500000),
     glm,
   });
+  // The caller may still fail to save this result (a full disk), so its parts stay for one more use each. Not longer: a
+  // summary the caller refuses for its content must not come back word for word again and again.
+  for (const k of glm.keepParts) { const x = partNotes.get(k); if (x) x.last = true; }
+  return made;
 }
 
 // COMPACT_OPEN_MAX_AGE: a non-negative decimal integer; unset, empty or anything else is the default, 3
