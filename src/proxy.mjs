@@ -729,8 +729,8 @@ function handle(req, res, kind) {
             ur.on('data', (c) => { if (t.length < 65536) t += c; });
             ur.on('error', () => resolve({ why: 'reset' }));
             ur.on('end', () => {
-              if (ur.statusCode !== 200 && TOO_LONG.test(t)) { resolve({ tokens: statedSize(t, trigger.hardCap).tokens }); return; }
-              try { const v = JSON.parse(t).input_tokens; resolve(ur.statusCode === 200 && Number.isFinite(v) ? { tokens: v } : { why: `HTTP ${ur.statusCode}` }); } catch { resolve({ why: `HTTP ${ur.statusCode}` }); }
+              if (ur.statusCode !== 200 && TOO_LONG.test(t)) { const x = statedSize(t, trigger.hardCap); resolve({ tokens: x.max < trigger.hardCap && x.size > 0 ? x.size : x.tokens }); return; }
+              try { const v = JSON.parse(t).input_tokens; resolve(ur.statusCode === 200 && Number.isSafeInteger(v) && v > 0 ? { tokens: v } : { why: `HTTP ${ur.statusCode}` }); } catch { resolve({ why: `HTTP ${ur.statusCode}` }); }
             });
           });
           // for the whole answer, however slowly it comes; ended early when the caller leaves
@@ -870,7 +870,8 @@ function handle(req, res, kind) {
       }
       if (!isCount && parsed && trigger) {
         // (a restored history was not measured by overCap)
-        const size = substitutionFailed && !isGemini ? trigger.boundOf(session, fwdEst, null) : trigger.sizeOf(session, fwdEst, ruleIdOf(rule), sentFp ? trigger.counted.get(sentFp()) : null);
+        const own = main && compact && trigger.counted.size ? trigger.counted.get(sentFp ? sentFp() : fpOf({ body })) ?? null : null;
+        const size = own ?? (substitutionFailed && !isGemini ? trigger.boundOf(session, fwdEst, null) : trigger.sizeOf(session, fwdEst, ruleIdOf(rule)));
         if (size > trigger.hardCap && main && compact && substitutionFailed) {
           // only a failed substitution gets here (hold() lets nothing else past): cut off, the caller retries it whole
           console.error(`ALARM #${n} ${session}: ~${Math.ceil(size)} tokens, over hard cap ${trigger.hardCap}, and it could not be substituted; not forwarded, the caller retries`);

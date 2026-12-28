@@ -209,13 +209,14 @@ test('no count and no real size known: held for a compaction, because the estima
 
 test('a refused request is never sent a second time, whatever the count says', async (t) => {
   const up = await upstream(t, { tokens: 100, answer: (n, b) => (compacted(b) ? null : refusal(1000010, 1000000)) });
-  const p = await proxy(t, up.port, { COMPACT_HARD_CAP: '900000', COMPACT_TEST_FAIL: '2' });
-  const r = await post(p.port, body()).done;
-  assert.equal(r.status, 200);
-  assert.deepEqual(up.seen.map(compacted), [false, true]);
-  // nor when the same request comes again: its size is known now
-  assert.equal((await post(p.port, body()).done).status, 200);
-  assert.deepEqual(up.seen.map(compacted), [false, true, true]);
+  const p = await proxy(t, up.port, { COMPACT_HARD_CAP: '900000', COMPACT_TEST_FAIL: '99' });   // no compaction ever comes
+  const first = post(p.port, body());
+  await until(() => /after try 2,/.test(p.log));
+  first.req.destroy();
+  const again = post(p.port, body());
+  await until(() => /after try 4,/.test(p.log));
+  assert.equal(again.status, null);
+  assert.equal(up.seen.length, 1, 'refused once, sent once');
 });
 
 test('a model whose own window is smaller than the cap: its refusal is handed on', async (t) => {
@@ -226,6 +227,22 @@ test('a model whose own window is smaller than the cap: its refusal is handed on
   assert.match(r.body, /210000 tokens > 200000/);
   assert.equal(up.seen.length, 1);
   assert.match(p.log, /ERROR #1 400/, 'and logged');
+});
+
+test('a count of 0 is no answer', async (t) => {
+  const up = await upstream(t, { tokens: (b) => (compacted(b) ? 700 : 0) });
+  const p = await proxy(t, up.port);
+  assert.equal((await post(p.port, body()).done).status, 200);
+  assert.deepEqual(up.seen.map(compacted), [true]);
+});
+
+test('an edited request of the same length is counted, not measured by the one before', async (t) => {
+  const small = (b) => JSON.stringify(b.messages).includes('small one');
+  const up = await upstream(t, { tokens: (b) => (small(b) ? 900 : compacted(b) ? 700 : 3000), usage: 900 });
+  const p = await proxy(t, up.port);
+  assert.equal((await post(p.port, body().replace('question 20', 'small one 20')).done).status, 200);
+  assert.equal((await post(p.port, body()).done).status, 200);
+  assert.ok(small(up.seen[0]) && compacted(up.seen[1]));
 });
 
 test('a very long error answer arrives whole', async (t) => {

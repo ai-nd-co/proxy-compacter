@@ -2151,8 +2151,9 @@ export class Trigger {
       // a restart keeps the calibration and the stack to carry on (CALIBRATION_FILE)
       const saved = this.calibration().get(session);
       this.state.set(session, { session, lock: null, lastBody: null, nextTryAt: 0, scale: saved?.scale ?? 1, applied: saved?.applied ?? null, hubName: saved?.hubName ?? null });
-      // (a record written before `est` was kept: the calibration came from the same answer, so it gives the estimate back)
-      if (saved?.usage) this.state.get(session).usageSample = { ...saved.usage, est: saved.usage.est ?? saved.usage.total / (saved.scale ?? 1) };
+      // (a record written before `est` was kept: the calibration came from the same answer, so it gives the estimate back,
+      // unless it stands at its limit)
+      if (saved?.usage) this.state.get(session).usageSample = { ...saved.usage, ...(saved.usage.est ? {} : (saved.scale ?? 1) < 4 ? { est: saved.usage.total / (saved.scale ?? 1) } : {}) };
     }
     return this.state.get(session);
   }
@@ -2505,20 +2506,24 @@ export class Trigger {
     return est < u.est ? Math.min(scaled, u.total) : u.total + (est - u.est) * Math.max(1, s.scale);
   }
 
-  // The most a request can really be: an estimate can read half, and what was added since the last real count may be
-  // the part it reads worst. Over the cap by this measure, the provider is asked; when it does not answer, this counts.
+  // The size a request is taken to have at most: over the cap by this, the provider is asked; when it does not answer,
+  // this counts. Measured on 720 live conversations over 100k tokens: the real size was at most 2.17 times the estimate
+  // (1.97 for those over 400k), so three times is the margin. Only a request that grew from the last answered one is
+  // measured from its real size; one that did not grow is a rewind or an edit, and that size says nothing about it.
   boundOf(session, est, hash) {
     const s = this.st(session), u = s.usageSample, scale = Math.max(1, s.scale);
-    if (!u || !(u.est > 0) || !(u.total > 0) || u.appliedHash !== hash) return est * Math.max(2, 1.3 * scale);
-    return u.total + 4 * Math.max(0, est - u.est) * scale;
+    if (!u || !(u.est > 0) || !(u.total > 0) || u.appliedHash !== hash || est <= u.est) return est * Math.max(3, 1.3 * scale);
+    return u.total + 4 * (est - u.est) * scale;
   }
 
   // Sizes the provider stated, by the exact request they belong to: never another request's, and never mixed with the
   // usage of answered requests, which calibrates the estimate.
   noteCount(fp, tokens) {
+    // (a refusal is never replaced by a smaller count that was still on its way)
+    const known = this.counted.get(fp) ?? 0;
     this.counted.delete(fp);
-    this.counted.set(fp, tokens);
-    while (this.counted.size > 256) this.counted.delete(this.counted.keys().next().value);
+    this.counted.set(fp, Math.max(known, tokens));
+    while (this.counted.size > 4096) this.counted.delete(this.counted.keys().next().value);
   }
 
   // Blocking path: compact before forwarding while the substituted request would still exceed the hard cap
@@ -2531,6 +2536,7 @@ export class Trigger {
     // a compaction that cannot be answered is not waited for (live 2026-12-18/19: requests held 2-40 min each)
     if (this.summarizerOut()) return null;
     const work = this.locked(session, async () => {
+      if (gone()) return null;   // the caller left while this waited its turn: its retry has a turn of its own
       let last = null;
       let prevRaw = Infinity;
       let stalled = 0;
