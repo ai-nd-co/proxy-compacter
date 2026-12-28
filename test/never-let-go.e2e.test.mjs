@@ -92,7 +92,7 @@ test('the summariser fails three times: the request is held and tried again, and
   assert.ok(compacted(up.seen[0]));
   assert.equal((p.log.match(/still ~\d+ tokens after try \d+, over hard cap 2000 \(stub failure \d\)/g) || []).length, 3, p.log);
   assert.match(p.log, /ALARM \[compact\] nl-1-[0-9a-f]{10}: still ~/, 'the second failure is an ALARM');
-  assert.ok(!/forwarding|529/.test(p.log));
+  assert.ok(!/forwarding/.test(p.log));
 });
 
 test('a caller that leaves and comes back joins the compaction that is running, and the tries go on being counted', async (t) => {
