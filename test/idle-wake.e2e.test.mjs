@@ -232,7 +232,7 @@ test('restart: a persisted last-seen time keeps idle detection; with no record t
 test('env unset (feature off): an idle, big main conversation is forwarded byte-identical and nothing is recorded', async (t) => {
   const dir = tmp(), mark = path.join(dir, 'mark'), store = path.join(dir, 'store');
   const up = await upstream(t, mark, 5_000_000);
-  const p = await proxy(t, up.port, store, { COMPACT_IDLE_MIN_TOKENS: '', COMPACT_TEST_DELAY_MS: '10', COMPACT_TEST_MARK: mark });
+  const p = await proxy(t, up.port, store, { COMPACT_IDLE_MIN_TOKENS: '', COMPACT_HARD_CAP: '1000000000', COMPACT_TEST_DELAY_MS: '10', COMPACT_TEST_MARK: mark });
   assert.ok(!p.log.includes('idleWake='), 'the startup line is as before');
   const b1 = body({ turns: 20 }), b2 = body({ turns: 21 });
   await post(p.port, b1);
@@ -269,20 +269,18 @@ test('a restart during the hold: the retry is still an idle wake and is compacte
   assert.ok(JSON.stringify(up.seen[0].body.messages).includes('idle stub:'));
 });
 
-test('an idle wake over the hard cap shares one hold budget with the hard-cap path (no second full wait)', async (t) => {
+test('an idle wake over the hard cap whose wait runs out is still held until the compaction is there', async (t) => {
   const dir = tmp(), mark = path.join(dir, 'mark');
   const up = await upstream(t, mark);
-  const p = await proxy(t, up.port, path.join(dir, 'store'), { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TEST_DELAY_MS: '5000',
-    COMPACT_TEST_MARK: mark, COMPACT_TOTAL_TIMEOUT_MS: '500', COMPACT_HARD_CAP: '2000' });
+  const p = await proxy(t, up.port, path.join(dir, 'store'), { COMPACT_IDLE_MIN_TOKENS: '1000', COMPACT_TEST_DELAY_MS: '2500',
+    COMPACT_TEST_MARK: mark, COMPACT_TOTAL_TIMEOUT_MS: '500', COMPACT_HARD_CAP: '2000', COMPACT_HOLD_RETRY_MS: '100' });
   await post(p.port, body({ turns: 3 }));                    // small: under the hard cap, nothing compacted
   await sleep(1300);
-  const t0 = Date.now();
-  const r = await post(p.port, body({ turns: 21 }));         // idle, and over the hard cap; the compactor never finishes in time
-  const waited = Date.now() - t0;
+  const r = await post(p.port, body({ turns: 21 }));         // idle, and over the hard cap
   assert.equal(r.status, 200);
-  assert.match(p.log, /idle-wake compaction failed: iw-1-[0-9a-f]{10} after \d+\.\d s \(not done within 1 s\); forwarded uncompacted/);
-  assert.ok(waited >= 450, `held for the budget (${waited} ms)`);
-  assert.ok(waited < 850, `one 500 ms budget, not two (${waited} ms)`);
+  assert.match(p.log, /idle-wake compaction failed: iw-1-[0-9a-f]{10} after \d+\.\d s \(not done within 1 s\)/);
+  assert.ok(up.seen.at(-1).markAtArrival, 'sent only once the compaction had finished');
+  assert.ok(JSON.stringify(up.seen.at(-1).body.messages).includes('idle stub:'), 'on the compacted conversation');
 });
 
 // Live: every idle wake missed had a proxy restart between the conversation's previous request and the wake. The real

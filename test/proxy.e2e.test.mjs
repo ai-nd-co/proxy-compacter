@@ -42,6 +42,7 @@ test('a caller that times out during a blocking compaction is not forwarded; its
   const seen = [];
   const upstream = http.createServer((req, res) => {
     let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
+      if (req.url.includes('count_tokens')) { res.writeHead(404); res.end(); return; } // the size question, not a forwarded request
       seen.push(JSON.parse(b));
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 10 } }));
@@ -293,6 +294,7 @@ test('tool additions from the compacted span are replayed after the head, only w
   const seen = [];
   const upstream = http.createServer((req, res) => {
     let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
+      if (req.url.includes('count_tokens')) { res.writeHead(404); res.end(); return; } // the size question, not a forwarded request
       seen.push(JSON.parse(b));
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 10 } }));
