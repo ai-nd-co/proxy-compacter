@@ -149,7 +149,7 @@ test('Codex r1 #5: a correction whose saved list is spliced into the earlier not
   const { glm, calls } = glmSeq([BODY, list]);
   const { r, logs } = await run(glm);
   assert.equal(calls.length, 2);
-  assert.ok(logs.some((l) => /mostly lists, no summary; keeping the earlier notes/.test(l)), `setup: the earlier notes are kept (${logs.join('\n')})`);
+  assert.ok(logs.some((l) => /corrected open-items list joins the earlier notes/.test(l)), `setup: the earlier notes are kept (${logs.join('\n')})`);
   assert.deepEqual(notesOf(r), [BODY]);
   assert.ok(r.blocks[0].items.find(isOpenItem).open.includes(ITEMS[0]), 'the correction\'s list is published');
   assert.deepEqual(outcomes(logs), ['1 outcome: used', '2 outcome: used']);
