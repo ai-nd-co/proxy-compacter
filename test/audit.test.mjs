@@ -248,31 +248,24 @@ test('proxy: a non-streaming JSON answer that is pretty-printed and newline-ende
   await until(() => /\[compact\] .*start at ~5000 tokens/.test(state.log));
 });
 
-test('proxy: a request still over the hard cap with no valid cut is forwarded; client compaction is the safety net', async (t) => {
-  let seen = 0;
-  const upstream = http.createServer((req, res) => { seen++; req.resume(); res.end('{}'); });
-  const { port, state } = await startProxy(t, upstream, { COMPACT_HARD_CAP: '2000' });
+test('proxy: a request over the hard cap that cannot be cut is held, and sent once the provider counts it under the cap', async (t) => {
+  let seen = 0, tokens = null;
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    if (req.url.includes('count_tokens')) { res.statusCode = tokens ? 200 : 503; res.end(JSON.stringify({ input_tokens: tokens })); return; }
+    seen++; res.end('{}');
+  });
+  const { port, state } = await startProxy(t, upstream, { COMPACT_HARD_CAP: '2000', COMPACT_HOLD_RETRY_MS: '100' });
   const request = { ...body(1), messages: body(1).messages.slice(0, 3), system: 'x'.repeat(10000) };
   assert.ok(requestEstimate(request) > 2000, 'the request is over the hard cap');
-  const response = await post(port, JSON.stringify(request));
-  assert.equal(response.status, 200);
+  const response = post(port, JSON.stringify(request));
+  await until(() => /still ~\d+ tokens after try 2, over hard cap 2000/.test(state.log));
   assert.match(state.log, /no valid cut yet/);
-  assert.match(state.log, /over hard cap 2000 after compaction; forwarding — client compaction is the safety net/);
-  assert.doesNotMatch(state.log, /over context limit/);
+  assert.equal(seen, 0, 'held, not forwarded');
+  tokens = 1900;
+  assert.equal((await response).status, 200);
+  assert.match(state.log, /really 1900 tokens, not over the hard cap; sent/);
   assert.equal(seen, 1);
-});
-
-test('proxy: a request over the model context limit with no compaction running is forwarded, not refused', async (t) => {
-  let seen = 0;
-  const upstream = http.createServer((req, res) => { seen++; req.resume(); res.end('{}'); });
-  const { port, state } = await startProxy(t, upstream, { COMPACT_HARD_CAP: '2000', COMPACT_CONTEXT_LIMIT: '2500' });
-  const request = { ...body(1), messages: body(1).messages.slice(0, 3), system: 'x'.repeat(10000) };
-  assert.ok(requestEstimate(request) > 2500, 'the request is over the context limit');
-  for (let i = 0; i < 2; i++) assert.equal((await post(port, JSON.stringify(request))).status, 200, 'a retry could never shrink it');
-  assert.match(state.log, /no valid cut yet/);
-  assert.match(state.log, /over hard cap 2000 and context limit 2500 after compaction; forwarding/);
-  assert.doesNotMatch(state.log, /; 529/);
-  assert.equal(seen, 2);
 });
 
 test('proxy: the hard cap measures the substituted body, including its system prompt', async (t) => {
@@ -292,14 +285,14 @@ test('proxy: the hard cap measures the substituted body, including its system pr
   assert.doesNotMatch(state.log, /rule first applied/, 'a token count is not a generation under the rule');
   assert.doesNotMatch(state.log, /over hard cap/);
   assert.equal((await post(port, JSON.stringify(oversized))).status, 200);
-  assert.match(state.log, /#2 .*over hard cap 1500 after compaction; forwarding/);
+  assert.match(state.log, /#2 .*over hard cap 1500 \(compaction is off\)/);
   assert.match(state.log, /rule first applied .* request=#2/);
   assert.ok(requestEstimate(seen[1]) > 1500, 'measured after substitution');
   assert.equal((await post(port, JSON.stringify(b))).status, 200);
   assert.ok(JSON.stringify(seen[2].messages).includes(summary));
   assert.ok(requestEstimate(seen[2]) <= 1500);
   assert.equal((await post(port, JSON.stringify(oversized), '/v1/messages?tag=count_tokens')).status, 200);
-  assert.match(state.log, /#4 .*over hard cap 1500 after compaction/, 'a query string naming count_tokens is still a generation');
+  assert.match(state.log, /#4 .*over hard cap 1500 \(compaction is off\)/, 'a query string naming count_tokens is still a generation');
   assert.equal((await post(port, JSON.stringify(oversized), '/v1/messages/count_tokens?beta=true')).status, 200);
   assert.doesNotMatch(state.log, /#5 .*over hard cap/);
   assert.equal((await post(port, JSON.stringify(oversized))).status, 200);
@@ -307,42 +300,24 @@ test('proxy: the hard cap measures the substituted body, including its system pr
   assert.equal(seen.length, 6);
 });
 
-test('proxy: a timed out blocking request under the context limit is forwarded at full size', async (t) => {
-  let seen = 0;
-  const upstream = http.createServer((req, res) => { seen++; req.resume(); res.end('{}'); });
-  const { port, state } = await startProxy(t, upstream, { COMPACT_HARD_CAP: '2000', COMPACT_TEST_DELAY_MS: '700', COMPACT_TOTAL_TIMEOUT_MS: '100' });
-  assert.equal((await post(port, reqBody(30))).status, 200);
-  assert.equal(seen, 1);
-  assert.doesNotMatch(state.log, /rule saved/);
-  assert.match(state.log, /over hard cap 2000 after compaction; forwarding/);
-  assert.doesNotMatch(state.log, /rule first applied/);
-});
-
-test('proxy: a retry that finds no newer rule than its refused attempt is forwarded, so 529s cannot loop', async (t) => {
-  let seen = 0;
-  const upstream = http.createServer((req, res) => { seen++; req.resume(); res.end('{}'); });
-  const { port, state } = await startProxy(t, upstream, { COMPACT_HARD_CAP: '2000', COMPACT_CONTEXT_LIMIT: '2000', COMPACT_TEST_DELAY_MS: '2000', COMPACT_TOTAL_TIMEOUT_MS: '100' });
-  assert.equal((await post(port, reqBody(30))).status, 529);
-  assert.equal((await post(port, reqBody(30))).status, 200, 'the same round is still running: no second refusal');
-  assert.doesNotMatch(state.log, /rule saved/, 'the retry came before any new rule');
-  assert.equal(seen, 1);
-  assert.equal((state.log.match(/; 529/g) || []).length, 1);
-});
-
-test('proxy: a timed out blocking request over the context limit can retry after the rule is saved, and logs its first application once', async (t) => {
-  let seen = 0;
-  const upstream = http.createServer((req, res) => { seen++; req.resume(); res.end('{}'); });
-  const { port, state } = await startProxy(t, upstream, { COMPACT_HARD_CAP: '2000', COMPACT_CONTEXT_LIMIT: '2000', COMPACT_TEST_DELAY_MS: '700', COMPACT_TOTAL_TIMEOUT_MS: '100' });
-  assert.equal((await post(port, reqBody(30))).status, 529);
-  assert.equal(seen, 0);
-  assert.doesNotMatch(state.log, /rule saved/);
-  await until(() => state.log.includes('rule saved'));
-  assert.doesNotMatch(state.log, /rule first applied/);
-  assert.equal((await post(port, reqBody(30))).status, 200);
-  assert.equal((await post(port, reqBody(30))).status, 200);
-  assert.equal(seen, 2);
+test('proxy: a request whose wait for a compaction runs out stays held and goes out compacted, its rule logged as first applied once', async (t) => {
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    let raw = ''; req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      if (req.url.includes('count_tokens')) { res.end(JSON.stringify({ input_tokens: Math.round(req.headers['content-length'] / 4) })); return; }
+      seen.push(raw.length); res.end('{}');
+    });
+  });
+  const { port, state } = await startProxy(t, upstream, { COMPACT_HARD_CAP: '2000', COMPACT_TEST_DELAY_MS: '700', COMPACT_TOTAL_TIMEOUT_MS: '100', COMPACT_HOLD_RETRY_MS: '50' });
+  const raw = reqBody(30);
+  assert.equal((await post(port, raw)).status, 200);
+  assert.equal(seen.length, 1);
+  assert.ok(seen[0] < raw.length * 0.8, 'the compacted request');
+  assert.match(state.log, /after try 1, over hard cap 2000/);
   const saved = /rule saved prefixLen=(\d+) hash=([a-f0-9]+)/.exec(state.log);
-  assert.match(state.log, new RegExp(`rule first applied prefixLen=${saved[1]} hash=${saved[2]} request=#2`));
+  assert.match(state.log, new RegExp(`rule first applied prefixLen=${saved[1]} hash=${saved[2]} request=#1`));
+  assert.equal((await post(port, raw)).status, 200);
   assert.equal((state.log.match(/rule first applied/g) || []).length, 1);
 });
 

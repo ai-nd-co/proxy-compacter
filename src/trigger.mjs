@@ -1149,6 +1149,8 @@ const IDLE_SEEN_KEEP_MS = 30 * 86_400_000;  // entries older than this are dropp
 export const CALIBRATION_FILE = 'calibration.json';
 const CALIBRATION_WRITE_MS = 60_000;          // written at most once a minute, unless the applied rule changed
 const CALIBRATION_KEEP_MS = 30 * 86_400_000;  // entries older than this are dropped when the file is written
+const HOLD_WAIT_MAX_MS = 300_000;             // the longest pause between two tries of a held request
+const HOLD_ALARM_MS = 600_000;                // a hold this long is an ALARM in the log
 const HELD_RECHECK_MS = 60_000;               // an answer under a rule that does not carry the stack: rechecked after
 // The rules of one stack share their compaction times: each new rule's `compactedAt` is its predecessor's plus its
 // own, and it records its predecessor (`made.from`, ruleId). So `rule` carries the stack of `ref` when it is `ref`, its
@@ -1980,18 +1982,18 @@ export class Trigger {
   // A failure there is logged and the blocks are kept as they were.
   // `changedFiles`: carry an index of the files the compacted span changed (paths only) after the summary.
   // `triggerFloor`: the earliest the growth-based headroom may start a background compaction (default: `trigger`, i.e.
-  // never earlier than the configured trigger). `contextLimit`: the model's real context window; a request estimated
-  // over it is refused by the API anyway, so the proxy answers it with a retryable 529 instead of forwarding it.
+  // never earlier than the configured trigger).
   // `graft` (optional, parseGraftList): the one-time graft list (COMPACT_GRAFT); `validate`: the compactor's
   // validateBlocks, applied to an old rule's blocks and to the grafted stack.
-  constructor({ store, compact, recompact = null, pointers = null, digestLater = null, render = null, dedupe = null, cleanup = null, trigger = 400_000, triggerFloor = trigger, fraction = 0.5, hardCap = 900_000, contextLimit = 1_000_000, blockingMs = 1_500_000, summaryBudget = 150_000, retryMs = 600_000, changedFiles = false, reads = 0, pin = null, roleDir = null, roots = {}, readRoots = null, minSpan = 0, archiveDir = null, graft = null, validate = null, idleSecs = 3600, idleMinTokens = 0, openerLeads = [], log = console.error }) {
+  constructor({ store, compact, recompact = null, pointers = null, digestLater = null, render = null, dedupe = null, cleanup = null, trigger = 400_000, triggerFloor = trigger, fraction = 0.5, hardCap = 900_000, blockingMs = 1_500_000, summaryBudget = 150_000, retryMs = 600_000, holdRetryMs = 15_000, changedFiles = false, reads = 0, pin = null, roleDir = null, roots = {}, readRoots = null, minSpan = 0, archiveDir = null, graft = null, validate = null, idleSecs = 3600, idleMinTokens = 0, openerLeads = [], log = console.error }) {
     this.openerLeads = Array.isArray(openerLeads) ? openerLeads : [];
-    Object.assign(this, { store, compact, recompact, pointers, digestLater, render, dedupe, cleanup, trigger, triggerFloor, fraction, hardCap, blockingMs, summaryBudget, retryMs, changedFiles, reads, pin, roleDir, roots, readRoots, minSpan, archiveDir, validate, log });
+    Object.assign(this, { store, compact, recompact, pointers, digestLater, render, dedupe, cleanup, trigger, triggerFloor, fraction, hardCap, blockingMs, summaryBudget, retryMs, holdRetryMs, changedFiles, reads, pin, roleDir, roots, readRoots, minSpan, archiveDir, validate, log });
+    this.counted = new Map(); // fingerprint of a request as sent -> its real size as the provider stated it
+    this.holds = new Map(); // session -> how long and how often its over-cap requests have waited
     // Idle-wake compaction: off unless `idleMinTokens` > 0 (then nothing below reads or writes the last-seen file).
     this.idleMs = Number(idleSecs) > 0 ? Number(idleSecs) * 1000 : 3_600_000;
     this.idleMinTokens = Number(idleMinTokens) > 0 ? Number(idleMinTokens) : 0;
     // Below the hard cap no blocking compaction would run first, so a refusal could never be cured by a retry.
-    this.contextLimit = Math.max(contextLimit, hardCap);
     this.state = new Map();
     if (graft instanceof Map) {
       this.graft = graft; this.grafting = new Set(); this.graftDone = this.readGraftDone();
@@ -2149,7 +2151,9 @@ export class Trigger {
       // a restart keeps the calibration and the stack to carry on (CALIBRATION_FILE)
       const saved = this.calibration().get(session);
       this.state.set(session, { session, lock: null, lastBody: null, nextTryAt: 0, scale: saved?.scale ?? 1, applied: saved?.applied ?? null, hubName: saved?.hubName ?? null });
-      if (saved?.usage) this.state.get(session).usageSample = { ...saved.usage };
+      // (a record written before `est` was kept: the calibration came from the same answer, so it gives the estimate back,
+      // unless it stands at one of its limits)
+      if (saved?.usage) this.state.get(session).usageSample = { ...saved.usage, ...(saved.usage.est ? {} : saved.scale > 1 && saved.scale < 4 ? { est: saved.usage.total / saved.scale } : {}) };
     }
     return this.state.get(session);
   }
@@ -2171,7 +2175,7 @@ export class Trigger {
         const hubName = typeof v.hubName === 'string' && VALID_HUB_NAME.test(v.hubName) ? v.hubName : null;
         const u = v.usage, rule = u?.appliedHash;
         const usage = u && typeof u === 'object' && Number.isFinite(u.total) && u.total > 0 && Number.isFinite(u.at) && u.at > 0
-          && (rule === null || (typeof rule === 'string' && /^[0-9a-f]{64}$/.test(rule))) ? { at: u.at, total: u.total, appliedHash: rule } : null;
+          && (rule === null || (typeof rule === 'string' && /^[0-9a-f]{64}$/.test(rule))) ? { at: u.at, total: u.total, appliedHash: rule, ...(Number.isFinite(u.est) && u.est > 0 ? { est: u.est } : {}) } : null;
         this.calib.set(k, { scale, applied, at: Number.isFinite(v.at) ? v.at : 0, ...(usage ? { usage } : {}), ...(hubName ? { hubName } : {}) });
       }
     } catch (e) {
@@ -2426,7 +2430,7 @@ export class Trigger {
     let growth = 0;
     if (total > 0 && (!prior || requestAt > prior.at)) {
       if (prior && prior.appliedHash === appliedHash) growth = Math.max(0, (total - prior.total) / (requestAt - prior.at));
-      s.usageSample = { at: requestAt, total, appliedHash };
+      s.usageSample = { at: requestAt, total, appliedHash, ...(fwdEst > 0 ? { est: fwdEst } : {}) };
     }
     // For a conversation forwarded under a rule. With idle-wake compaction on, also for an idle-wake candidate (a
     // 1-hour-cache request of it was sent: `sentAt` in this process, or a last-seen record from an earlier one) never
@@ -2470,7 +2474,7 @@ export class Trigger {
       const plans = o.plans || [];
       const why = plans.length && o.reasons && plans.some((p) => o.reasons[p] && o.reasons[p] !== 'out of usage')
         ? plans.map((p) => `${p} ${o.reasons[p] || 'out of usage'}`).join(', ') : `${plans.join(', ') || 'every provider'} out of usage`;
-      this.log(`[compact] no summariser can answer (${why}) until ${new Date(o.until).toISOString()}: requests over the hard cap are forwarded at once and the client's own compaction takes over; compaction is tried again then`);
+      this.log(`[compact] no summariser can answer (${why}) until ${new Date(o.until).toISOString()}: requests over the hard cap stay held; compaction is tried again then`);
     }
     return o;
   }
@@ -2487,23 +2491,61 @@ export class Trigger {
       + estTokensOf(messages.slice(rule.prefixLen));
   }
 
+  // How big a request of this conversation really is, from its estimate `est` under the rule `hash`. The estimate alone
+  // can be far off in both directions: `scale` lifts one that reads low, but one that reads high (pictures counted as
+  // text: 1.5M estimated, 0.2M real, live 2026-12-13, 482 requests) was never brought down, and a request that is never
+  // let through over the cap must not be held for that. With the last answer's real size under the same rule, only what
+  // was added since is estimated. `real`: the size the provider stated for exactly this request; it always wins.
+  sizeOf(session, est, hash, real = null) {
+    if (Number.isFinite(real)) return real;
+    const s = this.st(session), u = s.usageSample, scaled = est * s.scale;
+    if (!u || !(u.est > 0) || !(u.total > 0)) return scaled;
+    // another rule since: its estimate is wrong in the same direction as the last one was
+    if (u.appliedHash !== hash) return u.total < u.est ? est * Math.max(0.1, u.total / u.est) : scaled;
+    // (a request shorter than that one: a rewind)
+    return est < u.est ? Math.min(scaled, u.total) : u.total + (est - u.est) * Math.max(1, s.scale);
+  }
+
+  // The size a request is taken to have at most: over the cap by this, the provider is asked; when it does not answer,
+  // this counts. Measured on 720 live conversations over 100k tokens: the real size was at most 2.17 times the estimate
+  // (1.97 for those over 400k), so three times is the margin. Only a request that grew from the last answered one is
+  // measured from its real size (plus 5% of the cap, for what an
+  // estimate does not see: every picture counts the same there, so twenty large ones in place of twenty small ones are
+  // no growth); one that did not grow is a rewind or an edit, and that size says nothing about it.
+  boundOf(session, est, hash) {
+    const s = this.st(session), u = s.usageSample, scale = Math.max(1, s.scale);
+    if (!u || !(u.est > 0) || !(u.total > 0) || u.appliedHash !== hash || est <= u.est) return est * Math.max(3, 1.3 * scale);
+    return u.total + 4 * (est - u.est) * scale + this.hardCap * 0.05;
+  }
+
+  // Sizes the provider stated, by the exact request they belong to: never another request's, and never mixed with the
+  // usage of answered requests, which calibrates the estimate.
+  noteCount(fp, tokens) {
+    // (a refusal is never replaced by a smaller count that was still on its way)
+    const known = this.counted.get(fp) ?? 0;
+    this.counted.delete(fp);
+    this.counted.set(fp, Math.max(known, tokens));
+    while (this.counted.size > 4096) this.counted.delete(this.counted.keys().next().value);
+    return Math.max(known, tokens);
+  }
+
   // Blocking path: compact before forwarding while the substituted request would still exceed the hard cap
   // (a resumed huge session, a lost store, a retained tail that outgrew the cap). Returns the last new rule or null.
-  // `deadline` (performance.now() time, optional): a hold already under way for this request (an idle wake) shares its
-  // budget, so an expired hold does not start another full wait.
-  async ensureUnder(session, body, estimate = (rule) => this.forwardedEstimate(body.messages, rule) + overheadEstimate(body), deadline = performance.now() + this.blockingMs) {
+  // `deadline` (performance.now() time): until when this one try is waited for; holdUntilUnder() tries again after it.
+  async ensureUnder(session, body, estimate = (rule) => this.forwardedEstimate(body.messages, rule) + overheadEstimate(body), deadline = performance.now() + this.blockingMs, { real = () => null, gone = () => false } = {}) {
     if (!this.compact) return null;
-    const size = () => estimate(this.store.matchAny(body.messages, session)?.rule || null) * this.st(session).scale;
+    const size = () => { const r = this.store.matchAny(body.messages, session)?.rule || null; return this.sizeOf(session, estimate(r), ruleIdOf(r), real(r)); };
     if (size() <= this.hardCap) return null;
     // a compaction that cannot be answered is not waited for (live 2026-12-18/19: requests held 2-40 min each)
     if (this.summarizerOut()) return null;
     const work = this.locked(session, async () => {
+      if (gone()) return null;   // the caller left while this waited its turn: its retry has a turn of its own
       let last = null;
       let prevRaw = Infinity;
       let stalled = 0;
       for (let i = 0; i < 4 && body && performance.now() < deadline; i++) {
-        const raw = estimate(this.store.matchAny(body.messages, session)?.rule || null);
-        const total = raw * this.st(session).scale;
+        const now = this.store.matchAny(body.messages, session)?.rule || null;
+        const raw = estimate(now), total = this.sizeOf(session, raw, ruleIdOf(now), real(now));
         if (total <= this.hardCap || performance.now() >= deadline) break;
         if (i > 0) {
           if (raw >= prevRaw) stalled++;
@@ -2525,14 +2567,67 @@ export class Trigger {
       const timeout = new Promise((resolve) => {
         const expire = () => {
           const remaining = deadline - performance.now();
-          if (remaining > 0) timer = setTimeout(expire, Math.ceil(remaining));
+          // (a caller that left: a waiter still queued lets go of its history; a running compaction goes on)
+          if (remaining > 0 && !gone()) timer = setTimeout(expire, Math.min(1000, Math.ceil(remaining)));
           else resolve(null);
         };
         expire();
       });
       return await Promise.race([work, timeout]);
-    } finally { clearTimeout(timer); body = null; estimate = null; }
+    } finally { clearTimeout(timer); body = null; estimate = null; real = null; }
   }
+
+  // A request over the hard cap is never sent on as it is (owner's rule): it waits here until a compaction has brought
+  // it under, however often that has to be tried. ensureUnder makes one try with a budget of its own; between tries,
+  // outside the conversation's lock, the wait grows from `holdRetryMs` to HOLD_WAIT_MAX_MS and is cut short when the
+  // first out-of-usage window ends. The only ways out are 'under' (send it), 'gone' (`gone()`: the caller left, its
+  // retry waits again) and 'quit' (`quit()`: this process is stopping; the caller retries against the next one).
+  // `measure()` (optional): the real size of what would be sent, from the provider, or null when it cannot say; asked
+  // only once a try has failed, so an estimate that reads high does not hold a request for good.
+  // The caller leaves and returns every five minutes, so the count of tries and the time held belong to the conversation
+  // (`holds`), not to one request; a hold nobody came back to for HOLD_ALARM_MS is over.
+  async holdUntilUnder(session, body, estimate, { gone = () => false, quit = () => false, measure = null, real = () => null } = {}) {
+    for (const [k, h] of this.holds) if (performance.now() - h.last > HOLD_ALARM_MS && !h.waiting) this.holds.delete(k);
+    const held = this.holds.get(session) || { since: performance.now(), last: 0, tries: 0, waiting: 0, alarmed: false };
+    this.holds.set(session, held);
+    held.waiting++;
+    const over = () => { const r = this.store.matchAny(body.messages, session)?.rule || null; return this.sizeOf(session, estimate(r), ruleIdOf(r), real(r)); };
+    let why = 'its compaction is still running';
+    const alarm = setTimeout(() => {
+      if (held.alarmed) return;
+      held.alarmed = true;
+      this.log(`ALARM [compact] ${session}: a request over the hard cap has been held for ${Math.round(HOLD_ALARM_MS / 60000)} min (${why}); it stays held`);
+    }, Math.max(0, held.since + HOLD_ALARM_MS - performance.now()));
+    alarm.unref?.();
+    const left = async (ms) => { // waits `ms`, or until the caller left
+      const until = performance.now() + ms;
+      while (performance.now() < until && !gone()) await new Promise((r) => { setTimeout(r, Math.min(1000, Math.max(1, until - performance.now()))).unref?.(); });
+    };
+    try {
+      for (;;) {
+        let failed = null, settled = false;
+        const work = this.ensureUnder(session, body, estimate, undefined, { real, gone }).catch((e) => { failed = e?.message ?? String(e); }).finally(() => { settled = true; });
+        while (!settled && !gone()) await Promise.race([work, left(1000)]);
+        if (gone()) return 'gone';
+        let size = over();
+        if (size <= this.hardCap) return 'under';
+        const stated = measure ? await measure() : null;
+        if (gone()) return 'gone';
+        if (Number.isFinite(stated)) { size = stated; if (stated <= this.hardCap) { this.log(`[compact] ${session}: really ${stated} tokens, not over the hard cap; sent`); return 'under'; } }
+        const out = this.summarizerOut();
+        const tries = ++held.tries;
+        why = (failed ?? (out ? 'no summariser can answer' : 'no new summary was published')) + (measure && !Number.isFinite(stated) ? '; the provider did not state the size' : '');
+        let wait = Math.min(HOLD_WAIT_MAX_MS, this.holdRetryMs * 2 ** Math.min(20, tries - 1));
+        if (out) wait = Math.min(wait, Math.max(this.holdRetryMs, out.until - Date.now()));
+        this.log(`${tries === 2 ? 'ALARM ' : ''}[compact] ${session}: still ~${Math.ceil(size)} tokens after try ${tries}, over hard cap ${this.hardCap} (${why}); request held ${Math.round((performance.now() - held.since) / 1000)} s, next try in ${Math.round(wait / 1000)} s`);
+        const until = performance.now() + wait;
+        while (performance.now() < until) { if (gone()) return 'gone'; if (quit()) return 'quit'; await left(Math.min(1000, until - performance.now())); }
+      }
+    } finally { clearTimeout(alarm); held.waiting--; held.last = performance.now(); }
+  }
+
+  // A request of this conversation goes out: whatever was held is over, unless another one of it still waits.
+  admitted(session) { if (!(this.holds.get(session)?.waiting > 0)) this.holds.delete(session); }
 
   // --- idle-wake compaction (COMPACT_IDLE_MIN_TOKENS) ---
   idleSeenFile() { return path.join(this.store.dir, IDLE_SEEN_FILE); }
@@ -2670,7 +2765,7 @@ export class Trigger {
     try { r = await settled; } finally { s.idleWake = null; ref.body = null; }
     const held = Math.round(performance.now() - t0);
     if (r.outcome === 'failed') {
-      this.log(`idle-wake compaction failed: ${session} after ${(held / 1000).toFixed(1)} s (${r.error}); forwarded uncompacted`);
+      this.log(`idle-wake compaction failed: ${session} after ${(held / 1000).toFixed(1)} s (${r.error}); the request goes on uncompacted unless it is over the hard cap`);
     } else if (r.outcome === 'skipped') {
       this.log(`idle-wake compaction: ${session} not compacting after the running compaction: ${r.error}; request waited ${(held / 1000).toFixed(1)} s`);
     } else {
