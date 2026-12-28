@@ -102,5 +102,15 @@ test('through compactWithEnv, as the proxy calls it: kept after a failure, writt
   assert.equal(asked.length, total + 1, 'only the failed part was asked for twice');
   const n = asked.length;
   await go();
-  assert.equal(asked.length - n, total, 'a finished compaction leaves nothing behind');
+  assert.equal(asked.length, n, 'a completed one that could not be saved: once more from the same parts');
+  await go();
+  assert.equal(asked.length - n, total, 'and only once: then everything is written anew');
+});
+
+test('a joined part that fails is asked for by the one that joined', async () => {
+  let fail;
+  const a = keepPart('j', () => new Promise((_, no) => { fail = no; })), b = keepPart('j', async () => 'own');
+  fail(new Error('its deadline'));
+  await assert.rejects(a, /its deadline/);
+  assert.equal((await b).r, 'own');
 });

@@ -2649,6 +2649,7 @@ export async function keepPart(key, make, { now = Date.now() } = {}) {
   for (const [k, v] of partNotes) if (now - v.at > PART_NOTES_MS) partNotes.delete(k);
   const had = partNotes.get(key);
   if (had) {
+    if (had.last) partNotes.delete(key);
     const reused = had.done ? 'finished' : 'running';
     // a running part that then fails was the other attempt's, with its deadline: this attempt asks on its own
     try { return { r: await had.p, reused }; } catch { return keepPart(key, make); }
@@ -3803,6 +3804,7 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
       const { r, reused } = glm.keepParts ? await keepPart(key, ask) : { r: await ask(), reused: null };
       c.key = key;
       c.note = r.sections[0];
+      if (c.note.length < minNoteChars(c.material.length)) partNotes.delete(key);   // nothing worth keeping
       if (r.validated?.[0]) c.validated = r.validated[0];
       if (reused) say(`${label}: notes kept from the attempt before (${reused}), not asked for again`);
       else {
@@ -4239,9 +4241,9 @@ export async function compactWithEnv({ messages, keepHead, cut, fraction, attach
     totalTimeoutMs: Number(process.env.COMPACT_TOTAL_TIMEOUT_MS || 1500000),
     glm,
   });
-  // Kept parts are for the attempt after a failed one. This one is complete: whatever the caller decides about it, the
-  // next compaction writes its own (a block refused for being too long must not come back word for word).
-  for (const k of glm.keepParts) partNotes.delete(k);
+  // The caller may still fail to save this result (a full disk), so its parts stay for one more use each. Not longer: a
+  // summary the caller refuses for its content must not come back word for word again and again.
+  for (const k of glm.keepParts) { const x = partNotes.get(k); if (x) x.last = true; }
   return made;
 }
 

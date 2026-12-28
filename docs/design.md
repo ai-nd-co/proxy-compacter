@@ -47,7 +47,8 @@ under the cap (`holdUntilUnder`):
   conversation. After that its turn ends with an error and the next message waits again. A 529 would not make it wait:
   three tries within two seconds, then the turn ends.
 - The size is the last real usage plus the estimated growth since. An estimate can read half, so whenever the request
-  could be over the cap at four times its estimated growth (without a real size under this rule: at twice its estimate)
+  could be over the cap at four times its estimated growth (without a real size under this rule, or when it did
+  not grow: at three times its estimate)
   the provider counts it first (`/v1/messages/count_tokens`, the caller's own credentials, 30 s at most). Without an
   answer that upper bound counts, and it is asked again after every failed try. A count belongs to exactly the request
   it was made for. Gemini requests are not counted: their calibrated estimate decides.
@@ -56,7 +57,7 @@ under the cap (`holdUntilUnder`):
   substitution fails on a request that could be over the cap, the connection is cut and the caller retries.
 - Finished parts of a failed or abandoned compaction are kept in memory for two hours (at most 64), so the next try asks
   only for the missing ones. A part is reused only for exactly the same text and settings, and
-  a compaction that completes leaves none behind.
+  after a compaction that completed at most once more. Layouts 2 and 3 only.
 `count_tokens` uses saved rules immediately.
 
 Idle-wake compaction (`COMPACT_IDLE_MIN_TOKENS`, unset = off): a main-thread request (one whose cache breakpoints ask
