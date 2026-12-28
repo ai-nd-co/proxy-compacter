@@ -199,12 +199,13 @@ test('a count belongs to exactly the request it was made for: a smaller one of t
 
 test('no count and no real size known: held for a compaction, because the estimate can read half', async (t) => {
   const up = await upstream(t);                                           // count_tokens answers 500
-  const p = await proxy(t, up.port, { COMPACT_HARD_CAP: '4500' });      // the estimate is ~2,600
+  const p = await proxy(t, up.port, { COMPACT_HARD_CAP: '4500', COMPACT_TEST_FAIL: '1' });      // the estimate is ~2,600
   const r = await post(p.port, body()).done;
   assert.equal(r.status, 200);
   assert.equal(up.seen.length, 1);
   assert.ok(compacted(up.seen[0]));
   assert.match(p.log, /real size unknown \(count_tokens: HTTP 500\)/);
+  assert.match(p.log, /after try 1, .*\(stub failure 1; the provider did not state the size\)/, 'both reasons are named');
 });
 
 test('a refused request is never sent a second time, whatever the count says', async (t) => {

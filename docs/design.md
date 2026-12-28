@@ -47,7 +47,7 @@ under the cap (`holdUntilUnder`):
   conversation. After that its turn ends with an error and the next message waits again. A 529 would not make it wait:
   three tries within two seconds, then the turn ends.
 - The size is the last real usage plus the estimated growth since. An estimate can read half, so whenever the request
-  could be over the cap at four times its estimated growth plus 2% of the cap (without a real size under this rule, or when it did
+  could be over the cap at four times its estimated growth plus 5% of the cap (without a real size under this rule, or when it did
   not grow: at three times its estimate)
   the provider counts it first (`/v1/messages/count_tokens`, the caller's own credentials, 30 s at most). Without an
   answer that upper bound counts, and it is asked again after every failed try. A count belongs to exactly the request
