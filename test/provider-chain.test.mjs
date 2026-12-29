@@ -1,6 +1,7 @@
 // The provider chain (src/compactor.mjs, design decision): GLM, then CLI backends, in order; out of usage told from
 // busy; a plan that ran out skipped at once; a part split again for a smaller window; no hold at the hard cap when no
 // provider can answer. Fake GLM responses, in-memory backends and the fake CLIs only: no network, no real CLI.
+import './fixtures/own-tmp.mjs';
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

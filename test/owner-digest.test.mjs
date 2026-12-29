@@ -1,4 +1,5 @@
 // The owner's messages in a folded block as ONE GLM summary per block (design decision).
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';

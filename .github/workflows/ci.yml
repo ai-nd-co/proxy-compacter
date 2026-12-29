@@ -61,8 +61,8 @@ jobs:
       fail-fast: false
       matrix:
         # macOS is off until the org's Actions spending cap resets on 2027-01-01: since 2026-12-14 every macOS job was
-        # cancelled unstarted ("not acquired by Runner of type hosted"). Restore macos-latest here, and the two macOS
-        # checks in the main ruleset, on 01-01. Releases still require macOS (release.yml checks all six test jobs).
+        # cancelled unstarted ("not acquired by Runner of type hosted"). It does not come back on GitHub-hosted
+        # machines after that. Releases still require macOS (release.yml checks all six test jobs).
         os: [ubuntu-latest, windows-latest]
         node: [22, 24]
     runs-on: ${{ matrix.os }}

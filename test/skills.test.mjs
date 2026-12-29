@@ -1,5 +1,6 @@
 // Skills kept in full through a layout-3 compaction (design decision) and replayed as
 // real Skill calls right after the head.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

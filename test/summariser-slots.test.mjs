@@ -1,5 +1,6 @@
 // At most COMPACT_MAX_PARALLEL summariser requests run at once in a process, across conversations and call kinds (live
 // 2026-12-08: six idle-wake compactions at once, two refused by the summariser's request rate limit). Invented fixtures.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

@@ -1,4 +1,5 @@
 // COMPACT_PAIRS_DIR: each part's exact request and raw answers, saved as a file. All text is invented.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

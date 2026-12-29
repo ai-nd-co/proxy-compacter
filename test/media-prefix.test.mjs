@@ -1,5 +1,6 @@
 // Claude Code replaces the oldest images and documents of a long conversation with a text marker once a request
 // carries too many; a rule whose compacted prefix held them must keep matching (task 2026-12-01 image-tolerant prefix).
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
