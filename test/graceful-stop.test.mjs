@@ -1,5 +1,6 @@
 // The real proxy process: SIGTERM stops new connections, lets open requests (streams included) finish, then exits 0.
 // A drain deadline cuts stragglers; idle keep-alive connections never hold the drain open.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';

@@ -1,4 +1,5 @@
 // Idle-wake compaction in the Trigger itself: joining a compaction already in flight, the last-seen record, the gates.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

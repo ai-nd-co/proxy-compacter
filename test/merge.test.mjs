@@ -1,5 +1,6 @@
 // The merge layer (design decision): past the summary budget, ONE GLM call merges
 // every layout-3 block but the newest few into one block; owner messages, skills and archive paths are carried.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

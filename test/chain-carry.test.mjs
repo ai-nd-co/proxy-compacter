@@ -3,6 +3,7 @@
 // moved up one, the conversation's rule stopped matching, and the next compaction started a new stack of 1 block in
 // place of 19. Rules now match with their head lined up, and a compaction that would drop the applied stack is refused.
 // All fixtures are invented.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

@@ -1,6 +1,7 @@
 // The installer CLI with each OS's service manager mocked: the files it writes (unit, plist, task XML, launcher), the
 // commands it runs, config precedence, the GLM key, the routing helpers. A fake proxy answers the health endpoint when
 // the mocked service manager "starts" the service.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

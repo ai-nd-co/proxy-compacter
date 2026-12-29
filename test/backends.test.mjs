@@ -1,5 +1,6 @@
 // Summariser backends (src/backends.mjs): claude-cli and codex-cli against fake CLIs (small node scripts standing in for
 // `claude` and `codex`), never the real ones; and the GLM path byte for byte as before. All fixtures are invented.
+import './fixtures/own-tmp.mjs';
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

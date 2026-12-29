@@ -1,4 +1,5 @@
 // Pinned files: a track's role file re-read in full at every compaction (design decision).
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

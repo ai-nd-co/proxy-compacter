@@ -1,6 +1,7 @@
 // Open items in layout-3 notes (design decision): the notes end with what is still open,
 // the proxy keeps it as a structured list on the block, validates it like the identifiers, and carries it forward until
 // a later part closes an item. All fixtures are invented; no real conversation is used.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

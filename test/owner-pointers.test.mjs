@@ -1,4 +1,5 @@
 // The owner's messages in folded blocks as one-line pointers (design decision).
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

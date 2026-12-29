@@ -1,4 +1,5 @@
 // Regression tests for the whole-implementation audit (2026-10-12). Each one fails on the code before its fix.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';

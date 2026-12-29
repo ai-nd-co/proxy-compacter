@@ -1,5 +1,6 @@
 // The real proxy process against a fake local upstream: a caller that gives up while its request waits on a
 // blocking compaction must not cause a forwarded call; its retry goes through with the new summary.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';

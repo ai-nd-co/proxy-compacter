@@ -2,6 +2,7 @@
 // compactions since it was added or last updated; one that reaches COMPACT_OPEN_MAX_AGE (default 3; 0 = off) leaves the
 // list and is written, as stored, to that compaction's archive under "## Aged-out open items", and the list carries a
 // note naming those archive files and what to search them for. All fixtures are invented.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
