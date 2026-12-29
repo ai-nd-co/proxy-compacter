@@ -450,8 +450,11 @@ each chunk's notes and open items gathered as layout 2 does); layouts 1 and 2 ch
 likewise. A merge is one call over notes and is never split (that would summarize summaries): notes that do not fit are
 not merged and the stack is folded instead. GLM's sizing is unchanged. Known limits: a chunk is cut only before an
 assistant turn, so one very large turn can still pass the target (the call then fails and the compaction with it, as
-any failed call); with several layout-3 chunks each chunk sees the same carried open-items list, and a closure in one
-chunk and an update in another are merged by the existing rank rule. When one part fails, sibling calls already queued still run
+any failed call); with several layout-3 chunks the calls
+run one after the other when the open-items list is on: each chunk is shown the list as the chunk before it left it, so
+what one chunk opened a later one can update or close (asked side by side, an item finished in the later chunk stayed
+open). Such a compaction takes the sum of its calls instead of the longest one. Ages grow by one per compaction, not per
+chunk. Without the list the chunks still run two at a time; when one part fails there, sibling calls already queued still run
 (the existing worker pool), though the compaction is failed.
 
 Isolation limits: codex-cli's sandbox is read-only, not tool-free: the model is asked for text only, but it could still

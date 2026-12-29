@@ -47,7 +47,7 @@ test('a part whose notes turn out too short to use is asked for again, not reuse
   const f = fake((n) => (broken && n === 1 ? list : null));
   const logs = [];
   await run(f.glm, logs, 3, { pickFiles: 5 }).catch(() => {});
-  assert.ok(logs.some((x) => /part 1: notes too short once the file list is taken out/.test(x)), logs.join('\n'));
+  assert.ok(logs.some((x) => /part 1\/\d+: notes too short once the file list is taken out/.test(x)), logs.join('\n'));
   broken = false;
   const before = f.asked.length;
   await run(f.glm, logs, 3, { pickFiles: 5 });
