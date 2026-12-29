@@ -2657,8 +2657,10 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
 // written was thrown away and paid for twice. The key is the exact request (system, messages, tools) plus the lengths
 // and lists that decide whether an answer is accepted, so a part is reused only for the very same material and prompt. A part still
 // being written when another one failed is joined, not asked for a second time. A failed part is never kept. In memory
-// only: at most PART_NOTES_MAX parts, none older than PART_NOTES_MS.
-const PART_NOTES_MAX = 64, PART_NOTES_MS = 2 * 3600_000;
+// only: at most PART_NOTES_MAX parts, none unused for longer than PART_NOTES_MS. The number has to hold every part of the
+// longest span: dropped oldest first, a longer one would lose its first parts before the retry reached them and never
+// finish (the largest request taken in, 128 MiB, makes some hundreds of parts for a 200k window).
+const PART_NOTES_MAX = 1024, PART_NOTES_MS = 2 * 3600_000;
 const partNotes = new Map(); // key -> { at, done, p }
 export const partKey = (o) => crypto.createHash('sha256').update(JSON.stringify(o)).digest('hex');
 export async function keepPart(key, make, { now = Date.now() } = {}) {
@@ -2667,6 +2669,7 @@ export async function keepPart(key, make, { now = Date.now() } = {}) {
   if (had) {
     if (had.last) partNotes.delete(key);
     const reused = had.done ? 'finished' : 'running';
+    if (had.done) had.at = now;   // in use: a compaction of many attempts keeps its first parts
     // a running part that then fails was the other attempt's, with its deadline: this attempt asks on its own
     try { return { r: await had.p, reused }; } catch { return keepPart(key, make); }
   }
@@ -3731,26 +3734,32 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
 
   const usage = { input_tokens: 0, output_tokens: 0 };
   let calls = 0, keptStarved = 0, kept = 0;
-  const prevOpen = openItems ? openItems.prev : [];
+  // What is open so far, in order: `old` = carried in from an earlier compaction, `age` as this one leaves it if nothing
+  // updates it. Each part's answer changes it (foldOpen) before the next part is asked, so a later part is shown what an
+  // earlier part of the same span left open and can close it.
+  let openNow = openItems ? openItems.prev.map((t, i) => ({ t, age: (openItems.prevAges?.[i] ?? 0) + 1, old: true })) : [];
+  let prevOpen = openNow.map((e) => e.t);
   // The carried list is part of what the notes may quote (an item restated with its new state), so it is in the corpus.
   // So are the quotes a correction shows GLM: they come from the material, but from the full text of a message the
   // excerpt may show cut short (Codex r1).
   // (The quotes a correction shows GLM join the corpus in glmSummarize, for the answer to that correction only.)
-  const openContext = prevOpen.length ? `\n${openLabels(prevOpen)}` : '';
-  const openCheck = openItems ? (note) => {
+  const openContext = () => (prevOpen.length ? `\n${openLabels(prevOpen)}` : '');
+  // cues: what reads as open in the part asked about, not in the whole span: another part's promise must not send back an
+  // answer that rightly closes it and lists nothing new
+  const openCheckFor = (cues) => (openItems ? (note) => {
     const t = takeOpenItems(note, prevOpen.length);
     const how = `End the notes with the "${OPEN_HEADING}" section${pickFiles > 0 ? ` (before "${FILES_HEADING}")` : ''} as asked: one bullet per promise to someone, question to a named person, awaited decision or unmet precondition still open at the end of the excerpt, each in one of the forms OWES / ASKED / WAITS / GATE with its last known state; "- none" only if nothing is open.`;
     if (!t.items) return { log: `notes have no "${OPEN_HEADING}" section`, ask: `Your notes have no "${OPEN_HEADING}" section. ${how}` };
     if (t.malformed) return { log: `"${OPEN_HEADING}" is not in the asked shape`, detail: openShapeWhy(t.shape), ask: `Your "${OPEN_HEADING}" section is not in the asked shape: it must hold only "- " bullets (a wrapped bullet indented under it)${prevOpen.length ? ', "- E3: …" updates, and one "Closed:" line with nothing but labels (or "Closed: none")' : ''}. Rewrite the section in that shape.` };
-    if (!t.items.length && !t.replaced.size && openItems.cues.length) {
-      return { log: `"${OPEN_HEADING}" lists nothing new although the excerpt reads as having open items (${openItems.cues.length} cue(s))`,
+    if (!t.items.length && !t.replaced.size && cues.length) {
+      return { log: `"${OPEN_HEADING}" lists nothing new although the excerpt reads as having open items (${cues.length} cue(s))`,
         ask: `Your "${OPEN_HEADING}" section lists nothing new, but the excerpt contains what reads as open commitments or questions, for example: ${
-          openItems.cues.map((q) => `"${q}"`).join('; ')}. Check each: a promise this agent made, a question put to a named person, a decision awaited or a precondition not yet met at the end of the excerpt is an open item and gets a bullet${
+          cues.map((q) => `"${q}"`).join('; ')}. Check each: a promise this agent made, a question put to a named person, a decision awaited or a precondition not yet met at the end of the excerpt is an open item and gets a bullet${
           prevOpen.length ? ' (one already carried as an E item and unchanged needs none)' : ''}. Write "- none" only if every one of them was closed within the excerpt.`,
-        quotes: openItems.cues };
+        quotes: cues };
     }
     return null;
-  } : undefined;
+  } : undefined);
   // the open-items section of a note as written (heading to the next heading), and a note with its section replaced
   // Both by lines, with the same boundaries takeOpenItems reads (a heading may be indented), never by a text search.
   const openSection = (note) => {
@@ -3801,26 +3810,27 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
     const bodyOf = openItems ? (note) => takeOpenItems(pickFiles > 0 ? takeFilePicks(note).note : note, prevOpen.length).note : undefined;
     const usable = pickFiles > 0 ? (note) => takeFilePicks(note).note.length >= minNoteChars(c.material.length) : undefined;
     const withoutOpen = openItems ? (note) => takeOpenItems(note).note : undefined;
-    const sub = { ...budget, system: NATIVE_SYSTEM, budgetChars: nativeBudgetChars, openCheck, bodyOf, usable, openSection, withOpen, withoutOpen, prevCount: prevOpen.length,
+    const cues = openItems ? openItems.cuesOf(c.from, c.to) : null;
+    const sub = { ...budget, system: NATIVE_SYSTEM, budgetChars: nativeBudgetChars, openCheck: openCheckFor(cues), bodyOf, usable, openSection, withOpen, withoutOpen, prevCount: prevOpen.length,
       fitSize: c.tokens, forceFit: force, prompt: (ps, pk, budgetFn) => ({
       messages: frameExcerpt(ex.messages, nativeContext(budget.head, k, chunks.length, pieceText(piece, ' of ')),
         nativeInstruction(c.material.length, budgetFn(c.material.length), k, chunks.length, pieceText(piece, ' of '))
         + (openItems ? openInstruction(prevOpen, pickFiles > 0) : '') + (pickFiles > 0 ? filesInstruction(pickFiles) : '')),
       tools: ex.tools,
-      context: `${ex.corpus}\n${budget.head || ''}${openContext}`,
+      context: `${ex.corpus}\n${budget.head || ''}${openContext()}`,
       text: '',
     }) };
     calls++;
     try {
       const asked = sub.prompt(parts, pack, nativeBudgetChars);
       const key = partKey({ system: NATIVE_SYSTEM, messages: asked.messages, tools: asked.tools, chars: c.material.length, force,
-        cap: glmMaxTokensCap(glm.maxTokensCap), layout: openItems ? 3 : 2, pickFiles, prevOpen, cues: openItems?.cues ?? null });
+        cap: glmMaxTokensCap(glm.maxTokensCap), layout: openItems ? 3 : 2, pickFiles, prevOpen, cues });
       if (glm.keepParts instanceof Set) glm.keepParts.add(key);
       const ask = () => glmSummarize(parts, pack, glm, say, sub);
       const { r, reused } = glm.keepParts ? await keepPart(key, ask) : { r: await ask(), reused: null };
       c.key = key;
       c.note = r.sections[0];
-      if (c.note.length < minNoteChars(c.material.length)) partNotes.delete(key);   // nothing worth keeping
+      if (!c.note.trim()) partNotes.delete(key);   // nothing is left of it: the next attempt asks again
       if (r.validated?.[0]) c.validated = r.validated[0];
       if (reused) say(`${label}: notes kept from the attempt before (${reused}), not asked for again`);
       else {
@@ -3838,26 +3848,25 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
         pieces.forEach(describe);
         say(`${label}: ~${c.tokens} tokens are more than the summariser that answers now holds (about ${e.fit}); split into ${pieces.length} calls for it`);
         c.split = pieces;
-        for (const [j, p] of pieces.entries()) if (p.material.length > smallRunChars) await summarizeChunk(p, k, false, [...piece, { i: j, n: pieces.length }]);
+        for (const [j, p] of pieces.entries()) if (!lost && p.material.length > smallRunChars) await summarizeChunk(p, k, false, [...piece, { i: j, n: pieces.length }]);
         return;
       }
       if (!e.unusable) throw e;     // a real failure fails the whole compaction: the proxy does not swap
       say(`${e.message} — keeping that stretch's material verbatim instead`);
       keptStarved++;
     }
+    if (openItems) { settle(c, label); if (summarizeAll && !c.note) lost = true; }
   };
-  await mapLimit(toCall, concurrency, (c) => summarizeChunk(c, chunks.indexOf(c)));
-  // the pieces of a chunk split again, in its place
-  const flat = (c, called) => (c.split ? c.split.filter((p) => !called || p.material.length > smallRunChars).flatMap((p) => flat(p, called)) : [c]);
-  chunks = chunks.flatMap((c) => flat(c, false));
-  toCall = toCall.flatMap((c) => flat(c, true));
   // The files section is taken out of the notes: the proxy replays those files, so the list would only repeat them.
   // The open-items section is taken out too: it becomes the block's list, rendered at its end.
   let files = null;
-  const closed = new Set(), added = [], replaced = new Map();
-  let openSeen = 0;
-  if (pickFiles > 0 || openItems) for (const c of toCall) {
-    if (!c.note) continue;
+  // a part without usable notes, where every part must have them (layout 3): this compaction is refused below, and the
+  // parts after it are not asked now, their prompt shows the list that part would have changed
+  let lost = false;
+  let openSeen = 0, folded = false, addedCount = 0, merged = 0, closedOld = 0, closedNew = 0, updated = 0;
+  function settle(c, label) {
+    if (!c.note) return;
+    const closed = new Set(), added = [], replaced = new Map();
     let note = c.note;
     if (pickFiles > 0) {
       const t = takeFilePicks(note);
@@ -3865,7 +3874,7 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
       note = t.note;
       // the notes must stand on their own once the file list is out: a reply that is mostly a list is not a summary.
       // Measured here, before the open-items section is read, as it was before that section existed (Codex r3).
-      if (note.length < minNoteChars(c.material.length)) { say(`part ${toCall.indexOf(c) + 1}: notes too short once the file list is taken out (${note.length} chars)`); delete c.note; partNotes.delete(c.key); continue; }
+      if (note.length < minNoteChars(c.material.length)) { say(`${label}: notes too short once the file list is taken out (${note.length} chars)`); delete c.note; partNotes.delete(c.key); return; }
     }
     if (openItems) {
       const o = takeOpenItems(note, prevOpen.length);
@@ -3897,56 +3906,77 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
       if (remarks.length) note = `${note}\n${remarks.join('\n')}`;
     }
     c.note = note;
+    if (!openItems) return;
+    // INVARIANT 2: a new item an earlier answer validated is carried even if the returned list left it out (Codex r12)
+    const fallback = new Set();   // those, for the merge below: an earlier answer's text, older than the returned list's
+    for (const v of c.validated || []) {
+      if (!added.includes(v)) { added.push(v); fallback.add(v); say(`open items: kept an item an earlier answer validated and the last one left out${process.env.COMPACT_LOG_SAMPLES === '1' ? `: ${v.slice(0, 80)}` : ''}`); }
+    }
+    foldOpen({ closed, replaced, added, fallback });
   }
-  // INVARIANT 2: a new item an earlier answer validated is carried even if the returned list left it out (Codex r12)
-  const fallback = new Set();   // those, for the merge below: an earlier answer's text, older than the returned list's
-  if (openItems) for (const c of toCall) for (const v of c.validated || []) {
-    if (!added.includes(v)) { added.push(v); fallback.add(v); say(`open items: kept an item an earlier answer validated and the last one left out${process.env.COMPACT_LOG_SAMPLES === '1' ? `: ${v.slice(0, 80)}` : ''}`); }
-  }
-  // Earlier items not closed, word for word, then the new ones; a new bullet that repeats a carried one is not added
-  // twice. Missing section (after its correction): nothing is closed and nothing added — the compaction goes on.
-  let open = null, openAgeOut = null;
-  if (openItems) {
-    if (toCall.length && !openSeen) say(`WARNING open items: no "${OPEN_HEADING}" section in the notes; carrying the ${prevOpen.length} earlier item(s) unchanged, none added`);
-    // Exact text: case and runs of spaces can tell two names apart (Codex r1, r2). A restated item replaces its old text
-    // where it stands, and stays open even if the Closed line also names it.
-    // A near-identical kinded item (sameOpenItem: kind, parties, identifiers, the same obligation) is one item, in the
-    // earlier one's place (efficiency audit, finding 3); this also folds such duplicates already carried. Its text is the
-    // most current one, by where it came from (Codex r1: never a stale copy over a current one): an explicit "- E n:"
-    // update, then a bullet of the returned list, then an earlier answer's validated bullet, then an untouched carried
-    // item; within one source, the later.
-    let list = [], ages = [];
-    const keys = [], ranks = [];
-    const seen = new Set();
-    let unique = 0, merged = 0;
-    // Age (design decision): compactions since the item was added or last updated. A carried item left as
-    // it was is one older; a new item, and an "- E n:" update that changes its text, are 0. Text that only repeats a
-    // carried item word for word (an update or a bullet identical to it) is no update: it stays as old as that item.
-    const prevAges = openItems?.prevAges || [];
-    const olderBy = new Map();   // a carried item's text -> its age after this compaction, if nothing updates it
-    prevOpen.forEach((t, i) => { const a = (prevAges[i] ?? 0) + 1; if (!olderBy.has(t.trim()) || olderBy.get(t.trim()) > a) olderBy.set(t.trim(), a); });
-    const carried = prevOpen.flatMap((t, i) => (replaced.has(i + 1) ? [[replaced.get(i + 1), 3]] : (closed.has(i + 1) ? [] : [[t, 0]])));
-    for (const [j, [t, rank]] of [...carried, ...added.map((t) => [t, fallback.has(t) ? 1 : 2])].entries()) {
-      const n = t.trim();
+  // One part's answer applied to what was open before it. Earlier items not closed, word for word, then the new ones; a new
+  // bullet that repeats a carried one is not added twice. Exact text: case and runs of spaces can tell two names apart
+  // (Codex r1, r2). A restated item replaces its old text where it stands, and stays open even if the Closed line also
+  // names it. A near-identical kinded item (sameOpenItem: kind, parties, identifiers, the same obligation) is one item, in
+  // the earlier one's place (efficiency audit, finding 3); this also folds such duplicates already carried. Its text is the
+  // most current one, by where it came from (Codex r1: never a stale copy over a current one): an explicit "- E n:" update,
+  // then a bullet of the returned list, then an earlier answer's validated bullet, then an untouched carried item; within
+  // one source, the later. The order holds within one part: what a later part says is newer than all an earlier one said.
+  // Age (design decision): compactions since the item was added or last updated. A carried item left as it was is one
+  // older; a new item, and an "- E n:" update that changes its text, are 0. Text that only repeats a carried item word for
+  // word (an update or a bullet identical to it) is no update: it stays as old as that item.
+  function foldOpen({ closed, replaced, added, fallback }) {
+    folded = true;
+    for (const n of replaced.keys()) closed.delete(n);
+    const olderBy = new Map();   // a carried item's text -> its age, if nothing updates it
+    for (const e of openNow) { const k = e.t.trim(); if (!olderBy.has(k) || olderBy.get(k) > e.age) olderBy.set(k, e.age); }
+    const carried = openNow.flatMap((e, i) => {
+      if (closed.has(i + 1)) {
+        if (e.old) { closedOld++; if (e.updated) updated--; } else closedNew++;
+        return [];
+      }
+      if (!replaced.has(i + 1)) return [{ ...e, rank: 0 }];
+      if (e.old && !e.updated) updated++;
+      return [{ t: replaced.get(i + 1), old: e.old, updated: true, rank: 3 }];
+    });
+    const next = [], seen = new Set();
+    for (const x of [...carried, ...added.map((t) => ({ t, old: false, rank: fallback.has(t) ? 1 : 2 }))]) {
+      const n = x.t.trim();
       if (!n) continue;
-      const age = olderBy.get(n) ?? 0;
       const repeat = seen.has(n);
       seen.add(n);
-      const key = openItemKey(t);
+      const e = { ...x, age: olderBy.get(n) ?? 0, key: openItemKey(x.t) };
       // a kinded item finds its slot by key, an exact repeat included: its source rank still counts (Codex r2: an update
       // restating an earlier copy's text word for word must still win over a stale copy in between)
-      const at = key ? keys.findIndex((k) => sameOpenItem(k, key)) : -1;
-      if (at >= 0) {
+      const slot = e.key && next.find((y) => sameOpenItem(y.key, e.key));
+      if (slot) {
         if (!repeat) merged++;
         // the age goes with the text kept: a losing copy's newer state is not published, so it updates nothing
-        if (rank >= ranks[at]) { list[at] = t; keys[at] = key; ranks[at] = rank; ages[at] = age; }
+        if (e.rank >= slot.rank) Object.assign(slot, { t: e.t, key: e.key, rank: e.rank, age: e.age });
         continue;
       }
-      if (repeat) continue;
-      list.push(t); keys.push(key); ranks.push(rank); ages.push(age);
-      if (j >= carried.length) unique++;
+      if (!repeat) next.push(e);
     }
-    for (const n of replaced.keys()) closed.delete(n);
+    addedCount += added.length;
+    openNow = next;
+    prevOpen = openNow.map((e) => e.t);
+  }
+  // With the open-items list on, the parts are asked in order, one after the other: asked side by side, the later part
+  // never saw what the earlier one had left open, and items finished in it stayed on the list as open.
+  if (openItems) for (const c of toCall) { if (!lost) await summarizeChunk(c, chunks.indexOf(c)); }
+  else await mapLimit(toCall, concurrency, (c) => summarizeChunk(c, chunks.indexOf(c)));
+  // the pieces of a chunk split again, in its place
+  const flat = (c, called) => (c.split ? c.split.filter((p) => !called || p.material.length > smallRunChars).flatMap((p) => flat(p, called)) : [c]);
+  chunks = chunks.flatMap((c) => flat(c, false));
+  toCall = toCall.flatMap((c) => flat(c, true));
+  if (!openItems) toCall.forEach((c, i) => settle(c, `part ${i + 1}`));
+  // Missing section (after its correction): nothing is closed and nothing added; the compaction goes on.
+  let open = null, openAgeOut = null;
+  if (openItems) {
+    if (toCall.length && !openSeen) say(`WARNING open items: no "${OPEN_HEADING}" section in the notes; carrying the ${openItems.prev.length} earlier item(s) unchanged, none added`);
+    if (!folded) foldOpen({ closed: new Set(), replaced: new Map(), added: [], fallback: new Set() });
+    let list = openNow.map((e) => e.t), ages = openNow.map((e) => e.age);
+    const unique = openNow.filter((e) => !e.old).length;
     // Age-out (design decision; COMPACT_OPEN_MAX_AGE, 0 = off): an item that reached maxAge leaves the list
     // and goes, as stored, to this compaction's archive (the proxy writes it there); the list keeps a note pointing to it.
     // The proxy falls back to `full` (nothing aged out) when it cannot write that archive section.
@@ -3964,10 +3994,11 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
     // Nothing is dropped: every item stays in the block's list; past COMPACT_OPEN_SHOWN only the rendering is cut.
     const shown = openShownFromEnv(), overflow = Math.max(0, list.length - shown);
     if (overflow) say(`WARNING open items: ${list.length} open, over ${shown}; the newest ${shown} are shown, the ${overflow} older one(s) stay in the stored list and are carried`);
-    open = { list, carried: prevOpen.length - closed.size, closed: closed.size, added: added.length, unique, merged, overflow, updated: replaced.size, missing: toCall.length > 0 && !openSeen,
+    open = { list, carried: openItems.prev.length - closedOld, closed: closedOld, added: addedCount, unique, merged, overflow, updated,
+      ...(closedNew ? { finishedWithin: closedNew } : {}), missing: toCall.length > 0 && !openSeen,
       ...(maxAge > 0 ? { agedOut: aged.length } : {}) };
     openAgeOut = { maxAge, ages, agedOut, aged, full, prevAgedOut };
-    say(`open items: ${list.length} open (${open.carried} carried, ${replaced.size} of them updated, ${open.closed} closed, ${unique} new${merged ? `, ${merged} near-duplicate(s) merged` : ''}${
+    say(`open items: ${list.length} open (${open.carried} carried, ${updated} of them updated, ${open.closed} closed, ${unique} new${closedNew ? `, ${closedNew} opened and finished within the span` : ''}${merged ? `, ${merged} near-duplicate(s) merged` : ''}${
       aged.length ? `, ${aged.length} aged out (age >= ${maxAge}) to ${path.basename(openItems.archivePath)}` : ''})`);
   }
   for (const c of toCall) {
@@ -4029,7 +4060,7 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
       details: blockItems.filter((it) => it.kind === 'work-detail').length,
       keptForInflation: kept,
       keptForStarvation: keptStarved,
-      ...(open ? { openItems: { open: open.list.length, carried: open.carried, updated: open.updated, closed: open.closed, added: open.added, unique: open.unique, merged: open.merged, overflow: open.overflow, missing: open.missing, ...('agedOut' in open ? { agedOut: open.agedOut } : {}) } } : {}),
+      ...(open ? { openItems: { open: open.list.length, carried: open.carried, updated: open.updated, closed: open.closed, added: open.added, unique: open.unique, merged: open.merged, overflow: open.overflow, missing: open.missing, ...(open.finishedWithin ? { finishedWithin: open.finishedWithin } : {}), ...('agedOut' in open ? { agedOut: open.agedOut } : {}) } } : {}),
       glm: usage,
       summaryChars: summary.length,
       summaryTokensEst: estTokens(summary),
@@ -4102,7 +4133,7 @@ async function compactRun({ messages, keepHead, cut, fraction, glm, chunkTokens 
       agedOut: agedOutOf({ agedOut: openAgedOut ?? undefined }) || [],
       maxAge: Number.isInteger(openMaxAge) && openMaxAge > 0 ? openMaxAge : 0,
       archivePath: archive.path,
-      cues: openItemCues(items.filter((it) => it.kind !== 'verbatim' && !/^\[(?:this agent ran |output of call |injected |system message\]|(?:image|document|[\w-]+) block)/.test(it.text)).map((it) => deliveryBody(it.text) ?? it.text)),
+      cuesOf: (from, to) => openItemCues(items.filter((it) => it.msg >= from && it.msg < to && it.kind !== 'verbatim' && !/^\[(?:this agent ran |output of call |injected |system message\]|(?:image|document|[\w-]+) block)/.test(it.text)).map((it) => deliveryBody(it.text) ?? it.text)),
     } : null;
     // One call for the whole part whatever the layout-2 chunk setting, and every bit of material summarized: a short
     // stretch quoted as it is, or a failed one kept verbatim, would carry other people's messages word for word.
