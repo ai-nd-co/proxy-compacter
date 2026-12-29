@@ -778,8 +778,10 @@ with, or messages it shares with that conversation's latest request in memory); 
 Each summary opens with a notice that says how often and when the conversation was compacted. `COMPACT_AGENT_NOTE` adds
 one sentence to it (at most 1000 characters, no angle brackets), for example where an agent should check what its owner
 meant before it acts on an old instruction. Only a conversation that a launcher named with `x-proxy-compacter-agent`
-gets it: a helper chat has no channel of its own. On Gemini, which has no such header, the hub name
-decides instead (a chat that Gemini's own checkpoint has just renamed may go one compaction without the sentence). The sentence is stored with the summary, so switching it on
+gets it: a helper chat has no channel of its own. (A fork that shares a named conversation's history also shares its
+summary, sentence included: the stored bytes are never edited, and sending the fork without the summary would cost the
+whole history.) On Gemini, which has no such header, the hub name
+decides instead (a chat whose opening turn Gemini has just cut or replaced may go one compaction without the sentence). The sentence is stored with the summary, so switching it on
 or changing it touches new summaries only and no cached prefix.
 
 ## Running it for a real session
