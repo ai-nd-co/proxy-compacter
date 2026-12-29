@@ -19,17 +19,17 @@ const body = (n) => `Task: keep the build green, stretch ${n}.\n- ran the checks
 const note = (n, lines) => `${body(n)}\n${OPEN_HEADING}\n${lines.join('\n')}`;
 
 // answers: one per part, a text or a function of the request; every call is recorded, and how many ran at the same time
-async function run(answers, { prev = [], layout = 3, concurrency = 2, ...more } = {}) {
+async function run(answers, { prev = [], layout = 3, concurrency = 2, messages: m = span(), tries = 1, onCall = () => {}, ...more } = {}) {
   const calls = [], logs = [];
   let running = 0, most = 0;
-  const glm = { baseUrl: 'https://stub.invalid', apiKey: 'k', model: 'm', contextTokens: 100000, attempts: 1, retryBaseMs: 1, async fetch(url, init) {
+  const glm = { baseUrl: 'https://stub.invalid', apiKey: 'k', model: 'm', contextTokens: 100000, attempts: tries, retryBaseMs: 1, async fetch(url, init) {
+    onCall(url);
     const k = calls.push(JSON.stringify(JSON.parse(init.body).messages)) - 1;
     most = Math.max(most, ++running);
     await new Promise((r) => setTimeout(r, 15));
     running--;
     return { ok: true, status: 200, async json() { return { content: [{ type: 'text', text: answers[Math.min(k, answers.length - 1)] }], stop_reason: 'end_turn', usage: {} }; } };
   } };
-  const m = span();
   const r = await compact({ messages: m, keepHead: 1, cut: m.length, glm, nativeChunkTokens: 5500, concurrency, layout, log: (l) => logs.push(l),
     ...(layout === 3 ? { archive: { path: '/x/000001-000011.md', turns: 'T1-T10' }, openItems: prev } : {}), ...more });
   return { r, calls, logs, most: () => most, open: r.blocks.at(-1).items.find(isOpenItem) };
@@ -42,6 +42,7 @@ test('an item the first part opened and the second one finished is not on the li
   assert.ok(calls[1].includes(`E1: ${TESTS}`) && calls[1].includes(`E2: ${REPORT}`), 'the second part is shown what the first left open');
   assert.deepEqual(open.open, [LATER]);
   assert.ok(logs.some((l) => l.includes('1 open (0 carried, 0 of them updated, 0 closed, 1 new, 2 opened and finished within the span')), logs.join('\n'));
+  assert.equal(r.stats.openItems.finishedWithin, 2);
   assert.ok(r.summary.includes('stretch 1') && r.summary.includes('stretch 2'), 'both notes are kept');
 });
 
@@ -89,4 +90,23 @@ test('a second attempt after the later part failed reuses the first part and sho
   const r = await go();
   assert.equal(asked.filter((p) => !p.includes('These items were still open')).length, 1, 'the first part was asked for once');
   assert.deepEqual(r.blocks.at(-1).items.find(isOpenItem).open, [REPORT]);
+});
+
+test('a promise in the first part does not send back a second part that closes it and lists nothing new', async () => {
+  const m = span();
+  m[3].content[0].text = `I'll tell Alice when the tests pass. ${m[3].content[0].text}`;
+  const { calls, open } = await run([note(1, [`- ${TESTS}`]), note(2, ['Closed: E1', '- none']), note(2, ['Closed: none', '- none'])], { messages: m, tries: 2 });
+  assert.equal(calls.length, 2, 'no correction was asked for');
+  assert.deepEqual(open.open, []);
+  // the same promise in the second part itself still gets its one correction
+  const own = span();
+  own[7].content[0].text = `I'll tell Alice when the tests pass. ${own[7].content[0].text}`;
+  assert.equal((await run([note(1, [`- ${TESTS}`]), note(2, ['Closed: E1', '- none'])], { messages: own, tries: 2 })).calls.length, 3);
+});
+
+test('a part without usable notes stops the parts after it', async () => {
+  const list = `Short.\n\n## Files to re-read\n${Array.from({ length: 80 }, (_, i) => `- /work/made-up/file-${i}.txt`).join('\n')}`;
+  const logs = [], calls = [];
+  await assert.rejects(run([list, note(2, ['- none'])], { pickFiles: 5, onCall: (c) => calls.push(c), log: (l) => logs.push(l) }), /no usable summary/);
+  assert.equal(calls.length, 1, logs.join('\n'));
 });
