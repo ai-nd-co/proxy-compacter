@@ -55,7 +55,7 @@ under the cap (`holdUntilUnder`):
 - A 400 or 413 that says the prompt is too long is not handed on: exactly that request is never sent again, it is held,
   compacted and sent smaller. A refusal by a model whose own window is smaller than the cap is handed on. If a
   substitution fails on a request that could be over the cap, the connection is cut and the caller retries.
-- Finished parts of a failed or abandoned compaction are kept in memory for two hours (at most 64), so the next try asks
+- Finished parts of a failed or abandoned compaction are kept in memory for two hours after their last use (at most 1024), so the next try asks
   only for the missing ones. A part is reused only for exactly the same text and settings, and
   after a compaction that completed at most once more. Layouts 2 and 3 only.
 `count_tokens` uses saved rules immediately.

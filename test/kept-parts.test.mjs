@@ -116,3 +116,17 @@ test('a joined part that fails is asked for by the one that joined', async () =>
   await assert.rejects(a, /its deadline/);
   assert.equal((await b).r, 'own');
 });
+
+test('keepPart: a span of 80 parts keeps its first ones until the retry has all of them, however many attempts that takes', async () => {
+  const t0 = Date.now(), at = (h) => ({ now: t0 + h * 3600_000 });
+  let asked = 0;
+  const part = (i, h) => keepPart(`long ${i}`, async () => { asked++; return i; }, at(h));
+  for (let i = 0; i < 71; i++) await part(i, 0);          // the first attempt ends at its deadline
+  for (let i = 0; i < 80; i++) await part(i, 0.5);
+  assert.equal(asked, 80, 'each part once');
+  // used again within two hours each time, so still there after three
+  for (const h of [1.5, 3]) for (let i = 0; i < 80; i++) await part(i, h);
+  assert.equal(asked, 80);
+  await part(0, 5.5);
+  assert.equal(asked, 81, 'unused for longer than two hours: asked for again');
+});

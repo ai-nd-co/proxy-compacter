@@ -2657,8 +2657,10 @@ async function glmSummarizeCalls(parts, pack, glm, log, budget = {}) {
 // written was thrown away and paid for twice. The key is the exact request (system, messages, tools) plus the lengths
 // and lists that decide whether an answer is accepted, so a part is reused only for the very same material and prompt. A part still
 // being written when another one failed is joined, not asked for a second time. A failed part is never kept. In memory
-// only: at most PART_NOTES_MAX parts, none older than PART_NOTES_MS.
-const PART_NOTES_MAX = 64, PART_NOTES_MS = 2 * 3600_000;
+// only: at most PART_NOTES_MAX parts, none unused for longer than PART_NOTES_MS. The number has to hold every part of the
+// longest span: dropped oldest first, a longer one would lose its first parts before the retry reached them and never
+// finish (the largest request taken in, 128 MiB, makes some hundreds of parts for a 200k window).
+const PART_NOTES_MAX = 1024, PART_NOTES_MS = 2 * 3600_000;
 const partNotes = new Map(); // key -> { at, done, p }
 export const partKey = (o) => crypto.createHash('sha256').update(JSON.stringify(o)).digest('hex');
 export async function keepPart(key, make, { now = Date.now() } = {}) {
@@ -2667,6 +2669,7 @@ export async function keepPart(key, make, { now = Date.now() } = {}) {
   if (had) {
     if (had.last) partNotes.delete(key);
     const reused = had.done ? 'finished' : 'running';
+    if (had.done) had.at = now;   // in use: a compaction of many attempts keeps its first parts
     // a running part that then fails was the other attempt's, with its deadline: this attempt asks on its own
     try { return { r: await had.p, reused }; } catch { return keepPart(key, make); }
   }
@@ -3831,7 +3834,6 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
       const { r, reused } = glm.keepParts ? await keepPart(key, ask) : { r: await ask(), reused: null };
       c.key = key;
       c.note = r.sections[0];
-      if (c.note.length < minNoteChars(c.material.length)) partNotes.delete(key);   // nothing worth keeping
       if (r.validated?.[0]) c.validated = r.validated[0];
       if (reused) say(`${label}: notes kept from the attempt before (${reused}), not asked for again`);
       else {
