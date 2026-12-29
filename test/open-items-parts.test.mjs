@@ -3,7 +3,7 @@
 import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compact, isOpenItem, OPEN_HEADING } from '../src/compactor.mjs';
+import { compact, isOpenItem, OPEN_HEADING, resetGlmFallback } from '../src/compactor.mjs';
 
 const msg = (role, content) => ({ role, content });
 const round = (id, said) => [msg('assistant', [{ type: 'text', text: `${said} ${'I read the log and compared it with the last one. '.repeat(60)}` }, { type: 'tool_use', id, name: 'Bash', input: { command: `make check #${id}` } }]),
@@ -109,4 +109,28 @@ test('a part without usable notes stops the parts after it', async () => {
   const logs = [], calls = [];
   await assert.rejects(run([list, note(2, ['- none'])], { pickFiles: 5, onCall: (c) => calls.push(c), log: (l) => logs.push(l) }), /no usable summary/);
   assert.equal(calls.length, 1, logs.join('\n'));
+});
+
+test('short notes that are accepted after a correction of their list are kept for the next attempt too', async () => {
+  resetGlmFallback();   // no part kept by another test
+  let broken = true;
+  const asked = [], logs = [];
+  const prose = `Task: keep the build green.\n- ${'read the log. '.repeat(5)}`;
+  const bad = `${prose}\n${OPEN_HEADING}\n- ${TESTS.replace('.', ` ${'and look at the runner again '.repeat(8)}.`)}\nThat is all.`;
+  const glm = { baseUrl: 'https://stub.invalid', apiKey: 'k', model: 'm', contextTokens: 100000, fallbackModel: null, attempts: 2, retryBaseMs: 1, keepParts: true, async fetch(url, init) {
+    const p = JSON.stringify(JSON.parse(init.body).messages); asked.push(p);
+    const second = p.includes('These items were still open');
+    if (second && broken) return { ok: false, status: 400, headers: { get: () => null }, async text() { return '{"type":"error","error":{"type":"invalid_request_error","message":"x"}}'; } };
+    const text = second ? note(2, ['Closed: none']) : asked.length === 1 ? bad : `${OPEN_HEADING}\n- ${TESTS}`;
+    return { ok: true, status: 200, async json() { return { content: [{ type: 'text', text }], stop_reason: 'end_turn', usage: {} }; } };
+  } };
+  const go = () => { const m = span(); return compact({ messages: m, keepHead: 1, cut: m.length, glm, nativeChunkTokens: 5500, layout: 3, openItems: [], archive: { path: '/x/000001-000011.md', turns: 'T1-T10' }, log: (l) => logs.push(l) }); };
+  await assert.rejects(go());
+  const first = asked.filter((p) => !p.includes('These items were still open')).length;
+  assert.equal(first, 2, `part 1 and the correction of its list\n${logs.join('\n')}`);
+  broken = false;
+  const r = await go();
+  assert.equal(asked.filter((p) => !p.includes('These items were still open')).length, first, 'part 1 is not asked for again');
+  assert.deepEqual(r.blocks.at(-1).items.find(isOpenItem).open, [TESTS]);
+  assert.ok(r.summary.includes('read the log. read the log.'));
 });
