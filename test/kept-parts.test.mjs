@@ -51,7 +51,9 @@ test('a part whose notes turn out too short to use is asked for again, not reuse
   broken = false;
   const before = f.asked.length;
   await run(f.glm, logs, 3, { pickFiles: 5 });
-  assert.deepEqual(f.asked.slice(before), [f.asked[0]], 'part 1 again, and only part 1');
+  assert.equal(before, 1, 'the parts after it were not asked: this compaction is refused anyway');
+  assert.equal(f.asked[before], f.asked[0], 'part 1 again');
+  assert.equal(new Set(f.asked).size, f.asked.length - 1, 'every other part once');
 });
 
 test('without keepParts every attempt asks for everything, as before', async () => {

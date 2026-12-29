@@ -453,7 +453,8 @@ assistant turn, so one very large turn can still pass the target (the call then 
 any failed call); with several layout-3 chunks the calls
 run one after the other when the open-items list is on: each chunk is shown the list as the chunk before it left it, so
 what one chunk opened a later one can update or close (asked side by side, an item finished in the later chunk stayed
-open). Such a compaction takes the sum of its calls instead of the longest one. Ages grow by one per compaction, not per
+open). Such a compaction takes the sum of its calls. A chunk that ends without usable notes
+stops the ones after it, because the compaction is refused anyway. Ages grow by one per compaction, not per
 chunk. Without the list the chunks still run two at a time; when one part fails there, sibling calls already queued still run
 (the existing worker pool), though the compaction is failed.
 
@@ -551,7 +552,7 @@ its text at the block's end (a rollback renders it the same, as one more work su
   new ones follow. A kinded item that repeats another (same kind and parties, the same obligation as written, only
   spacing and closing punctuation aside; the state may differ) is one item, in the earlier one's place, with the most
   current text: an explicit `- E n:` update, then a bullet of the returned list, then an earlier answer's validated
-  bullet, then the carried copy. An item GLM writes as unchanged and nothing else (`- E3: unchanged.`) is no update:
+  bullet, then the carried copy (within one part's answer; a later part's word is newer than an earlier part's). An item GLM writes as unchanged and nothing else (`- E3: unchanged.`) is no update:
   its text stays and it ages like any item left alone, it stays open even if the same answer's `Closed:` line names it, and a remark in parentheses
   goes to the end of the notes with the item's text. Nothing is evicted: past `COMPACT_OPEN_SHOWN` (default 40)
   the newest are rendered after one line counting the older ones, every item stays in the stored list and GLM

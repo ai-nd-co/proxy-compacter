@@ -3741,20 +3741,22 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
   // excerpt may show cut short (Codex r1).
   // (The quotes a correction shows GLM join the corpus in glmSummarize, for the answer to that correction only.)
   const openContext = () => (prevOpen.length ? `\n${openLabels(prevOpen)}` : '');
-  const openCheck = openItems ? (note) => {
+  // cues: what reads as open in the part asked about, not in the whole span: another part's promise must not send back an
+  // answer that rightly closes it and lists nothing new
+  const openCheckFor = (cues) => (openItems ? (note) => {
     const t = takeOpenItems(note, prevOpen.length);
     const how = `End the notes with the "${OPEN_HEADING}" section${pickFiles > 0 ? ` (before "${FILES_HEADING}")` : ''} as asked: one bullet per promise to someone, question to a named person, awaited decision or unmet precondition still open at the end of the excerpt, each in one of the forms OWES / ASKED / WAITS / GATE with its last known state; "- none" only if nothing is open.`;
     if (!t.items) return { log: `notes have no "${OPEN_HEADING}" section`, ask: `Your notes have no "${OPEN_HEADING}" section. ${how}` };
     if (t.malformed) return { log: `"${OPEN_HEADING}" is not in the asked shape`, detail: openShapeWhy(t.shape), ask: `Your "${OPEN_HEADING}" section is not in the asked shape: it must hold only "- " bullets (a wrapped bullet indented under it)${prevOpen.length ? ', "- E3: …" updates, and one "Closed:" line with nothing but labels (or "Closed: none")' : ''}. Rewrite the section in that shape.` };
-    if (!t.items.length && !t.replaced.size && openItems.cues.length) {
-      return { log: `"${OPEN_HEADING}" lists nothing new although the excerpt reads as having open items (${openItems.cues.length} cue(s))`,
+    if (!t.items.length && !t.replaced.size && cues.length) {
+      return { log: `"${OPEN_HEADING}" lists nothing new although the excerpt reads as having open items (${cues.length} cue(s))`,
         ask: `Your "${OPEN_HEADING}" section lists nothing new, but the excerpt contains what reads as open commitments or questions, for example: ${
-          openItems.cues.map((q) => `"${q}"`).join('; ')}. Check each: a promise this agent made, a question put to a named person, a decision awaited or a precondition not yet met at the end of the excerpt is an open item and gets a bullet${
+          cues.map((q) => `"${q}"`).join('; ')}. Check each: a promise this agent made, a question put to a named person, a decision awaited or a precondition not yet met at the end of the excerpt is an open item and gets a bullet${
           prevOpen.length ? ' (one already carried as an E item and unchanged needs none)' : ''}. Write "- none" only if every one of them was closed within the excerpt.`,
-        quotes: openItems.cues };
+        quotes: cues };
     }
     return null;
-  } : undefined;
+  } : undefined);
   // the open-items section of a note as written (heading to the next heading), and a note with its section replaced
   // Both by lines, with the same boundaries takeOpenItems reads (a heading may be indented), never by a text search.
   const openSection = (note) => {
@@ -3805,7 +3807,8 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
     const bodyOf = openItems ? (note) => takeOpenItems(pickFiles > 0 ? takeFilePicks(note).note : note, prevOpen.length).note : undefined;
     const usable = pickFiles > 0 ? (note) => takeFilePicks(note).note.length >= minNoteChars(c.material.length) : undefined;
     const withoutOpen = openItems ? (note) => takeOpenItems(note).note : undefined;
-    const sub = { ...budget, system: NATIVE_SYSTEM, budgetChars: nativeBudgetChars, openCheck, bodyOf, usable, openSection, withOpen, withoutOpen, prevCount: prevOpen.length,
+    const cues = openItems ? openItems.cuesOf(c.from, c.to) : null;
+    const sub = { ...budget, system: NATIVE_SYSTEM, budgetChars: nativeBudgetChars, openCheck: openCheckFor(cues), bodyOf, usable, openSection, withOpen, withoutOpen, prevCount: prevOpen.length,
       fitSize: c.tokens, forceFit: force, prompt: (ps, pk, budgetFn) => ({
       messages: frameExcerpt(ex.messages, nativeContext(budget.head, k, chunks.length, pieceText(piece, ' of ')),
         nativeInstruction(c.material.length, budgetFn(c.material.length), k, chunks.length, pieceText(piece, ' of '))
@@ -3818,7 +3821,7 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
     try {
       const asked = sub.prompt(parts, pack, nativeBudgetChars);
       const key = partKey({ system: NATIVE_SYSTEM, messages: asked.messages, tools: asked.tools, chars: c.material.length, force,
-        cap: glmMaxTokensCap(glm.maxTokensCap), layout: openItems ? 3 : 2, pickFiles, prevOpen, cues: openItems?.cues ?? null });
+        cap: glmMaxTokensCap(glm.maxTokensCap), layout: openItems ? 3 : 2, pickFiles, prevOpen, cues });
       if (glm.keepParts instanceof Set) glm.keepParts.add(key);
       const ask = () => glmSummarize(parts, pack, glm, say, sub);
       const { r, reused } = glm.keepParts ? await keepPart(key, ask) : { r: await ask(), reused: null };
@@ -3842,18 +3845,21 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
         pieces.forEach(describe);
         say(`${label}: ~${c.tokens} tokens are more than the summariser that answers now holds (about ${e.fit}); split into ${pieces.length} calls for it`);
         c.split = pieces;
-        for (const [j, p] of pieces.entries()) if (p.material.length > smallRunChars) await summarizeChunk(p, k, false, [...piece, { i: j, n: pieces.length }]);
+        for (const [j, p] of pieces.entries()) if (!lost && p.material.length > smallRunChars) await summarizeChunk(p, k, false, [...piece, { i: j, n: pieces.length }]);
         return;
       }
       if (!e.unusable) throw e;     // a real failure fails the whole compaction: the proxy does not swap
       say(`${e.message} — keeping that stretch's material verbatim instead`);
       keptStarved++;
     }
-    if (openItems) settle(c, label);
+    if (openItems) { settle(c, label); if (summarizeAll && !c.note) lost = true; }
   };
   // The files section is taken out of the notes: the proxy replays those files, so the list would only repeat them.
   // The open-items section is taken out too: it becomes the block's list, rendered at its end.
   let files = null;
+  // a part without usable notes, where every part must have them (layout 3): this compaction is refused below, and the
+  // parts after it are not asked now, their prompt shows the list that part would have changed
+  let lost = false;
   let openSeen = 0, folded = false, addedCount = 0, merged = 0, closedOld = 0, closedNew = 0, updated = 0;
   function settle(c, label) {
     if (!c.note) return;
@@ -3912,7 +3918,7 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
   // the earlier one's place (efficiency audit, finding 3); this also folds such duplicates already carried. Its text is the
   // most current one, by where it came from (Codex r1: never a stale copy over a current one): an explicit "- E n:" update,
   // then a bullet of the returned list, then an earlier answer's validated bullet, then an untouched carried item; within
-  // one source, the later.
+  // one source, the later. The order holds within one part: what a later part says is newer than all an earlier one said.
   // Age (design decision): compactions since the item was added or last updated. A carried item left as it was is one
   // older; a new item, and an "- E n:" update that changes its text, are 0. Text that only repeats a carried item word for
   // word (an update or a bullet identical to it) is no update: it stays as old as that item.
@@ -3954,7 +3960,7 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
   }
   // With the open-items list on, the parts are asked in order, one after the other: asked side by side, the later part
   // never saw what the earlier one had left open, and items finished in it stayed on the list as open.
-  if (openItems) for (const c of toCall) await summarizeChunk(c, chunks.indexOf(c));
+  if (openItems) for (const c of toCall) { if (!lost) await summarizeChunk(c, chunks.indexOf(c)); }
   else await mapLimit(toCall, concurrency, (c) => summarizeChunk(c, chunks.indexOf(c)));
   // the pieces of a chunk split again, in its place
   const flat = (c, called) => (c.split ? c.split.filter((p) => !called || p.material.length > smallRunChars).flatMap((p) => flat(p, called)) : [c]);
@@ -4051,7 +4057,7 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
       details: blockItems.filter((it) => it.kind === 'work-detail').length,
       keptForInflation: kept,
       keptForStarvation: keptStarved,
-      ...(open ? { openItems: { open: open.list.length, carried: open.carried, updated: open.updated, closed: open.closed, added: open.added, unique: open.unique, merged: open.merged, overflow: open.overflow, missing: open.missing, ...('agedOut' in open ? { agedOut: open.agedOut } : {}) } } : {}),
+      ...(open ? { openItems: { open: open.list.length, carried: open.carried, updated: open.updated, closed: open.closed, added: open.added, unique: open.unique, merged: open.merged, overflow: open.overflow, missing: open.missing, ...(open.finishedWithin ? { finishedWithin: open.finishedWithin } : {}), ...('agedOut' in open ? { agedOut: open.agedOut } : {}) } } : {}),
       glm: usage,
       summaryChars: summary.length,
       summaryTokensEst: estTokens(summary),
@@ -4124,7 +4130,7 @@ async function compactRun({ messages, keepHead, cut, fraction, glm, chunkTokens 
       agedOut: agedOutOf({ agedOut: openAgedOut ?? undefined }) || [],
       maxAge: Number.isInteger(openMaxAge) && openMaxAge > 0 ? openMaxAge : 0,
       archivePath: archive.path,
-      cues: openItemCues(items.filter((it) => it.kind !== 'verbatim' && !/^\[(?:this agent ran |output of call |injected |system message\]|(?:image|document|[\w-]+) block)/.test(it.text)).map((it) => deliveryBody(it.text) ?? it.text)),
+      cuesOf: (from, to) => openItemCues(items.filter((it) => it.msg >= from && it.msg < to && it.kind !== 'verbatim' && !/^\[(?:this agent ran |output of call |injected |system message\]|(?:image|document|[\w-]+) block)/.test(it.text)).map((it) => deliveryBody(it.text) ?? it.text)),
     } : null;
     // One call for the whole part whatever the layout-2 chunk setting, and every bit of material summarized: a short
     // stretch quoted as it is, or a failed one kept verbatim, would carry other people's messages word for word.
