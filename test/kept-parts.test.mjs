@@ -130,3 +130,15 @@ test('keepPart: a span of 80 parts keeps its first ones until the retry has all 
   await part(0, 5.5);
   assert.equal(asked, 81, 'unused for longer than two hours: asked for again');
 });
+
+for (const layout of [2, 3]) test(`an answer of which nothing is left is asked for again, not reused (layout ${layout})`, async () => {
+  let broken = true;
+  const f = fake((n) => (broken && n === 1 ? '(see NOTES 1) '.repeat(60) : null));
+  const logs = [];
+  await run(f.glm, logs, layout, { openItems: undefined }).catch(() => {});
+  broken = false;
+  const before = f.asked.length;
+  const r = await run(f.glm, logs, layout, { openItems: undefined });
+  assert.equal(f.asked.slice(before).filter((p) => p === f.asked[0]).length, 1, logs.join('\n'));
+  assert.ok(r.summary.includes('counted a row of boxes'));
+});

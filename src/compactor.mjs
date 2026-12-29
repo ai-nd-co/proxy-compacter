@@ -3830,6 +3830,7 @@ async function compactNative({ messages, head, end, items, glm, chunkTokens = NA
       const { r, reused } = glm.keepParts ? await keepPart(key, ask) : { r: await ask(), reused: null };
       c.key = key;
       c.note = r.sections[0];
+      if (!c.note.trim()) partNotes.delete(key);   // nothing is left of it: the next attempt asks again
       if (r.validated?.[0]) c.validated = r.validated[0];
       if (reused) say(`${label}: notes kept from the attempt before (${reused}), not asked for again`);
       else {
