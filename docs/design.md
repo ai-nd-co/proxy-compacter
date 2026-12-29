@@ -766,6 +766,12 @@ files of the newest rule of another conversation of the same Claude session that
 conversation (Claude Code's continuation message, the first text after the `<system-reminder>` blocks it leads
 with, or messages it shares with that conversation's latest request in memory); a subagent of the session does not.
 
+Each summary opens with a notice that says how often and when the conversation was compacted. `COMPACT_AGENT_NOTE` adds
+one sentence to it (at most 1000 characters, no angle brackets), for example where an agent should check what its owner
+meant before it acts on an old instruction. Only a conversation that a launcher named with `x-proxy-compacter-agent`
+gets it: a helper chat has no channel of its own. The sentence is stored with the summary, so switching it on
+or changing it touches new summaries only and no cached prefix.
+
 ## Running it for a real session
 
 One session at a time. `deploy/proxy-compacter.service` (systemd --user, restarts on

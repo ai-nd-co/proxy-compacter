@@ -10,7 +10,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { alignedEnv, applyRule, envKey, hasThinking, replayPlan, sha, stripAllThinking, stripThinkingWhere, thinkingKey } from './substitute.mjs';
-import { AGENT_HEADER, RuleStore, Trigger, isMainThread, parseGraftList, requestEstimate, rereadSettings, ruleIdOf, sessionKey, usesHourCache } from './trigger.mjs';
+import { AGENT_HEADER, RuleStore, Trigger, agentNoteFrom, isMainThread, parseGraftList, requestEstimate, rereadSettings, ruleIdOf, sessionKey, usesHourCache } from './trigger.mjs';
 import { appendPrivate, checkTrustedFile, ensurePrivate, writeFileAtomic } from './safefs.mjs';
 
 const PORT = Number(process.env.PORT || 8788);
@@ -172,6 +172,8 @@ const trigger = store && new Trigger({
   // Fixed texts a later user message may start with before "You are the <name> track" (e.g. a launcher's resume prompt),
   // separated by "|": the role file by that name when the first message is no longer the opener. Unset = none.
   openerLeads: String(process.env.COMPACT_OPENER_LEADS || '').split('|').map((x) => x.trim()).filter(Boolean),
+  // One sentence for a named agent in the notice that its conversation was compacted. Unset = none.
+  agentNote: agentNoteFrom(process.env.COMPACT_AGENT_NOTE, console.error),
 });
 
 // every summariser out of usage: a held request makes no call that cannot be answered and tries again when one can

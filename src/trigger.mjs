@@ -1567,11 +1567,25 @@ export class RuleStore {
   }
 }
 
+// COMPACT_AGENT_NOTE: what a named agent is told right after "this conversation has been compacted", e.g. where to check
+// what its owner meant. One line of plain text; angle brackets could close the notice early, so such a text is refused.
+export const AGENT_NOTE_CHARS = 1000;
+export function agentNoteFrom(value, log = () => {}) {
+  const note = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+  if (!note) return '';
+  if (/[<>]/.test(note) || note.length > AGENT_NOTE_CHARS) {
+    log(`note: COMPACT_AGENT_NOTE is ignored (it must be at most ${AGENT_NOTE_CHARS} characters, without < or >)`);
+    return '';
+  }
+  return note;
+}
+
 // A short, fixed notice at the top of the summary so the agent can answer how often and when it was compacted
 // (owner request, 2026-10-06). Built once when a rule is made and stored with it, so it never changes between
 // requests (the prompt cache depends on that).
 // `unrecorded`: earlier compactions exist whose times were never recorded (rules from before this header).
-export function compactionHeader(times, unrecorded = false) {
+// `note`: a sentence an operator adds for a named agent (agentNoteFrom), stored with the rule like the rest.
+export function compactionHeader(times, unrecorded = false, note = '') {
   const fmt = (iso) => {
     const d = new Date(iso);
     const tash = new Date(d.getTime() + 5 * 3600_000).toISOString().replace('T', ' ').slice(0, 16);
@@ -1582,6 +1596,7 @@ export function compactionHeader(times, unrecorded = false) {
     + `This conversation has been compacted ${n} time${n === 1 ? '' : 's'} by the context proxy: ${times.map(fmt).join('; ')}`
     + (unrecorded ? ', plus earlier compaction(s) whose times were not recorded' : '') + '. '
     + 'The compacted history below replaces the earlier part of the conversation; everything after it is verbatim.\n'
+    + (note ? `${note}\n` : '')
     + '</compaction-info>';
 }
 
@@ -1622,8 +1637,9 @@ export class Trigger {
   // never earlier than the configured trigger).
   // `graft` (optional, parseGraftList): the one-time graft list (COMPACT_GRAFT); `validate`: the compactor's
   // validateBlocks, applied to an old rule's blocks and to the grafted stack.
-  constructor({ store, compact, recompact = null, pointers = null, digestLater = null, render = null, dedupe = null, trigger = 400_000, triggerFloor = trigger, fraction = 0.5, hardCap = 900_000, blockingMs = 1_500_000, summaryBudget = 150_000, retryMs = 600_000, holdRetryMs = 15_000, changedFiles = false, reads = 0, pin = null, roleDir = null, roots = {}, readRoots = null, minSpan = 0, archiveDir = null, graft = null, validate = null, idleSecs = 3600, idleMinTokens = 0, openerLeads = [], log = console.error }) {
+  constructor({ store, compact, recompact = null, pointers = null, digestLater = null, render = null, dedupe = null, trigger = 400_000, triggerFloor = trigger, fraction = 0.5, hardCap = 900_000, blockingMs = 1_500_000, summaryBudget = 150_000, retryMs = 600_000, holdRetryMs = 15_000, changedFiles = false, reads = 0, pin = null, roleDir = null, roots = {}, readRoots = null, minSpan = 0, archiveDir = null, graft = null, validate = null, idleSecs = 3600, idleMinTokens = 0, openerLeads = [], agentNote = '', log = console.error }) {
     this.openerLeads = Array.isArray(openerLeads) ? openerLeads : [];
+    this.agentNote = agentNote;
     Object.assign(this, { store, compact, recompact, pointers, digestLater, render, dedupe, trigger, triggerFloor, fraction, hardCap, blockingMs, summaryBudget, retryMs, holdRetryMs, changedFiles, reads, pin, roleDir, roots, readRoots, minSpan, archiveDir, validate, log });
     this.counted = new Map(); // fingerprint of a request as sent -> its real size as the provider stated it
     this.holds = new Map(); // session -> how long and how often its over-cap requests have waited
@@ -2456,8 +2472,10 @@ export class Trigger {
     const prior = (prev?.compactedAt || (prev?.made?.at ? [prev.made.at] : [])).filter(validTime);
     const times = [...prior, at];
     const unrecorded = !!prev && (prev.unrecordedCompactions || prior.length === 0 || prior.length < (prev.compactedAt?.length || 0));
+    // the operator's note is for a named agent (its launcher's header names it); a helper chat gets the notice without it
+    const agentNote = this.agentNote && this.st(session).agentName ? this.agentNote : '';
     // a stack holding grafted blocks says what they are, once, after the compaction info
-    const headerNow = () => compactionHeader(times, unrecorded) + (blocks.some(isGrafted) ? `\n${GRAFT_HEADER}` : '');
+    const headerNow = () => compactionHeader(times, unrecorded, agentNote) + (blocks.some(isGrafted) ? `\n${GRAFT_HEADER}` : '');
     const renderAll = () => [headerNow(), legacy, ...blocks.length ? [this.render(blocks)] : []].filter(Boolean).join('\n\n');
     // one compaction's state for the hook (the owner digest's per-compaction cap, and the deadline of a blocking one)
     // over the hard cap room comes first: the messages whose digest is still due become pointers now, as they would
