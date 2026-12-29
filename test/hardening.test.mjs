@@ -1,6 +1,7 @@
 // The proxy's loopback guards (client key before the body is read, Host, browser requests, body and concurrency caps,
 // health proof), its start-up refusals (cleartext upstreams, a required key that is missing), private files, log
 // contents, read roots for re-reads and pins, and contained archive reads. Every check has its negative control.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';

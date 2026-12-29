@@ -3,6 +3,7 @@
 // (user message + mid-conversation system message), tool loops with signed thinking, mid-turn channel events as
 // role:"system" messages, idle channel events as their own user message. Every user message and channel event
 // carries a unique marker so survival can be asserted exactly.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

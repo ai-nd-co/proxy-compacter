@@ -1,6 +1,7 @@
 // Unit and integration tests for Gemini attachment dedupe, RuleStore lazy attachment dehydration,
 // pointer sha + trailing reminder recovery, archive-backed legacy harness cleanup, compact
 // compaction-info headers, and disk refresh for carried SKILL.md files. All fixtures are invented.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';

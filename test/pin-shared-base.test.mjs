@@ -2,6 +2,7 @@
 // base in the span, COMPACT_PIN pinned it, and the role lookup never ran, so the rule carried no role file). Alone it
 // must not stop the role lookup: inheritance from the session's other conversation runs as if nothing were pinned.
 // All fixtures are invented.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

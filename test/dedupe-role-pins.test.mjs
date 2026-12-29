@@ -1,6 +1,7 @@
 // One copy per role file, the shared base never crowded out of the total cap, identical content sent once (design
 // decision; seen 2026-12-04: its role file read in the workspace and in a scratch worktree was
 // replayed twice, 126,655 chars each, and both shared bases were refused over the 300k total cap).
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

@@ -1,4 +1,5 @@
 // What every request does must not hold up the others: a bounded number of hashing passes per request, state files written in the background.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';

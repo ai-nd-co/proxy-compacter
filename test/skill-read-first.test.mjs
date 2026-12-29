@@ -1,6 +1,7 @@
 // The files a replayed skill says to read first are pinned like a role file's read-first files (design decision; seen
 // 2026-12-07: a messaging skill that says "Before sending any message, read `docs/people.md`" was replayed after a
 // compaction without that file, and the agent never read it).
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

@@ -1,6 +1,7 @@
 // A resumed Claude Code session on another model re-sends its history without the thinking blocks of the other model
 // (and without a "Tool loaded." text after a ToolSearch result); saved rules must keep matching it (live:
 // whole 6M-token histories were forwarded after sessions were resumed on another model).
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

@@ -1,5 +1,6 @@
 // A main request over the hard cap is never sent on (owner's rule): the real proxy process against a fake local upstream
 // and a fake summariser, no network. Each case is one way it used to be let through, or one way the hold could go wrong.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';

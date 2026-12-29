@@ -1,5 +1,6 @@
 // Platform fixes: the secret-path rule with Windows separators, the portable check that an open descriptor is the
 // file at a real path (no /proc), and the proxy's control endpoint (the graceful stop Windows needs).
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

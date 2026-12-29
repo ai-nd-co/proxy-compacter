@@ -1,6 +1,7 @@
 // A skill whose SKILL.md the conversation read as a file (Read, or cat/sed/head in Bash), in any workspace, is carried
 // like a Skill call's skill; a new conversation of the same session inherits the skills of the one it continues
 // (live 2026-12-08: two tracks lost a ticket skill read from another workspace). All fixtures are invented.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

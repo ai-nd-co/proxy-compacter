@@ -1,6 +1,7 @@
 // Idle-wake compaction against the real proxy process and a fake local upstream (no GLM, no network): a main
 // conversation quiet longer than COMPACT_IDLE_SECS and at least COMPACT_IDLE_MIN_TOKENS big is compacted before its
 // next request goes out, and nothing of that request reaches the upstream until the compaction has settled.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';

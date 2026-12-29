@@ -2,6 +2,7 @@
 // (observed live 2026-12-21: AGY evicted 5 of 6 inlineData images from an older parallel read_file turn,
 // dropping both the promoted image blocks and `[tool media: ...]` tags so resume2PrefixHash missed).
 // All fixtures are invented.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
