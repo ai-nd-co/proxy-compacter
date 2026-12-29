@@ -47,11 +47,13 @@ test('a part whose notes turn out too short to use is asked for again, not reuse
   const f = fake((n) => (broken && n === 1 ? list : null));
   const logs = [];
   await run(f.glm, logs, 3, { pickFiles: 5 }).catch(() => {});
-  assert.ok(logs.some((x) => /part 1: notes too short once the file list is taken out/.test(x)), logs.join('\n'));
+  assert.ok(logs.some((x) => /part 1\/\d+: notes too short once the file list is taken out/.test(x)), logs.join('\n'));
   broken = false;
   const before = f.asked.length;
   await run(f.glm, logs, 3, { pickFiles: 5 });
-  assert.deepEqual(f.asked.slice(before), [f.asked[0]], 'part 1 again, and only part 1');
+  assert.equal(before, 1, 'the parts after it were not asked: this compaction is refused anyway');
+  assert.equal(f.asked[before], f.asked[0], 'part 1 again');
+  assert.equal(new Set(f.asked).size, f.asked.length - 1, 'every other part once');
 });
 
 test('without keepParts every attempt asks for everything, as before', async () => {
@@ -113,4 +115,30 @@ test('a joined part that fails is asked for by the one that joined', async () =>
   fail(new Error('its deadline'));
   await assert.rejects(a, /its deadline/);
   assert.equal((await b).r, 'own');
+});
+
+test('keepPart: a span of 80 parts keeps its first ones until the retry has all of them, however many attempts that takes', async () => {
+  const t0 = Date.now(), at = (h) => ({ now: t0 + h * 3600_000 });
+  let asked = 0;
+  const part = (i, h) => keepPart(`long ${i}`, async () => { asked++; return i; }, at(h));
+  for (let i = 0; i < 71; i++) await part(i, 0);          // the first attempt ends at its deadline
+  for (let i = 0; i < 80; i++) await part(i, 0.5);
+  assert.equal(asked, 80, 'each part once');
+  // used again within two hours each time, so still there after three
+  for (const h of [1.5, 3]) for (let i = 0; i < 80; i++) await part(i, h);
+  assert.equal(asked, 80);
+  await part(0, 5.5);
+  assert.equal(asked, 81, 'unused for longer than two hours: asked for again');
+});
+
+for (const layout of [2, 3]) test(`an answer of which nothing is left is asked for again, not reused (layout ${layout})`, async () => {
+  let broken = true;
+  const f = fake((n) => (broken && n === 1 ? '(see NOTES 1) '.repeat(60) : null));
+  const logs = [];
+  await run(f.glm, logs, layout, { openItems: undefined }).catch(() => {});
+  broken = false;
+  const before = f.asked.length;
+  const r = await run(f.glm, logs, layout, { openItems: undefined });
+  assert.equal(f.asked.slice(before).filter((p) => p === f.asked[0]).length, 1, logs.join('\n'));
+  assert.ok(r.summary.includes('counted a row of boxes'));
 });

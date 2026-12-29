@@ -55,7 +55,7 @@ under the cap (`holdUntilUnder`):
 - A 400 or 413 that says the prompt is too long is not handed on: exactly that request is never sent again, it is held,
   compacted and sent smaller. A refusal by a model whose own window is smaller than the cap is handed on. If a
   substitution fails on a request that could be over the cap, the connection is cut and the caller retries.
-- Finished parts of a failed or abandoned compaction are kept in memory for two hours (at most 64), so the next try asks
+- Finished parts of a failed or abandoned compaction are kept in memory for two hours after their last use (at most 1024), so the next try asks
   only for the missing ones. A part is reused only for exactly the same text and settings, and
   after a compaction that completed at most once more. Layouts 2 and 3 only.
 `count_tokens` uses saved rules immediately.
@@ -450,8 +450,12 @@ each chunk's notes and open items gathered as layout 2 does); layouts 1 and 2 ch
 likewise. A merge is one call over notes and is never split (that would summarize summaries): notes that do not fit are
 not merged and the stack is folded instead. GLM's sizing is unchanged. Known limits: a chunk is cut only before an
 assistant turn, so one very large turn can still pass the target (the call then fails and the compaction with it, as
-any failed call); with several layout-3 chunks each chunk sees the same carried open-items list, and a closure in one
-chunk and an update in another are merged by the existing rank rule. When one part fails, sibling calls already queued still run
+any failed call); with several layout-3 chunks the calls
+run one after the other when the open-items list is on: each chunk is shown the list as the chunk before it left it, so
+what one chunk opened a later one can update or close (asked side by side, an item finished in the later chunk stayed
+open). Such a compaction takes the sum of its calls. A chunk that ends without usable notes
+stops the ones after it, because the compaction is refused anyway. Ages grow by one per compaction, not per
+chunk. Without the list the chunks still run two at a time; when one part fails there, sibling calls already queued still run
 (the existing worker pool), though the compaction is failed.
 
 Isolation limits: codex-cli's sandbox is read-only, not tool-free: the model is asked for text only, but it could still
@@ -548,7 +552,7 @@ its text at the block's end (a rollback renders it the same, as one more work su
   new ones follow. A kinded item that repeats another (same kind and parties, the same obligation as written, only
   spacing and closing punctuation aside; the state may differ) is one item, in the earlier one's place, with the most
   current text: an explicit `- E n:` update, then a bullet of the returned list, then an earlier answer's validated
-  bullet, then the carried copy. An item GLM writes as unchanged and nothing else (`- E3: unchanged.`) is no update:
+  bullet, then the carried copy (within one part's answer; a later part's word is newer than an earlier part's). An item GLM writes as unchanged and nothing else (`- E3: unchanged.`) is no update:
   its text stays and it ages like any item left alone, it stays open even if the same answer's `Closed:` line names it, and a remark in parentheses
   goes to the end of the notes with the item's text. Nothing is evicted: past `COMPACT_OPEN_SHOWN` (default 40)
   the newest are rendered after one line counting the older ones, every item stays in the stored list and GLM
