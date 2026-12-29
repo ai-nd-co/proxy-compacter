@@ -1,6 +1,7 @@
 // A workspace skill file a role file lists as read first is pinned with it (design decision
 // "A": every proxied agent gets its full rules back), the one exception to the `.claude` path rule, for read-first pins
 // only (2026-12-04).
+import './fixtures/own-tmp.mjs';
 import nodeTest from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

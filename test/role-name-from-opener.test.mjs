@@ -1,6 +1,7 @@
 // The role file found by the name a track's opening prompt gives it ("You are the <name> track"), for sessions with
 // no agent-hub text (started outside the workspace that has the hub hook, seen 2026-12-04). Design decision:
 // every proxied agent gets its full rules back.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

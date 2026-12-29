@@ -1,5 +1,6 @@
 // Every role file's read-first files pinned with it, the role file found by hub name, dead pins dropped
 // (design decision, 2026-12-04).
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

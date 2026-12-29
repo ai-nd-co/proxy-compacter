@@ -1,4 +1,5 @@
 // The agy-cli summariser backend (Google Antigravity) against a fake CLI, never the real one. All text is invented.
+import './fixtures/own-tmp.mjs';
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

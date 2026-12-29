@@ -1,5 +1,6 @@
 // Mid-conversation tool changes carried across a compaction (live 400 tool_reference_unresolved
 // on support-desk): the tools a compacted span added and did not remove are replayed after the head.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

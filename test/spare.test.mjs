@@ -1,4 +1,5 @@
 // COMPACT_SPARE_FILE (src/spare.mjs): a compaction's provider order by spare usage. Fake providers only, invented text.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

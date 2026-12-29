@@ -1,6 +1,7 @@
 // One-time graft (design decision): COMPACT_GRAFT=<session uuid>=<old rule file> puts the
 // old rule's blocks, as they were, in as the oldest blocks of that session's next compaction of its main conversation,
 // once; the old open items are merged into the new list with their stored ages. All fixtures are invented.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

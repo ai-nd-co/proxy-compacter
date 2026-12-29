@@ -1,4 +1,5 @@
 // Folding old layout-3 blocks (design decision): no model call, the owner's messages exact.
+import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { outlineNote, foldBlock3, foldOldest, recompactWithEnv, renderStack, FOLD_POINT_CHARS } from '../src/compactor.mjs';
