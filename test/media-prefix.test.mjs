@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { RuleStore, Trigger, ruleIdOf } from '../src/trigger.mjs';
-import { applyRule, matchRule, mediaDigests, mediaPrefixHash, matchesPrefixDigests, messageDigest, prefixDigestsOf, prefixHash, PREFIX_CANON, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, resumeMediaDigests, resumePrefixHash, ruleId, thinkingKey } from '../src/substitute.mjs';
+import { applyRule, matchRule, mediaDigests, mediaPrefixHash, matchesPrefixDigests, messageDigest, messageDigests, prefixDigestsOf, prefixHash, PREFIX_CANON, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, resumeMediaDigests, resumePrefixHash, ruleId, thinkingKey } from '../src/substitute.mjs';
 
 // The markers Claude Code writes, verbatim (2026-11 transcripts): the media request limit, and an image the API rejected.
 const MARK = '[media removed: request limit. You have already seen this, and what you concluded from it still stands. It made room for newer images and documents. Re-reading pushes out others and re-sends everything, so don\'t re-read them all.]';
@@ -135,10 +135,41 @@ test('a rule stored before the change (exact hash, no prefixCanon) still matches
   assert.equal(mediaPrefixHash(plain, 3, 1), prefixHash(plain, 3));
 });
 
-test('latest-prefix digests stay exact: any change in the span during a compaction supersedes it, a media change too', () => {
+test('latest-prefix digests: only an image that became a marker (or the reverse) after the head leaves the span current', () => {
   const M = conv(8);
+  const at = (L, keepHead = 2, len = 10) => {
+    const d = L.map(messageDigests);
+    return matchesPrefixDigests(M, len, d.map((x) => x.digest), new Map(d.flatMap((x, i) => (x.media ? [[i, x.media]] : []))), keepHead);
+  };
   assert.ok(matchesPrefixDigests(M, 10, M.map(messageDigest)));
-  assert.equal(matchesPrefixDigests(M, 10, stripOldest(M, 1).map(messageDigest)), false);
+  assert.ok(at(M));
+  assert.ok(at(stripOldest(M, 3)));
+  assert.equal(matchesPrefixDigests(M, 10, stripOldest(M, 1).map(messageDigest)), false, 'without the media of the newest request it is exact');
+  const first = stripOldest(M, 1).findIndex((m, i) => JSON.stringify(m) !== JSON.stringify(M[i]));
+  assert.ok(at(stripOldest(M, 1), first));
+  assert.equal(at(stripOldest(M, 1), first + 1), false, 'in the retained head');
+  const edit = (fn) => { const L = structuredClone(stripOldest(M, 1)); fn(L[first]); return L; };
+  assert.equal(at(edit((m) => { m.content[0].content = [img('OTHER')]; })), false, 'another image');
+  assert.equal(at(edit((m) => { m.content[0].content.push({ type: 'text', text: 'more' }); })), false, 'text added beside the marker');
+  assert.equal(at(edit((m) => { m.content[0].content[0].text += ' more'; })), false, 'text that only starts as the marker');
+  assert.equal(at(edit((m) => { m.content[0].content = []; })), false, 'the image dropped without a marker');
+  assert.equal(at(stripOldest(M, 3).slice(0, 10)), false, 'no message after the span');
+});
+
+test('images removed while the summary is being written: it is saved, and the next request uses it; an edit still discards it', async () => {
+  for (const edited of [false, true]) {
+    const store = new RuleStore(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-media-')), () => {});
+    const logs = [];
+    const b = { metadata: { user_id: JSON.stringify({ session_id: 'abc-1' }) }, tools: [{ name: 'Read' }], messages: conv(12) };
+    const later = [...stripOldest(b.messages, 4), a('new', 'toolu_new'), shot('toolu_new', img('NEW'))];
+    if (edited) later[3].content.push({ type: 'text', text: 'edited' });
+    const t = new Trigger({ store, trigger: 1000, fraction: 0.5, log: (l) => logs.push(l), compact: async () => { t.onRequest('abc-1', { ...b, messages: later }, false); return { summary: 'S1' }; } });
+    t.onRequest('abc-1', b);
+    const r = await t.onUsage('abc-1', { cache_read_input_tokens: 500000 });
+    assert.equal(logs.some((l) => /prefix superseded during compaction/.test(l)), edited);
+    if (edited) assert.equal(r, null);
+    else assert.equal(store.matchAny(later, 'abc-1')?.rule, r);
+  }
 });
 
 test('compaction saves a media-tolerant rule that survives a reload and the strip; an unknown prefixCanon is quarantined', async () => {
