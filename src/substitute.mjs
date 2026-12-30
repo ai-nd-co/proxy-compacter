@@ -586,9 +586,16 @@ export function messageDigests(message) {
   return { digest: digest52(`${form}\n${media.join('\n')}`), media: { form, media } };
 }
 export const messageDigest = (message) => messageDigests(message).digest;
-// `latestMedia` (message index -> the `media` above, of the newest request) allows one difference after the retained
-// head, one that a saved rule is matched with too: an image or document that became Claude Code's marker. Not the
-// reverse: a marker does not say which image it stood for.
+// The `media` above of a request's messages, by message index, each with `seen`: per placeholder its digest, or for a
+// marker the digest of the image or document last sent at that place (`before`: this map for the request before), since
+// a marker does not say what it stands for.
+export const latestMediaOf = (digests, before) => new Map(digests.flatMap(({ media: now }, i) => {
+  if (!now) return [];
+  const was = before?.get(i), same = was?.form === now.form && was.media.length === now.media.length;
+  return [[i, { ...now, seen: now.media.map((d, k) => (same && d.startsWith('x:') ? was.seen[k] : d)) }]];
+}));
+// `latestMedia` (`latestMediaOf` for the newest request) allows one difference after the retained head, one that a saved
+// rule is matched with too: an image or document that became Claude Code's marker, that very one.
 // Claude Code removes the oldest images as new ones come in, and that made a finished summary of an otherwise unchanged
 // history be thrown away (live 2026-12-30: 23 images removed four seconds into a compaction).
 export function matchesPrefixDigests(messages, len, digests, latestMedia = null, keepHead = 0) {
@@ -598,7 +605,7 @@ export function matchesPrefixDigests(messages, len, digests, latestMedia = null,
     if (mine.digest === digests[i]) continue;
     const now = i >= keepHead ? latestMedia?.get(i) : null;
     if (!now || !mine.media || mine.media.form !== now.form || mine.media.media.length !== now.media.length
-      || !mine.media.media.every((s, k) => s === now.media[k] || (s.startsWith('m:') && now.media[k].startsWith('x:')))) return false;
+      || !mine.media.media.every((s, k) => s === now.media[k] || (s.startsWith('m:') && now.media[k].startsWith('x:') && s === now.seen[k]))) return false;
   }
   return true;
 }
