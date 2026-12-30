@@ -81,7 +81,9 @@ The background trigger can start earlier based on how fast this conversation has
 its last compaction took, down to `COMPACT_TRIGGER_FLOOR` (default: `COMPACT_TRIGGER`, so no earlier start
 unless set). It never raises `COMPACT_TRIGGER`, and an early start is logged as `starting early`.
 The logs distinguish `rule saved`, `rule first applied` (once per rule per proxy process), and
-`prefix superseded during compaction`.
+`prefix superseded during compaction`: the newest request no longer holds the compacted messages as they were, so the
+finished summary is not saved. An image or document that Claude Code replaced with its marker meanwhile (or the
+reverse) is not such a change, as in rule matching; in the retained head it is.
 
 `COMPACT_GLM_CONTEXT_TOKENS` (default 400000; `0` = no limit) is GLM's context window: a part with more material than
 fits one call (`glmChunkTokens`: the window less 16000 prompt tokens and the calls' `max_tokens`, at least 64000, times

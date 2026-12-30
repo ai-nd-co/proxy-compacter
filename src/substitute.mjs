@@ -576,11 +576,27 @@ export const ruleId = (rule) => (rule.prefixCanon === RESUME2_CANON || rule.pref
 // Keep only message digests for the newest client request. A candidate cut can be checked at any prefix length.
 // 52 bits each, as plain numbers (an array of them is stored unboxed): they are kept per conversation for the life of
 // the process, and a hex substring would keep its whole parent string alive.
-export const messageDigest = (message) => Number.parseInt(sha(canon(message)).slice(0, 13), 16);
-export function matchesPrefixDigests(messages, len, digests) {
+const digest52 = (s) => Number.parseInt(sha(s).slice(0, 13), 16);
+// `media` (messages with images, documents or markers only): the message with each of them as a placeholder, and one
+// digest per placeholder. The exact digest is made from the two, so image data is hashed once.
+export function messageDigests(message) {
+  const media = messageMedia(message);
+  if (!media.length) return { digest: digest52(canon(message)) };
+  const form = digest52(mediaCanon(message));
+  return { digest: digest52(`${form}\n${media.join('\n')}`), media: { form, media } };
+}
+export const messageDigest = (message) => messageDigests(message).digest;
+// `latestMedia` (message index -> the `media` above, of the newest request) allows one difference after the retained
+// head, the one a saved rule is matched with too: an image or document that became Claude Code's marker, or the reverse.
+// Claude Code removes the oldest images as new ones come in, and that made a finished summary of an otherwise unchanged
+// history be thrown away (live 2026-12-30: 23 images removed four seconds into a compaction).
+export function matchesPrefixDigests(messages, len, digests, latestMedia = null, keepHead = 0) {
   if (digests.length <= len) return false;
   for (let i = 0; i < len; i++) {
-    if (messageDigest(messages[i]) !== digests[i]) return false;
+    const mine = messageDigests(messages[i]);
+    if (mine.digest === digests[i]) continue;
+    const now = i >= keepHead ? latestMedia?.get(i) : null;
+    if (!now || !mine.media || mine.media.form !== now.form || !mediaCompatible(mine.media.media, now.media, false)) return false;
   }
   return true;
 }
