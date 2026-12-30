@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { RuleStore, Trigger, ruleIdOf } from '../src/trigger.mjs';
-import { applyRule, matchRule, mediaDigests, mediaPrefixHash, matchesPrefixDigests, messageDigest, messageDigests, prefixDigestsOf, prefixHash, PREFIX_CANON, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, resumeMediaDigests, resumePrefixHash, ruleId, thinkingKey } from '../src/substitute.mjs';
+import { applyRule, matchRule, mediaDigests, mediaPrefixHash, latestMediaOf, matchesPrefixDigests, messageDigest, messageDigests, prefixDigestsOf, prefixHash, PREFIX_CANON, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, resumeMediaDigests, resumePrefixHash, ruleId, thinkingKey } from '../src/substitute.mjs';
 
 // The markers Claude Code writes, verbatim (2026-11 transcripts): the media request limit, and an image the API rejected.
 const MARK = '[media removed: request limit. You have already seen this, and what you concluded from it still stands. It made room for newer images and documents. Re-reading pushes out others and re-sends everything, so don\'t re-read them all.]';
@@ -137,9 +137,11 @@ test('a rule stored before the change (exact hash, no prefixCanon) still matches
 
 test('latest-prefix digests: only an image that became a marker after the head leaves the span current', () => {
   const M = conv(8);
-  const at = (L, keepHead = 2, from = M) => {
+  // the requests seen before the newest one, oldest first
+  const at = (L, keepHead = 2, from = M, before = [from]) => {
     const d = L.map(messageDigests);
-    return matchesPrefixDigests(from, 10, d.map((x) => x.digest), new Map(d.flatMap((x, i) => (x.media ? [[i, x.media]] : []))), keepHead);
+    const seen = before.reduce((map, r) => latestMediaOf(r.map(messageDigests), map), null);
+    return matchesPrefixDigests(from, 10, d.map((x) => x.digest), latestMediaOf(d, seen), keepHead);
   };
   assert.ok(matchesPrefixDigests(M, 10, M.map(messageDigest)));
   assert.ok(at(M));
@@ -153,20 +155,27 @@ test('latest-prefix digests: only an image that became a marker after the head l
   assert.equal(at(edit((m) => { m.content[0].content.push({ type: 'text', text: 'more' }); })), false, 'text added beside the marker');
   assert.equal(at(edit((m) => { m.content[0].content[0].text += ' more'; })), false, 'text that only starts as the marker');
   assert.equal(at(edit((m) => { m.content[0].content = []; })), false, 'the image dropped without a marker');
+  assert.ok(at(stripOldest(M, 3), 2, M, [M, stripOldest(M, 1), stripOldest(M, 2)]), 'removed over several requests');
+  const other = edit((m) => { m.content[0].content = [img('OTHER')]; });
+  assert.equal(at(stripOldest(M, 1), 2, M, [M, other]), false, 'the marker stands for another image, put there in between');
+  assert.equal(at(stripOldest(M, 1), 2, M, []), false, 'what the marker stands for was never seen');
+  assert.equal(at(stripOldest(M, 1), 2, M, [M, M.slice(0, first)]), false, 'nor since the conversation went back before it');
   assert.equal(at(M, 2, stripOldest(M, 1)), false, 'an image in place of a marker: which one it was is not known');
   assert.equal(at(edit((m) => { m.content[0].content[0].text = REJECTED; }), 2, stripOldest(M, 1)), false, 'another marker text');
   assert.equal(at(stripOldest(M, 3).slice(0, 10)), false, 'no message after the span');
 });
 
 test('images removed while the summary is being written: it is saved, and the next request uses it; not after an edit or under the shared key', async () => {
-  for (const kind of ['plain', 'edit', 'shared key']) {
+  for (const kind of ['plain', 'edit', 'image replaced, then removed', 'shared key']) {
     const key = kind === 'shared key' ? 'default-0123456789' : 'abc-1', discarded = kind !== 'plain';
     const store = new RuleStore(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-media-')), () => {});
     const logs = [];
     const b = { metadata: { user_id: JSON.stringify({ session_id: 'abc-1' }) }, tools: [{ name: 'Read' }], messages: conv(12) };
     const later = [...stripOldest(b.messages, 4), a('new', 'toolu_new'), shot('toolu_new', img('NEW'))];
+    const replaced = structuredClone(b.messages);
+    replaced[3].content[0].content = [img('OTHER')];
     if (kind === 'edit') later[3].content.push({ type: 'text', text: 'edited' });
-    const t = new Trigger({ store, trigger: 1000, fraction: 0.5, log: (l) => logs.push(l), compact: async () => { t.onRequest(key, { ...b, messages: later }, false); return { summary: 'S1' }; } });
+    const t = new Trigger({ store, trigger: 1000, fraction: 0.5, log: (l) => logs.push(l), compact: async () => { if (kind.startsWith('image')) t.onRequest(key, { ...b, messages: replaced }, false); t.onRequest(key, { ...b, messages: later }, false); return { summary: 'S1' }; } });
     t.onRequest(key, b);
     const r = await t.onUsage(key, { cache_read_input_tokens: 500000 });
     assert.equal(logs.some((l) => /prefix superseded during compaction/.test(l)), discarded, kind);

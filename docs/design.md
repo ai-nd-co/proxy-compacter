@@ -83,7 +83,7 @@ unless set). It never raises `COMPACT_TRIGGER`, and an early start is logged as 
 The logs distinguish `rule saved`, `rule first applied` (once per rule per proxy process), and
 `prefix superseded during compaction`: the newest request no longer holds the compacted messages as they were, so the
 finished summary is not saved. An image or document after the retained head that Claude Code replaced with its marker
-meanwhile is not such a change (it is under the shared `default-` key, where rules are not matched that way).
+meanwhile, that very one and not one put there in between, is not such a change (it is under the shared `default-` key, where rules are not matched that way).
 
 `COMPACT_GLM_CONTEXT_TOKENS` (default 400000; `0` = no limit) is GLM's context window: a part with more material than
 fits one call (`glmChunkTokens`: the window less 16000 prompt tokens and the calls' `max_tokens`, at least 64000, times
