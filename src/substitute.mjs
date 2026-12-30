@@ -587,7 +587,8 @@ export function messageDigests(message) {
 }
 export const messageDigest = (message) => messageDigests(message).digest;
 // `latestMedia` (message index -> the `media` above, of the newest request) allows one difference after the retained
-// head, the one a saved rule is matched with too: an image or document that became Claude Code's marker, or the reverse.
+// head, one that a saved rule is matched with too: an image or document that became Claude Code's marker. Not the
+// reverse: a marker does not say which image it stood for.
 // Claude Code removes the oldest images as new ones come in, and that made a finished summary of an otherwise unchanged
 // history be thrown away (live 2026-12-30: 23 images removed four seconds into a compaction).
 export function matchesPrefixDigests(messages, len, digests, latestMedia = null, keepHead = 0) {
@@ -596,7 +597,8 @@ export function matchesPrefixDigests(messages, len, digests, latestMedia = null,
     const mine = messageDigests(messages[i]);
     if (mine.digest === digests[i]) continue;
     const now = i >= keepHead ? latestMedia?.get(i) : null;
-    if (!now || !mine.media || mine.media.form !== now.form || !mediaCompatible(mine.media.media, now.media, false)) return false;
+    if (!now || !mine.media || mine.media.form !== now.form || mine.media.media.length !== now.media.length
+      || !mine.media.media.every((s, k) => s === now.media[k] || (s.startsWith('m:') && now.media[k].startsWith('x:')))) return false;
   }
   return true;
 }

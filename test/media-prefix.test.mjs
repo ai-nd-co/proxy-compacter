@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { RuleStore, Trigger, ruleIdOf } from '../src/trigger.mjs';
+import { GEMINI_PROTOCOL } from '../src/gemini.mjs';
 import { applyRule, matchRule, mediaDigests, mediaPrefixHash, matchesPrefixDigests, messageDigest, messageDigests, prefixDigestsOf, prefixHash, PREFIX_CANON, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, resumeMediaDigests, resumePrefixHash, ruleId, thinkingKey } from '../src/substitute.mjs';
 
 // The markers Claude Code writes, verbatim (2026-11 transcripts): the media request limit, and an image the API rejected.
@@ -135,11 +136,11 @@ test('a rule stored before the change (exact hash, no prefixCanon) still matches
   assert.equal(mediaPrefixHash(plain, 3, 1), prefixHash(plain, 3));
 });
 
-test('latest-prefix digests: only an image that became a marker (or the reverse) after the head leaves the span current', () => {
+test('latest-prefix digests: only an image that became a marker after the head leaves the span current', () => {
   const M = conv(8);
-  const at = (L, keepHead = 2, len = 10) => {
+  const at = (L, keepHead = 2, from = M) => {
     const d = L.map(messageDigests);
-    return matchesPrefixDigests(M, len, d.map((x) => x.digest), new Map(d.flatMap((x, i) => (x.media ? [[i, x.media]] : []))), keepHead);
+    return matchesPrefixDigests(from, 10, d.map((x) => x.digest), new Map(d.flatMap((x, i) => (x.media ? [[i, x.media]] : []))), keepHead);
   };
   assert.ok(matchesPrefixDigests(M, 10, M.map(messageDigest)));
   assert.ok(at(M));
@@ -153,21 +154,24 @@ test('latest-prefix digests: only an image that became a marker (or the reverse)
   assert.equal(at(edit((m) => { m.content[0].content.push({ type: 'text', text: 'more' }); })), false, 'text added beside the marker');
   assert.equal(at(edit((m) => { m.content[0].content[0].text += ' more'; })), false, 'text that only starts as the marker');
   assert.equal(at(edit((m) => { m.content[0].content = []; })), false, 'the image dropped without a marker');
+  assert.equal(at(M, 2, stripOldest(M, 1)), false, 'an image in place of a marker: which one it was is not known');
+  assert.equal(at(edit((m) => { m.content[0].content[0].text = REJECTED; }), 2, stripOldest(M, 1)), false, 'another marker text');
   assert.equal(at(stripOldest(M, 3).slice(0, 10)), false, 'no message after the span');
 });
 
-test('images removed while the summary is being written: it is saved, and the next request uses it; an edit still discards it', async () => {
-  for (const edited of [false, true]) {
+test('images removed while the summary is being written: it is saved, and the next request uses it; not after an edit, under the shared key or in a Gemini request', async () => {
+  for (const kind of ['plain', 'edit', 'shared key', 'gemini']) {
+    const key = kind === 'shared key' ? 'default-0123456789' : 'abc-1', discarded = kind !== 'plain';
     const store = new RuleStore(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-media-')), () => {});
     const logs = [];
     const b = { metadata: { user_id: JSON.stringify({ session_id: 'abc-1' }) }, tools: [{ name: 'Read' }], messages: conv(12) };
     const later = [...stripOldest(b.messages, 4), a('new', 'toolu_new'), shot('toolu_new', img('NEW'))];
-    if (edited) later[3].content.push({ type: 'text', text: 'edited' });
-    const t = new Trigger({ store, trigger: 1000, fraction: 0.5, log: (l) => logs.push(l), compact: async () => { t.onRequest('abc-1', { ...b, messages: later }, false); return { summary: 'S1' }; } });
-    t.onRequest('abc-1', b);
-    const r = await t.onUsage('abc-1', { cache_read_input_tokens: 500000 });
-    assert.equal(logs.some((l) => /prefix superseded during compaction/.test(l)), edited);
-    if (edited) assert.equal(r, null);
+    if (kind === 'edit') later[3].content.push({ type: 'text', text: 'edited' });
+    const t = new Trigger({ store, trigger: 1000, fraction: 0.5, log: (l) => logs.push(l), compact: async () => { t.onRequest(key, { ...b, messages: later, ...(kind === 'gemini' ? { [GEMINI_PROTOCOL]: {} } : {}) }, false); return { summary: 'S1' }; } });
+    t.onRequest(key, b);
+    const r = await t.onUsage(key, { cache_read_input_tokens: 500000 });
+    assert.equal(logs.some((l) => /prefix superseded during compaction/.test(l)), discarded, kind);
+    if (discarded) assert.equal(r, null);
     else assert.equal(store.matchAny(later, 'abc-1')?.rule, r);
   }
 });

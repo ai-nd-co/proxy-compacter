@@ -2268,14 +2268,15 @@ export class Trigger {
       // Native compaction changes the conversation key. Ordinary forks and subagents have different keys too,
       // so only the client's continuation message supersedes the earlier histories under this session ID.
       for (const [key, state] of this.state) {
-        if (key !== session && key.replace(/-[0-9a-f]{10}$/, '') === sid) state.latestPrefix = [];
+        if (key !== session && key.replace(/-[0-9a-f]{10}$/, '') === sid) { state.latestPrefix = []; state.latestMedia = null; }
       }
     }
     s.prevPrefix = s.latestPrefix; s.prevThinking = s.latestThinking;
     s.continuation = isClientContinuation(body.messages[0], Boolean(body?.[GEMINI_PROTOCOL]));
     const digests = body.messages.map(messageDigests);
     s.latestPrefix = digests.map((d) => d.digest);
-    s.latestMedia = new Map(digests.flatMap((d, i) => (d.media ? [[i, d.media]] : [])));
+    // not where rule matching takes no marker for an image: under the shared `default-` key, in a Gemini request
+    s.latestMedia = session.startsWith('default-') || body?.[GEMINI_PROTOCOL] ? null : new Map(digests.flatMap((d, i) => (d.media ? [[i, d.media]] : [])));
     s.latestThinking = Uint8Array.from(body.messages, (m) => (m?.role === 'assistant' && Array.isArray(m.content) ? Math.min(255, m.content.filter((b) => b?.type === 'thinking' || b?.type === 'redacted_thinking').length) : 0));
     return at;
   }
