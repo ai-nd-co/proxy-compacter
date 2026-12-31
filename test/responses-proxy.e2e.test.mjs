@@ -26,7 +26,7 @@ const said = { type: 'response.output_item.done', item: { type: 'message', role:
 const FINISHED = /event: response\.completed\r?\ndata: [^\n]*\n\r?\n/;
 const normal = (tokens) => sse(created, going, said, done(tokens));
 
-// `answer(n, body, req)`: { status, type, chunks, slow } or null for a normal answer whose usage is a quarter of the body's bytes
+// `answer(n, body, req)`: { status, type, chunks, slow, open } or null for a normal answer whose usage is a quarter of the body's bytes
 async function upstream(t, answer = null) {
   const seen = [];
   const srv = http.createServer((req, res) => {
@@ -38,7 +38,8 @@ async function upstream(t, answer = null) {
       const a = answer?.(seen.length, body, mine) ?? { chunks: [normal(Math.round(raw.length / 4))] };
       res.writeHead(a.status ?? 200, { ...(a.type ? { 'content-type': a.type } : {}), 'x-made-up': 'kept' });   // the real one names no content type
       for (const x of a.chunks) { res.write(x); if (a.slow) await sleep(a.slow); }
-      if (!FINISHED.test(Buffer.concat(a.chunks.map((x) => Buffer.from(x))))) res.end();
+      res.on('close', () => { mine.closed = true; });
+      if (!a.open && !FINISHED.test(Buffer.concat(a.chunks.map((x) => Buffer.from(x))))) res.end();
     });
   });
   const port = await listen(srv);
@@ -418,9 +419,74 @@ test('files changed and a skill read through exec come back after a compaction',
   const items = [...head(), exec('p1', 'text(await tools.apply_patch("*** Begin Patch\\n*** Update File: beds/moss.md\\n@@\\n-a\\n+b\\n*** End Patch"))'), execOut('p1', 'done'),
     exec('p2', `tools.exec_command({cmd:"cat ${skill}/SKILL.md"})`), execOut('p2', 'shown'), ...rounds(0, 14), user('go on')];
   await turnAndCompact(p, items);
-  assert.match(p.log, /1 changed files, .* 1 skills/);
+  const skills = process.platform === 'linux';   // elsewhere the proxy has no read roots: nothing is read from disk
+  assert.match(p.log, skills ? /1 changed files, .* 1 skills/ : /1 changed files, .* 0 skills/);
   await post(p, [...items, assistant('ok'), user('and?')]).done;
   const sent = JSON.stringify(up.seen[1].body.input);
   assert.ok(sent.includes('/srv/ferns/beds/moss.md'));
-  assert.ok(sent.includes('Cut above the second leaf.'));
+  assert.equal(sent.includes('Cut above the second leaf.'), skills);
+});
+
+test('the provider is asked for an uncompressed answer: a refusal has to be readable', async (t) => {
+  const up = await upstream(t), p = await proxy(t, up);
+  await post(p, head(), { headers: { 'accept-encoding': 'gzip, br' } }).done;
+  assert.equal(up.seen[0].headers['accept-encoding'], 'identity');
+});
+
+test('over the cap with nothing left to compact: sent on with an ALARM, and a refusal goes to Codex, whose own compaction is what is left', async (t) => {
+  const refusals = Object.values(REFUSALS);
+  let refusal = null;
+  const up = await upstream(t, () => refusal), p = await proxy(t, up, { COMPACT_HARD_CAP: '3000' });
+  // one call with a huge output: there is no place to cut
+  const items = [...head(), exec('big'), execOut('big', 'x'.repeat(30000))];
+  const r = await post(p, items).done;
+  assert.equal(r.status, 200);
+  assert.deepEqual(up.seen[0].raw, r.sent);
+  assert.match(p.log, /ALARM #1 \S+: over the hard cap and nothing is left to compact/);
+  for (refusal of refusals) {
+    const n = up.seen.length, x = await post(p, items).done;
+    assert.equal(x.status, refusal.status ?? 200);
+    assert.equal(x.bytes.toString(), Buffer.concat(refusal.chunks.map((c) => Buffer.from(c))).toString());
+    assert.equal(up.seen.length, n + 1);
+  }
+  // the same once compactions have used up every place
+  refusal = null;
+  await post(p, [...head(), ...rounds(0, 8), exec('big'), execOut('big', 'x'.repeat(30000))], { thread: 't2' }).done;
+  assert.ok(notes(up.seen.at(-1).body) >= 1);
+  assert.match(p.log, /ALARM #5 \S+: over the hard cap and nothing is left to compact/);
+});
+
+test('a request the provider refused as too long is held for a compaction again when the client comes back with it', async (t) => {
+  const up = await upstream(t, (n) => (n === 1 ? REFUSALS['response.failed in a 200'] : null)), p = await proxy(t, up, { COMPACT_TEST_FAIL: '1', COMPACT_HOLD_RETRY_MS: '60000' });
+  const items = long(), first = post(p, items);
+  await until(() => /after try 1,/.test(p.log));
+  first.req.destroy();
+  await until(() => /caller disconnected during compaction/.test(p.log));
+  const r = await post(p, items).done;
+  assert.equal(r.status, 200);
+  assert.equal(up.seen.length, 2);
+  assert.equal(notes(up.seen[1].body), 1);
+});
+
+test('nothing of an answer that was replaced counts, and its stream is closed', async (t) => {
+  const refused = sse(created, { type: 'response.failed', response: { ...done(5000).response, error: tooLong } });
+  const up = await upstream(t, (n) => (n === 1 ? { chunks: [refused], open: true } : null)), dir = removeAtEnd(t, fs.mkdtempSync(path.join(os.tmpdir(), 'pc-codex-')));
+  const file = path.join(dir, 'usage.jsonl'), p = await proxy(t, up, { USAGE_LOG: file }, dir);
+  const r = await post(p, long()).done;
+  assert.equal(r.status, 200);
+  await until(() => up.seen[0].closed);
+  await until(() => fs.existsSync(file));
+  await sleep(50);
+  const lines = fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(lines.length, 1);
+  assert.ok(lines[0].applied);
+  assert.ok(!/upstream (?:response )?error/.test(p.log), p.log);
+});
+
+test('a stream that never comes to its first real event is not held without end', async (t) => {
+  const text = sse(created) + ': wait\n\n'.repeat(10000), up = await upstream(t, () => ({ chunks: [text], open: true })), p = await proxy(t, up);
+  const r = post(p, long());
+  await until(() => r.bytes.length === text.length, 5000);
+  assert.equal(r.bytes.toString(), text);
+  r.req.destroy();
 });

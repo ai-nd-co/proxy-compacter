@@ -2016,6 +2016,7 @@ export class Trigger {
   constructor({ store, compact, recompact = null, pointers = null, digestLater = null, render = null, dedupe = null, cleanup = null, trigger = 400_000, triggerFloor = trigger, fraction = 0.5, hardCap = 900_000, blockingMs = 1_500_000, summaryBudget = 150_000, retryMs = 600_000, holdRetryMs = 15_000, changedFiles = false, reads = 0, pin = null, roleDir = null, roots = {}, readRoots = null, minSpan = 0, archiveDir = null, graft = null, validate = null, idleSecs = 3600, idleMinTokens = 0, openerLeads = [], agentNote = '', log = console.error }) {
     this.openerLeads = Array.isArray(openerLeads) ? openerLeads : [];
     this.agentNote = agentNote;
+    this.uncuttable = new WeakSet();   // requests (bodies) with nothing left to compact
     Object.assign(this, { store, compact, recompact, pointers, digestLater, render, dedupe, cleanup, trigger, triggerFloor, fraction, hardCap, blockingMs, summaryBudget, retryMs, holdRetryMs, changedFiles, reads, pin, roleDir, roots, readRoots, minSpan, archiveDir, validate, log });
     this.counted = new Map(); // fingerprint of a request as sent -> its real size as the provider stated it
     this.holds = new Map(); // session -> how long and how often its over-cap requests have waited
@@ -2613,6 +2614,7 @@ export class Trigger {
   // outside the conversation's lock, the wait grows from `holdRetryMs` to HOLD_WAIT_MAX_MS and is cut short when the
   // first out-of-usage window ends. The only ways out are 'under' (send it), 'gone' (`gone()`: the caller left, its
   // retry waits again) and 'quit' (`quit()`: this process is stopping; the caller retries against the next one).
+  // Codex alone has a fourth, 'stuck': nothing is left to compact, so no later try can help; Codex's own compaction can.
   // `measure()` (optional): the real size of what would be sent, from the provider, or null when it cannot say; asked
   // only once a try has failed, so an estimate that reads high does not hold a request for good.
   // The caller leaves and returns every five minutes, so the count of tries and the time held belong to the conversation
@@ -2642,6 +2644,7 @@ export class Trigger {
         if (gone()) return 'gone';
         let size = over();
         if (size <= this.hardCap) return 'under';
+        if (this.uncuttable.has(body) && session.startsWith('responses-')) return 'stuck';
         const stated = measure ? await measure() : null;
         if (gone()) return 'gone';
         if (Number.isFinite(stated)) { size = stated; if (stated <= this.hardCap) { this.log(`[compact] ${session}: really ${stated} tokens, not over the hard cap; sent`); return 'under'; } }
@@ -2854,7 +2857,7 @@ export class Trigger {
     }
     const prevAttachments = prev === matched ? matchedAttachments : (Array.isArray(prev?.attachments) ? prev.attachments.slice() : []);
     const c = chooseCut(M, prev, this.fraction);
-    if (!c) { this.log(`[compact] ${session}: no valid cut yet (${M.length} messages); retrying on the next response`); return null; }
+    if (!c) { this.log(`[compact] ${session}: no valid cut yet (${M.length} messages); retrying on the next response`); this.uncuttable.add(body); return null; }
     // Once the stacked summaries are most of the conversation, what is left to compact is small and each round frees
     // little: the size is back over the trigger within minutes and the next round takes the recent work too (live,
     // 2026-10-13: five rounds, the last two freeing 12% and 6%). Below `minSpan` estimated tokens the background
@@ -2892,6 +2895,7 @@ export class Trigger {
         const fixed = total - (estTokensOf(M.slice(c.base)) + reducibleReads + reducibleSummary) * this.st(session).scale;
         if (fixed > this.hardCap) {
           this.log(`[compact] ${session}: skipping blocking compaction: irreducible carried prefix (~${Math.round(fixed)} est tokens) already exceeds hard cap ${this.hardCap} and only ~${c.spanTokens} est tokens left to compact (under ${this.minSpan})`);
+          this.uncuttable.add(body);
           return null;
         }
       }

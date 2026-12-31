@@ -378,6 +378,7 @@ function usageTee(res, meta, onUsage, onThinking) {
 
 // What the reader below takes from an answer, by protocol: the usage in an event, the type of an error body.
 const GEMINI_ANSWER = { usage: (ev) => geminiUsageToStandard(ev?.response?.usageMetadata || ev?.usageMetadata), errorType: geminiErrorType };
+const HELD_START_MAX = 64 * 1024;   // of a Codex answer, before its first real event (measured: under 3 KB)
 const RESPONSES_ANSWER = { usage: responsesUsageToStandard, errorType: (text) => responsesError(text).type };
 
 // Reads a Gemini/CCPA or Responses SSE or JSON response as it streams through, translating its usage to standard fields.
@@ -404,7 +405,8 @@ function adaptedUsageTee(res, meta, onUsage, answer, onEvent = null) {
   let lastError = null;
   let finalized = false;
   const takeEvent = (ev) => {
-    onEvent?.(ev);
+    if (onEvent?.(ev)) finalized = true;   // another request took this one's place: nothing of this answer counts
+    if (finalized) return;
     const u = answer.usage(ev);
     if (u) lastUsage = u;
     // Codex closes its connection after the event that carries the usage, so the end of the stream is never seen
@@ -724,6 +726,7 @@ function handle(req, res, kind) {
       for (const [k, v] of Object.entries(req.headers)) if (!HOP.has(k)) headers[k] = v;
       headers['content-length'] = buf.length;
       delete headers['accept-encoding']; // the usage tee reads the stream
+      if (isResponses) headers['accept-encoding'] = 'identity';   // so do the refusals inside it
       if (isMsg && betaSent(bind, headers['anthropic-beta']) && !hasBeta(headers['anthropic-beta']))
         headers['anthropic-beta'] = headers['anthropic-beta'] ? `${headers['anthropic-beta']},${BINDING_BETA}` : BINDING_BETA;
       return headers;
@@ -773,7 +776,8 @@ function handle(req, res, kind) {
     // here: the calibrated estimate decides.)
     const overCap = async (cand) => {
       const hash = ruleIdOf(cand.rule), size = trigger.sizeOf(session, cand.estimate, hash);
-      if (adapted) return size > trigger.hardCap;
+      // (a request Codex sends again after a refusal is too long still)
+      if (adapted) return size > trigger.hardCap || (isResponses && trigger.counted.size > 0 && trigger.counted.get(fpOf(cand)) > trigger.hardCap);
       const most = Math.max(size, trigger.boundOf(session, cand.estimate, hash));
       if (most <= trigger.hardCap && !trigger.counted.has(trigger.counted.size ? fpOf(cand) : '')) return false;
       const n = await stated(cand);
@@ -791,10 +795,11 @@ function handle(req, res, kind) {
         // Rules and thinking journals may have changed while the request was waiting.
         prepared = undefined;
         const cand = prepare(matched());
+        if (outcome === 'stuck') { stuck = true; console.error(`ALARM #${n} ${session}: over the hard cap and nothing is left to compact; sent on as it is, a refusal goes to Codex`); return cand; }
         if (!await overCap(cand)) { if (clientGone || released) return null; return cand; }
       }
     };
-    let prepare = null, prepared, preparedFor, matched = null, sentFp = null;
+    let prepare = null, prepared, preparedFor, matched = null, sentFp = null, stuck = false;
     const messagePath = req.method === 'POST' && /^\/v1\/messages(\/count_tokens)?(?:\?|$)/.exec(req.url);
     const isMsg = Boolean(messagePath);
     const isCount = Boolean(messagePath?.[1]);
@@ -905,7 +910,7 @@ function handle(req, res, kind) {
         // (a restored history was not measured by overCap)
         const own = main && compact && trigger.counted.size ? trigger.counted.get(sentFp ? sentFp() : fpOf({ body })) ?? null : null;
         const size = own ?? (substitutionFailed && !adapted ? trigger.boundOf(session, fwdEst, null) : trigger.sizeOf(session, fwdEst, ruleIdOf(rule)));
-        if (size > trigger.hardCap && main && compact) {
+        if (size > trigger.hardCap && main && compact && !stuck) {
           // a failed substitution, or a refusal of the same request that arrived meanwhile: cut off, the caller retries it whole
           console.error(`ALARM #${n} ${session}: ~${Math.ceil(size)} tokens, over hard cap ${trigger.hardCap}${substitutionFailed ? ', and it could not be substituted' : ''}; not forwarded, the caller retries`);
           res.destroy();
@@ -932,7 +937,7 @@ function handle(req, res, kind) {
       up = (UPSTREAM.protocol === 'http:' ? http : https).request({ hostname: UPSTREAM_HOST, port: UPSTREAM.port || (UPSTREAM.protocol === 'http:' ? 80 : 443), path: req.url, method: req.method, headers }, (ur) => {
         // The provider counted more than its window: our size was wrong. Handing that answer on makes the client compact
         // the whole conversation itself; the request waits for our compaction instead and is sent again.
-        if (main && compact && !isCount && (ur.statusCode === 400 || ur.statusCode === 413)) {
+        if (main && compact && !isCount && !stuck && (ur.statusCode === 400 || ur.statusCode === 413)) {
           const got = [];
           let bytes = 0, passed = false;
           const meta = { n, url: pathOnly(req.url), session, main, applied, ruleApplied: Boolean(rule), substitutionFailed, bytes: body.length, t: new Date().toISOString() };
@@ -1008,13 +1013,14 @@ function handle(req, res, kind) {
         // that one is read nothing is passed on; afterwards the stream goes out as it came.
         let onEvent = null;
         if (isResponses && ur.statusCode === 200 && (rule || (main && compact))) {
-          const held = [], keep = (c) => held.push(c);
+          let bytes = 0;
+          const held = [], keep = (c) => { held.push(c); if ((bytes += c.length) > HELD_START_MAX) onEvent?.(null); };
           onEvent = (ev) => {
             if (ev?.type === 'response.created' || ev?.type === 'response.in_progress') return;
             onEvent = null;
             const refusal = responsesError(ev);
             if (refusal) console.error(`ERROR #${n} ${ur.statusCode}: ${refusal.type}`);
-            if (refusal?.tooLong && main && compact && prepare) { replaced = true; refusedAsTooLong(''); }
+            if (refusal?.tooLong && main && compact && prepare && !stuck) { replaced = true; refusedAsTooLong(''); }
             else if (refusal?.unpaired && rule) {
               const fits = trigger.sizeOf(session, requestEstimate(parsed), null) <= trigger.hardCap;
               console.error(`ALARM #${n} ${session}: the provider refused the compacted request (${refusal.type}: a tool call without its pair); ${fits ? 'the original is sent once' : 'the original is over the hard cap, so the refusal is passed on'}`);
@@ -1025,7 +1031,7 @@ function handle(req, res, kind) {
               }
             }
             ur.off('data', keep);
-            if (replaced) return;
+            if (replaced) { ur.destroy(); return; }
             res.writeHead(ur.statusCode, h);
             for (const c of held) res.write(c);
             ur.pipe(res);
@@ -1043,10 +1049,10 @@ function handle(req, res, kind) {
         else if (adapted) adaptedUsageTee(ur, { n, url: pathOnly(req.url), session, main, applied, substitutionFailed, bytes: body.length, t: new Date().toISOString() },
           main && trigger ? (u) => {
             trigger.onUsage(session, u, parsed, fwdEst, ruleIdOf(rule), { requestAt, lastCompactionMs: rule?.made?.ms, start: !stopping });
-          } : null, answer, (ev) => { finished ||= isResponses && /^response\.(?:completed|incomplete|failed)$/.test(ev?.type); onEvent?.(ev); });
+          } : null, answer, (ev) => { finished ||= isResponses && /^response\.(?:completed|incomplete|failed)$/.test(ev?.type); onEvent?.(ev); return replaced; });
         // The upstream can die after its headers (a reset mid-stream). Unhandled, that 'error' on the response stream
         // takes the whole process down; handled, only this answer is cut and the client retries it.
-        ur.on('error', (e) => { if (finished && clientGone) return; console.error(`upstream response error #${n}: ${e.code || e.message}`); if (!replaced) res.destroy(); });
+        ur.on('error', (e) => { if (replaced || (finished && clientGone)) return; console.error(`upstream response error #${n}: ${e.code || e.message}`); res.destroy(); });
         if (!peeking) ur.pipe(res);
       });
       // Before the answer started: a 502 the client retries. After it started (a reset mid-stream): cut the client's
