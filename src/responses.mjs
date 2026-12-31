@@ -51,7 +51,8 @@ const UNKNOWN_MAX = 2000;
 const typeOf = (x) => x?.type || (x?.role ? 'message' : '');
 const partsOf = (content) => (typeof content === 'string' ? [{ type: 'input_text', text: content }] : Array.isArray(content) ? content : []);
 const isRoleNews = (p) => typeof p?.text === 'string' && ROLE_NEWS_RE.test(p.text);
-const isContext = (p) => typeof p?.text === 'string' && (CONTEXT_RE.test(p.text) || isRoleNews(p));
+// (role news is a developer message; the same text in a user message is a person's quotation)
+const isContext = (p) => typeof p?.text === 'string' && CONTEXT_RE.test(p.text);
 const isCall = (type) => /^(?:function|custom_tool|local_shell|tool_search)_call$/.test(type);
 const isOutput = (type) => /_output$/.test(type);
 const isOwnCompaction = (type) => type === 'compaction' || type === 'context_compaction';

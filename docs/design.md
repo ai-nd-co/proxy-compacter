@@ -37,7 +37,7 @@ stalled endpoint fails the swap instead of hanging the client. A blocking reques
 `COMPACT_TOTAL_TIMEOUT_MS` deadline across the wait for the session lock and all compaction rounds.
 The blocking deadline uses the default when the setting is unset or non-positive.
 
-A main-thread request over `COMPACT_HARD_CAP` never goes upstream: Claude Code would compact the whole conversation
+A main-thread request over `COMPACT_HARD_CAP` never goes upstream (one exception, Codex: [codex.md](codex.md)): Claude Code would compact the whole conversation
 itself close to its window, which replaces everything by one short summary. It is held until a compaction has brought it
 under the cap (`holdUntilUnder`):
 - Each try has a deadline of its own. After a failed one the next starts after `COMPACT_HOLD_RETRY_MS` (default 15000),

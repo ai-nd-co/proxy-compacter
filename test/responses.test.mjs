@@ -247,8 +247,10 @@ test('carried: of changed role files the newest text of each path, whole', () =>
   assert.deepEqual(carried([later, both]).items, [both]);
   const back = [developer(news(['/r/role.md', 'FERN'])), developer(news(['/r/role.md', 'MOSS'])), developer(news(['/r/role.md', 'FERN']))];
   assert.deepEqual(carried(back).items, back.slice(2));
-  const plain = [user(news(['/r/role.md', 'FERN']).replace(/<\/?role-files>/g, ''), 'typed'), user(news(['/r/role.md', 'MOSS']).replace(/<\/?role-files>/g, ''))];
-  assert.deepEqual(carried(plain).items, plain.slice(1));
+  // a person quoting such news: their words, and the real news stays in force
+  const real = developer(news(['/r/role.md', 'MOSS'])), quote = news(['/r/role.md', 'FERN']);
+  assert.deepEqual(carried([real, user(quote)]).items, [real]);
+  assert.equal(mapped(user(quote))[0].content[0].text, quote);
 });
 
 test('pairs: every call one output and every output one call, over parallel calls', () => {
@@ -350,12 +352,10 @@ test('what a person typed is theirs, also when it starts like a wrapper of a har
 
 test('news of role files is material for no summary: a line names them, their size still counts', () => {
   const news = `# YOUR ROLE FILES HAVE CHANGED\n===== /r/role.md =====\n${'End with FERN. '.repeat(9000)}\n===== prompts/base.md =====\nMOSS`;
-  for (const make of [developer, user]) {
-    const { messages } = canonical([make(`<role-files>${news}</role-files>`)]), seen = classify(messages, 2, 3).map((x) => x.text).join();
-    assert.ok(!/FERN|MOSS/.test(seen));
-    assert.ok(seen.includes('/r/role.md') && seen.includes('prompts/base.md'));
-    assert.ok(estTokens(messages[2]) > news.length / 4);
-  }
+  const { messages } = canonical([developer(`<role-files>${news}</role-files>`)]), seen = classify(messages, 2, 3).map((x) => x.text).join();
+  assert.ok(!/FERN|MOSS/.test(seen));
+  assert.ok(seen.includes('/r/role.md') && seen.includes('prompts/base.md'));
+  assert.ok(estTokens(messages[2]) > news.length / 4);
 });
 
 test('carried: role news with any path, and with none that is recognised', () => {

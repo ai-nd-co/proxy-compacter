@@ -1035,6 +1035,7 @@ function handle(req, res, kind) {
             ur.off('data', keep);
             if (replaced) { ur.destroy(); return; }
             res.writeHead(ur.statusCode, h);
+            res.flushHeaders();   // a silent answer has no bytes yet that would carry them
             for (const c of held) res.write(c);
             ur.pipe(res);
           };

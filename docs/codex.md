@@ -45,12 +45,14 @@ codex exec -c openai_base_url="http://127.0.0.1:8792/agent/my-agent/backend-api/
   `===== <path> =====`; the newest text of each path stays, word for word, and the summariser sees only
   the paths.
 - A tool call and its output are never parted: the provider refuses that with an error event inside a 200 stream. The first
-  events of such a stream are held back until it is clear that the request was accepted.
+  events of such a stream are held back until it is clear that the request was accepted (at most 64 KB and one minute).
 - A request over the hard cap waits without response headers, for as long as a summary fails. Codex waited 330 seconds
   that way; after headers it gives up after 300 seconds of silence.
 - A context-length error is not passed on while a compaction can help: Codex would take its history as full and compact it.
 - Over the hard cap with nothing left to compact, the request is sent on as it is with an `ALARM`, and a refusal is passed on:
   then Codex's own compaction is what helps.
+- A request over the hard cap with nothing left to compact is sent on as it is, with an `ALARM`; a refusal then goes to
+  Codex. Claude and Gemini requests are never sent over the cap.
 - Codex's own compaction stays the safety net. If it happens, its request gets the stored summary, the log has an `ALARM`,
   and the thread goes on under a new key.
 
