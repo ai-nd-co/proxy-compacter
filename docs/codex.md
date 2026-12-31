@@ -8,6 +8,7 @@
 | Setting | Value |
 |---|---|
 | `UPSTREAM` | `https://chatgpt.com` |
+| `COMPACTOR` | `src/compactor.mjs` of this repository (or another module exporting `compactWithEnv`). **Unset, nothing is ever compacted**; the configuration of an installed proxy sets it, but also requires a client key, so start this process with its settings in the environment. The summariser's own settings are in [design.md](design.md) |
 | `PORT`, `STORE_DIR`, `COMPACT_ARCHIVE_DIR` | its own |
 | `COMPACT_TRIGGER`, `COMPACT_HARD_CAP` | below 90 % of the model's window, where Codex compacts by itself (784,800 for a window of 872,000), e.g. 700000 and 760000 |
 | `COMPACT_READ_ROOTS` | the folders whose skill files may be read back from disk |
@@ -22,7 +23,8 @@ For one run, or in `config` of `thread/start` and `thread/resume`:
 codex exec -c openai_base_url="http://127.0.0.1:8792/agent/my-agent/backend-api/codex" -c features.enable_request_compression=false …
 ```
 
-- `my-agent` names the agent in the log and in the note after a compaction; without a name the path is `/backend-api/codex`.
+- `my-agent` marks the conversation as a named agent's: with `COMPACT_AGENT_NOTE` set, its summaries carry that sentence, and
+  those of its sub-agents do not. The name is not in the log. Without one the path is `/backend-api/codex`.
 - The built-in provider is used on purpose. Codex refuses to change the provider of an existing thread, and a thread
   started on a provider of its own cannot be opened without it. With a moved address, leaving the setting out on the next
   resume sends the same thread directly again.
@@ -40,12 +42,15 @@ codex exec -c openai_base_url="http://127.0.0.1:8792/agent/my-agent/backend-api/
 - From the replaced part these items are sent on as they were: later developer messages, tool updates, loaded skills and
   context, Codex's own opaque summaries, and items of an unknown type. Of those that state a present condition only the
   newest stays. A message that starts with `# YOUR ROLE FILES HAVE CHANGED` carries whole files under lines
-  `===== <path> =====`; the newest text of each path stays, word for word.
+  `===== <path> =====`; the newest text of each path stays, word for word, and the summariser sees only
+  the paths.
 - A tool call and its output are never parted: the provider refuses that with an error event inside a 200 stream. The first
   events of such a stream are held back until it is clear that the request was accepted.
-- A request over the hard cap waits without response headers. Codex waited 330 seconds that way; after headers it gives up
-  after 300 seconds of silence.
+- A request over the hard cap waits without response headers, for as long as a summary fails. Codex waited 330 seconds
+  that way; after headers it gives up after 300 seconds of silence.
 - A context-length error is not passed on while a compaction can help: Codex would take its history as full and compact it.
+- Over the hard cap with nothing left to compact, the request is sent on as it is with an `ALARM`, and a refusal is passed on:
+  then Codex's own compaction is what helps.
 - Codex's own compaction stays the safety net. If it happens, its request gets the stored summary, the log has an `ALARM`,
   and the thread goes on under a new key.
 
