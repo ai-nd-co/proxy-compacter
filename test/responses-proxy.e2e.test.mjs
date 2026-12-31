@@ -24,7 +24,7 @@ const done = (tokens) => ({ type: 'response.completed', response: { id: 'r1', us
 const said = { type: 'response.output_item.done', item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Готово “ok”' }] } };
 const normal = (tokens) => sse(created, going, said, done(tokens));
 
-// `answer(n, body, req)`: { status, type, chunks } or null for a normal answer whose usage is a quarter of the body's bytes
+// `answer(n, body, req)`: { status, type, chunks, slow } or null for a normal answer whose usage is a quarter of the body's bytes
 async function upstream(t, answer = null) {
   const seen = [];
   const srv = http.createServer((req, res) => {
@@ -269,4 +269,109 @@ test('a request of another kind, or one without a thread, passes untouched even 
     assert.deepEqual(up.seen.at(-1).raw, r.sent);
   }
   assert.equal(p.saved(), 0);
+});
+
+const tooLong = { code: 'context_length_exceeded', message: 'Your input exceeds the context window of this model.' };
+const REFUSALS = {
+  'an HTTP 400': { status: 400, type: 'application/json', chunks: [JSON.stringify({ error: { type: 'invalid_request_error', ...tooLong } })] },
+  'response.failed in a 200': { chunks: [sse(created, going, { type: 'response.failed', response: { id: 'r1', usage: null, error: tooLong } })] },
+  'an error event in a 200, cut into single bytes': { chunks: [...Buffer.from(sse(created, { type: 'error', error: { type: 'invalid_request_error', ...tooLong } }))].map((b) => Buffer.from([b])) },
+};
+const long = () => [...head(), ...rounds(0, 14), user('go on')];
+
+for (const [name, refusal] of Object.entries(REFUSALS)) test(`too long for the model (${name}): compacted and sent again, the client sees only the answer`, async (t) => {
+  const up = await upstream(t, (n) => (n === 1 ? refusal : null)), p = await proxy(t, up);
+  const r = await post(p, long()).done;
+  assert.equal(r.status, 200);
+  assert.equal(r.bytes.toString(), normal(Math.round(up.seen[1].raw.length / 4)));
+  assert.equal(up.seen.length, 2);
+  assert.equal(notes(up.seen[1].body), 1);
+  assert.match(p.log, /refused the request as too long/);
+});
+
+test('too long and not substitutable: the connection is cut, so Codex tries again instead of marking its history full', async (t) => {
+  const items = [...long(), exec('lost'), user('stop')];
+  for (const refusal of Object.values(REFUSALS)) {
+    const up = await upstream(t, (n) => (n > 1 ? refusal : null)), p = await proxy(t, up, { COMPACT_TRIGGER: '2000' });
+    await turnAndCompact(p, long());
+    const r = await post(p, items).done;
+    assert.ok(r.cut);
+    assert.equal(r.status, null);
+    assert.equal(r.bytes.length, 0);
+    assert.equal(up.seen.length, 2);
+    assert.match(p.log, /ALARM #2 .*could not be substituted; connection cut/);
+    await p.stop();
+  }
+});
+
+test('too long for Codex\'s own compaction: passed on byte for byte, Codex shortens it itself', async (t) => {
+  const refusal = REFUSALS['response.failed in a 200'], up = await upstream(t, () => refusal), p = await proxy(t, up);
+  const r = await post(p, [...long(), { type: 'compaction_trigger' }], { info: { request_kind: 'compaction' } }).done;
+  assert.equal(r.bytes.toString(), refusal.chunks[0]);
+  assert.equal(up.seen.length, 1);
+});
+
+const parted = sse(created, going, { type: 'error', error: { type: 'invalid_request_error', code: 'validation_error', message: 'No tool output found for custom tool call call_lost_nine.' } });
+test('a compacted request refused for a call without its pair: ALARM, the original once; over the cap or refused again, the refusal goes on', async (t) => {
+  let refuse = (n) => n === 2;
+  const up = await upstream(t, (n) => (refuse(n) ? { chunks: [parted] } : null)), p = await proxy(t, up, { COMPACT_TRIGGER: '2000' });
+  await turnAndCompact(p, long());
+  const items = [...long(), assistant('ok'), user('and?')];
+  const r = await post(p, items).done;
+  assert.equal(up.seen.length, 3);
+  assert.equal(notes(up.seen[1].body), 1);
+  assert.deepEqual(up.seen[2].raw, r.sent);
+  assert.equal(r.bytes.toString(), normal(Math.round(r.sent.length / 4)));
+  assert.match(p.log, /ALARM #2 \S+: the provider refused the compacted request \(validation_error:/);
+  assert.ok(!p.log.includes('call_lost_nine'), 'the text of the refusal is not logged');
+  refuse = () => true;
+  const again = await post(p, items).done;
+  assert.equal(again.bytes.toString(), parted);
+  assert.equal(up.seen.length, 5);
+  await p.stop();
+  const small = await proxy(t, up, { COMPACT_HARD_CAP: '2000' }, p.dir);
+  const over = await post(small, items).done;
+  assert.equal(over.bytes.toString(), parted);
+  assert.equal(up.seen.length, 6);
+  assert.match(small.log, /the original is over the hard cap/);
+});
+
+test('every other stream goes out byte for byte, wherever it is cut', async (t) => {
+  const streams = {
+    normal: normal(50),
+    'CRLF and a comment': ': hi\n\n'.replaceAll('\n', '\r\n') + normal(50).replaceAll('\n', '\r\n'),
+    'another error': sse(created, going, { type: 'response.failed', response: { id: 'r1', error: { code: 'server_error', message: 'made up' } } }),
+    'only the first events': sse(created, going),
+    'nothing': '',
+    'no stream at all': '{"made":"up"}',
+    'an error after the answer began': sse(created, going, said, { type: 'error', error: tooLong }),
+  };
+  let now;
+  const up = await upstream(t, () => ({ chunks: now })), p = await proxy(t, up);
+  for (const [name, text] of Object.entries(streams)) {
+    const b = Buffer.from(text);
+    for (const size of [1, 7, 64, b.length || 1]) {
+      now = []; for (let i = 0; i < b.length; i += size) now.push(b.subarray(i, i + size));
+      const r = await post(p, long()).done;
+      assert.equal(r.status, 200, name);
+      assert.equal(r.bytes.toString(), text, `${name}, ${size}`);
+      assert.ok(!r.cut);
+    }
+  }
+  assert.equal(up.seen.length, 4 * Object.keys(streams).length);
+});
+
+test('the answer is passed on as soon as its first real event is there, not at its end', async (t) => {
+  const up = await upstream(t, () => ({ slow: 400, chunks: [sse(created, going), sse(said), sse(done(50))] })), p = await proxy(t, up);
+  const r = post(p, long());
+  await until(() => r.bytes.length > 0);
+  assert.equal(r.bytes.toString(), sse(created, going, said));
+  await r.done;
+  assert.equal(r.bytes.toString(), sse(created, going, said, done(50)));
+});
+
+test('the usage of the stream decides the next compaction, though the provider names no content type', async (t) => {
+  const up = await upstream(t, () => ({ chunks: [normal(9000)] })), p = await proxy(t, up, { COMPACT_TRIGGER: '8000' });
+  await turnAndCompact(p, long());
+  assert.match(p.log, /start at ~90\d\d tokens/);
 });
