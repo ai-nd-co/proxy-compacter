@@ -409,3 +409,18 @@ test('the usage of the stream decides the next compaction, though the provider n
   await turnAndCompact(p, long());
   assert.match(p.log, /start at ~90\d\d tokens/);
 });
+
+test('files changed and a skill read through exec come back after a compaction', async (t) => {
+  const root = fs.realpathSync(removeAtEnd(t, fs.mkdtempSync(path.join(os.tmpdir(), 'pc-codex-')))), skill = path.join(root, '.codex', 'skills', 'prune');
+  fs.mkdirSync(skill, { recursive: true });
+  fs.writeFileSync(path.join(skill, 'SKILL.md'), '---\nname: prune\n---\nCut above the second leaf.\n');
+  const up = await upstream(t), p = await proxy(t, up, { COMPACT_TRIGGER: '2000', COMPACT_READ_ROOTS: root });
+  const items = [...head(), exec('p1', 'text(await tools.apply_patch("*** Begin Patch\\n*** Update File: beds/moss.md\\n@@\\n-a\\n+b\\n*** End Patch"))'), execOut('p1', 'done'),
+    exec('p2', `tools.exec_command({cmd:"cat ${skill}/SKILL.md"})`), execOut('p2', 'shown'), ...rounds(0, 14), user('go on')];
+  await turnAndCompact(p, items);
+  assert.match(p.log, /1 changed files, .* 1 skills/);
+  await post(p, [...items, assistant('ok'), user('and?')]).done;
+  const sent = JSON.stringify(up.seen[1].body.input);
+  assert.ok(sent.includes('/srv/ferns/beds/moss.md'));
+  assert.ok(sent.includes('Cut above the second leaf.'));
+});

@@ -9,7 +9,8 @@
 //   (one entry more, the end); item types without a mapping here, for the log; what Codex's own compactions left.
 // - `message[MATCH_KEY]`: what prefix matching compares, made of named raw fields and not of the readable text, so a
 //   later change of the mapping never costs a stored rule.
-import { MATCH_KEY, renderChangedFiles, renderSkillsText, sha } from './substitute.mjs';
+import { execCalls } from './codex-exec.mjs';
+import { MATCH_KEY, STANDS_FOR, renderChangedFiles, renderSkillsText, sha } from './substitute.mjs';
 import { renderReadsAsText } from './gemini.mjs';
 
 export const RESPONSES_PROTOCOL = Symbol('proxy-compacter.responses');
@@ -79,7 +80,7 @@ const toolNames = (tools, space = '') => (Array.isArray(tools) ? tools : []).fla
 const toolsText = (x) => `[tools: ${toolNames(x.tools).join(', ')}; ${JSON.stringify(x.tools ?? []).length} characters]`;
 
 // One raw item (never a reasoning one) as { role, content }.
-function toMessage(x, index, unknown) {
+function toMessage(x, index, unknown, cwd) {
   const type = typeOf(x), parts = partsOf(x?.content);
   const user = (...content) => ({ role: 'user', content }), assistant = (...content) => ({ role: 'assistant', content });
   const some = (blocks) => (blocks.length ? blocks : [text('')]);
@@ -90,7 +91,8 @@ function toMessage(x, index, unknown) {
   }
   if (isCall(type)) {
     const name = [x.namespace, x.name ?? type.slice(0, -'_call'.length)].filter(Boolean).join('__').replace(/[^A-Za-z0-9_-]/g, '_');
-    return assistant({ type: 'tool_use', id: x.call_id ?? x.id ?? `item_${index}`, name, input: callInput(x) });
+    const calls = name === 'exec' && typeof x.input === 'string' ? execCalls(x.input, cwd) : [];
+    return assistant({ type: 'tool_use', id: x.call_id ?? x.id ?? `item_${index}`, name, input: callInput(x), ...(calls.length ? { [STANDS_FOR]: calls } : {}) });
   }
   if (isOutput(type)) {
     const out = type === 'tool_search_output' ? toolsText(x) : x.output;
@@ -134,7 +136,7 @@ export function responsesToCanonical(parsed) {
     else break;
   }
   // `waiting`: reasoning whose own item has not come yet; `from`: where it starts
-  let waiting = [], from = -1, last = null;
+  let waiting = [], from = -1, last = null, cwd = null;
   for (; i < items.length; i++) {
     const x = items[i];
     if (typeOf(x) === 'reasoning') {
@@ -142,7 +144,8 @@ export function responsesToCanonical(parsed) {
       waiting.push({ type: 'thinking', thinking: '', signature: x.encrypted_content ?? '' });   // for its size only
       continue;
     }
-    const m = { ...toMessage(x, i, unknown), [MATCH_KEY]: matchKey(x) };
+    if (x?.role === 'user') for (const p of partsOf(x.content)) if (isContext(p)) cwd = /<environment_context>[^]*?<cwd>(\/[^<]*)<\/cwd>/.exec(p.text)?.[1] ?? cwd;
+    const m = { ...toMessage(x, i, unknown, cwd), [MATCH_KEY]: matchKey(x) };
     if (m.role === 'assistant') {
       m.content.unshift(...waiting);
       waiting = [];

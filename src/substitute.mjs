@@ -72,6 +72,8 @@ const stripCC = (b, media = false) => {
 // A message may bring its own match key (the Responses adapter gives one to each): it stands for the message in every form
 // below, images included, so such a message has no media entries.
 export const MATCH_KEY = Symbol('proxy-compacter.matchKey');
+// On a tool_use whose tool runs others (Codex's `exec`): the standard calls it stands for, [{ name, input }].
+export const STANDS_FOR = Symbol('proxy-compacter.standsFor');
 export const canon = (msg) => msg[MATCH_KEY] ?? JSON.stringify(Array.isArray(msg.content) ? { ...msg, content: msg.content.map((b) => stripCC(b)) } : msg);
 export const mediaCanon = (msg) => msg[MATCH_KEY] ?? JSON.stringify(Array.isArray(msg.content) ? { ...msg, content: msg.content.map((b) => stripCC(b, msg.role === 'user')) } : msg);
 // One entry per placeholder of mediaCanon, in order: 'm:' + digest of an image or document, 'x:' + digest of a marker.

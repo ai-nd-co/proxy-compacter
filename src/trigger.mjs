@@ -10,7 +10,7 @@ import { BackgroundFile, appendPrivate, readArchiveFile, writeFileAtomic } from 
 import { agedOutNote, agedOutOf, renderAgedSection, renderArchive, renderOpenItems, rendersOpenItems } from './archive.mjs';
 import { applyGeminiRule, compactAttachmentForRule, GEMINI_PROTOCOL, geminiToCanonical, isAnonymousGeminiSession, legacyGeminiMessages } from './gemini.mjs';
 import { applyResponsesRule, RESPONSES_PROTOCOL, responsesToCanonical } from './responses.mjs';
-import { applyRule, canon, changedInPrefix, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isIntactResume2, isToolChange, latestMediaOf, matchesPrefixDigests, matchRule, mediaCompatible, mediaDigests, mediaOmitConflict, mediaOmitEntries, mediaOmitFingerprint, mediaOmitPrefixHash, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, messageDigests, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking, validMediaOmit } from './substitute.mjs';
+import { applyRule, STANDS_FOR, canon, changedInPrefix, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isIntactResume2, isToolChange, latestMediaOf, matchesPrefixDigests, matchRule, mediaCompatible, mediaDigests, mediaOmitConflict, mediaOmitEntries, mediaOmitFingerprint, mediaOmitPrefixHash, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, messageDigests, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking, validMediaOmit } from './substitute.mjs';
 
 // Conversations of the protocols other than Anthropic's: each has a thread id of its own, their session keys and rules are
 // kept apart from Claude's by a prefix, and what is there for the ways Claude Code changes its history is off.
@@ -82,6 +82,7 @@ export function spanAttachments(messages, includeAssistant = false) {
 
 // Files changed in a span: written by the agent's file tools, or by common shell writes (sed -i, redirection, tee).
 // Only paths are carried here; the few files the agent worked from are re-read separately (`reads`, off by default).
+const standardCalls = (content) => content.flatMap((b) => (b?.[STANDS_FOR] ? b[STANDS_FOR].map((c) => ({ type: b.type, id: b.id, ...c })) : [b]));
 const FILE_TOOLS = { Edit: 'file_path', MultiEdit: 'file_path', Write: 'file_path', NotebookEdit: 'notebook_path' };
 const PATH = String.raw`(\/[\w.@+~-][\w./@+~-]*)`;
 const SHELL_WRITES = [
@@ -121,7 +122,7 @@ export function changedPaths(messages) {
   const out = [];
   for (const m of messages) {
     if (m.role !== 'assistant' || !Array.isArray(m.content)) continue;
-    for (const b of m.content) {
+    for (const b of standardCalls(m.content)) {
       if (b?.type !== 'tool_use') continue;
       const k = FILE_TOOLS[b.name];
       if (k) { const p = b.input?.[k]; if (typeof p === 'string' && path.isAbsolute(p) && !notWritten(p)) out.push(listedPath(p)); continue; }
@@ -335,7 +336,7 @@ export function usedFiles(messages, { withWrites = false } = {}) {
   const out = [];
   for (const m of messages) {
     if (m.role !== 'assistant' || !Array.isArray(m.content)) continue;
-    for (const b of m.content) {
+    for (const b of standardCalls(m.content)) {
       if (b?.type !== 'tool_use' || failed(results.get(b.id))) continue;
       const k = READ_TOOLS[b.name] || (withWrites && b.name === 'Write' ? 'file_path' : null);
       if (k) { const p = b.input?.[k]; if (typeof p === 'string' && path.isAbsolute(p)) out.push(p); continue; }
@@ -1029,12 +1030,12 @@ const mergeSkills = (list) => {
 // Skill files a span read directly (live 2026-12-08: a skill of another workspace is "Unknown skill" to the Skill tool, so
 // the agent read its SKILL.md with Read, or with cat/sed/head in Bash, and the replay, which only saw Skill calls, lost
 // it at the next compaction, twice in a day). A successful Read of, or a Bash command naming, an absolute
-// `.../.claude/skills/<name>/SKILL.md`, `.../.agents/skills/<name>/SKILL.md`, or `.../builtin/skills/<name>/SKILL.md`
+// `.../.claude/skills/<name>/SKILL.md` (also `.agents`, `.codex`), or `.../builtin/skills/<name>/SKILL.md`
 // becomes a carried skill: the whole file as it is on disk now (frontmatter left out, as the Skill tool shows it),
 // inside the read roots, a regular file (never a direct file symlink, though symlinked skill/workspace directories
 // whose named and real paths both lie inside the read roots and match the skill shape are accepted), at most
 // PIN_FILE_CHARS, no credential-like content (SECRET_TEXT, as pins and re-reads).
-const SKILL_DIR_SEG = String.raw`(?:\/\.(?:claude|agents)\/skills|\/builtin\/skills)`;
+const SKILL_DIR_SEG = String.raw`(?:\/\.(?:claude|agents|codex)\/skills|\/builtin\/skills)`;
 const SKILL_FILE = new RegExp(String.raw`${SKILL_DIR_SEG}\/([^/\s'"` + '`' + String.raw`;&|<>()]+)\/SKILL\.md$`);
 // Strip only the recognized skill-directory segment so secretPath() still rejects credential-named skills or parents.
 const secretSkillPath = (p) => secretPath(String(p).replace(new RegExp(String.raw`${SKILL_DIR_SEG}\/`, 'g'), '/skill-root/'));
@@ -1053,7 +1054,7 @@ export function skillFilesRead(span, readRoots = null, home = os.homedir()) {
   const paths = [];
   for (const m of span || []) {
     if (m?.role !== 'assistant' || !Array.isArray(m.content)) continue;
-    for (const b of m.content) {
+    for (const b of standardCalls(m.content)) {
       if (b?.type !== 'tool_use' || !ok.has(b.id)) continue;
       if (b.name === 'Read' && typeof b.input?.file_path === 'string' && path.isAbsolute(b.input.file_path) && SKILL_FILE.test(b.input.file_path)) paths.push(b.input.file_path);
       if (b.name === 'Bash' && typeof b.input?.command === 'string') {
