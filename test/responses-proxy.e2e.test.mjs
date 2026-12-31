@@ -22,6 +22,8 @@ const sse = (...events) => events.map((e) => `event: ${e.type}\ndata: ${JSON.str
 const created = { type: 'response.created', response: { id: 'r1', usage: null } }, going = { type: 'response.in_progress', response: { id: 'r1', usage: null } };
 const done = (tokens) => ({ type: 'response.completed', response: { id: 'r1', usage: { input_tokens: tokens, input_tokens_details: { cached_tokens: 10 }, output_tokens: 5, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: tokens + 5 } } });
 const said = { type: 'response.output_item.done', item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Готово “ok”' }] } };
+// Codex drops its connection once it has read this whole event; the provider's side is still open then
+const FINISHED = /event: response\.completed\r?\ndata: [^\n]*\n\r?\n/;
 const normal = (tokens) => sse(created, going, said, done(tokens));
 
 // `answer(n, body, req)`: { status, type, chunks, slow } or null for a normal answer whose usage is a quarter of the body's bytes
@@ -36,12 +38,12 @@ async function upstream(t, answer = null) {
       const a = answer?.(seen.length, body, mine) ?? { chunks: [normal(Math.round(raw.length / 4))] };
       res.writeHead(a.status ?? 200, { ...(a.type ? { 'content-type': a.type } : {}), 'x-made-up': 'kept' });   // the real one names no content type
       for (const x of a.chunks) { res.write(x); if (a.slow) await sleep(a.slow); }
-      res.end();
+      if (!FINISHED.test(Buffer.concat(a.chunks.map((x) => Buffer.from(x))))) res.end();
     });
   });
   const port = await listen(srv);
   t.after(() => { srv.closeAllConnections(); srv.close(); });
-  return { port, seen };
+  return { port, seen, srv };
 }
 async function proxy(t, up, env = {}, dir = null) {
   dir ??= removeAtEnd(t, fs.mkdtempSync(path.join(os.tmpdir(), 'pc-codex-')));
@@ -61,16 +63,17 @@ async function proxy(t, up, env = {}, dir = null) {
   return p;
 }
 const meta = (o) => ({ 'x-codex-turn-metadata': JSON.stringify({ request_kind: 'turn', ...o }) });
-function post(p, items, { thread = 't1', headers = {}, info = {}, url = PATH, payload = null } = {}) {
+function post(p, items, { thread = 't1', headers = {}, info = {}, url = PATH, payload = null, stays = false } = {}) {
   const out = { status: null, bytes: Buffer.alloc(0), cut: false };
   out.sent = payload ?? Buffer.from(JSON.stringify(request(items)));
   out.done = new Promise((resolve) => {
     const req = out.req = http.request({ host: '127.0.0.1', port: p.port, path: url, method: 'POST',
       headers: { 'content-type': 'application/json', authorization: 'Bearer made-up-token', 'thread-id': thread, 'session-id': 'shared', ...meta(info), ...headers } }, (res) => {
       out.status = res.statusCode; out.headers = res.headers;
-      res.on('data', (c) => (out.bytes = Buffer.concat([out.bytes, c])));
+      let finished = false;
+      res.on('data', (c) => { out.bytes = Buffer.concat([out.bytes, c]); if (!stays && FINISHED.test(out.bytes)) { finished = true; req.destroy(); } });
       res.on('error', () => {});
-      res.on('close', () => { out.cut = !res.complete; resolve(out); });
+      res.on('close', () => { out.cut = !res.complete && !finished; resolve(out); });
     });
     req.on('error', () => { out.cut = true; resolve(out); });
     req.end(out.sent);
@@ -99,7 +102,38 @@ test('a normal turn: the request and the answer pass byte for byte, under the up
   await post(p, head(), { url: '/agent/fern-keeper/backend-api/codex/models?client_version=1' }).done;
   assert.deepEqual(up.seen.slice(1).map((x) => x.url), ['/backend-api/codex/responses', '/backend-api/codex/models?client_version=1']);
   assert.ok(!p.log.includes('made-up-token') && !p.log.includes('Water the ferns'), p.log);
-  assert.ok(!p.log.includes('ALARM'), p.log);
+  assert.ok(!/ALARM|error/i.test(p.log), p.log);
+});
+
+test('the usage is written once, as soon as the last event is read: Codex closes then, and a break after it loses nothing', async (t) => {
+  let end = null;
+  const last = (type, o) => sse(created, said, { type, response: { ...done(700).response, ...o } });
+  const up = await upstream(t, () => ({ chunks: [end] })), dir = removeAtEnd(t, fs.mkdtempSync(path.join(os.tmpdir(), 'pc-codex-')));
+  const file = path.join(dir, 'usage.jsonl'), p = await proxy(t, up, { USAGE_LOG: file }, dir);
+  const lines = () => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+  let n = 0;
+  // Codex's way, and a client that stays until the provider ends
+  end = normal(700);
+  await post(p, head()).done;
+  n = 1;
+  await until(() => lines().length === n);
+  await sleep(100);
+  assert.ok(!/error/i.test(p.log), p.log);
+  for (const [type, o] of [['response.incomplete', {}], ['response.failed', { error: { code: 'server_error', message: 'made up' } }]]) {
+    end = last(type, o);
+    await post(p, head()).done;
+    n++;
+    await until(() => lines().length === n);
+  }
+  // the client stays, and the provider's connection breaks after the last event
+  end = normal(700);
+  const r = post(p, head(), { stays: true });
+  await until(() => r.bytes.length > 0);
+  up.srv.closeAllConnections();
+  await r.done;
+  await sleep(100);
+  assert.equal(lines().length, n + 1);
+  assert.ok(lines().every((l) => l.usage.input_tokens === 690 && l.usage.cache_read_input_tokens === 10));
 });
 
 test('a WebSocket upgrade is answered 426 and never sent on', async (t) => {

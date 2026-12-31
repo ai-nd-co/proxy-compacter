@@ -407,6 +407,8 @@ function adaptedUsageTee(res, meta, onUsage, answer, onEvent = null) {
     onEvent?.(ev);
     const u = answer.usage(ev);
     if (u) lastUsage = u;
+    // Codex closes its connection after the event that carries the usage, so the end of the stream is never seen
+    if (u && answer === RESPONSES_ANSWER) finalize();
     if (res.statusCode >= 400 && !lastError && ev?.error) {
       const e = answer.errorType(JSON.stringify(ev));
       if (e !== 'unknown') lastError = e;
@@ -923,6 +925,7 @@ function handle(req, res, kind) {
     const answer = isGemini ? GEMINI_ANSWER : RESPONSES_ANSWER;
     const send = () => {
       const headers = upstreamHeaders(body, binding);
+      let finished = false;   // Codex: the answer's last event was read; a close after it is a normal end
       let replaced = false;   // another request took this one's place: nothing of its answer counts any more
       // the caller's connection closed while this request waited: nothing goes upstream
       if (released) return;
@@ -1040,10 +1043,10 @@ function handle(req, res, kind) {
         else if (adapted) adaptedUsageTee(ur, { n, url: pathOnly(req.url), session, main, applied, substitutionFailed, bytes: body.length, t: new Date().toISOString() },
           main && trigger ? (u) => {
             trigger.onUsage(session, u, parsed, fwdEst, ruleIdOf(rule), { requestAt, lastCompactionMs: rule?.made?.ms, start: !stopping });
-          } : null, answer, (ev) => onEvent?.(ev));
+          } : null, answer, (ev) => { finished ||= isResponses && /^response\.(?:completed|incomplete|failed)$/.test(ev?.type); onEvent?.(ev); });
         // The upstream can die after its headers (a reset mid-stream). Unhandled, that 'error' on the response stream
         // takes the whole process down; handled, only this answer is cut and the client retries it.
-        ur.on('error', (e) => { console.error(`upstream response error #${n}: ${e.code || e.message}`); if (!replaced) res.destroy(); });
+        ur.on('error', (e) => { if (finished && clientGone) return; console.error(`upstream response error #${n}: ${e.code || e.message}`); if (!replaced) res.destroy(); });
         if (!peeking) ur.pipe(res);
       });
       // Before the answer started: a 502 the client retries. After it started (a reset mid-stream): cut the client's
