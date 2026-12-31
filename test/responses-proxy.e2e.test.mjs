@@ -34,7 +34,7 @@ async function upstream(t, answer = null) {
       const mine = { url: req.url, headers: req.headers, raw, body };
       seen.push(mine);
       const a = answer?.(seen.length, body, mine) ?? { chunks: [normal(Math.round(raw.length / 4))] };
-      res.writeHead(a.status ?? 200, { 'content-type': a.type ?? 'text/event-stream', 'x-made-up': 'kept' });
+      res.writeHead(a.status ?? 200, { ...(a.type ? { 'content-type': a.type } : {}), 'x-made-up': 'kept' });   // the real one names no content type
       for (const x of a.chunks) { res.write(x); if (a.slow) await sleep(a.slow); }
       res.end();
     });

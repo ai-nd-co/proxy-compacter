@@ -384,7 +384,8 @@ const RESPONSES_ANSWER = { usage: responsesUsageToStandard, errorType: (text) =>
 // Decodes compressed responses on the tee copy only (never altering bytes piped to the client), parses complete SSE
 // events across multi-line data blocks, bounds all buffers, and preserves error status text for >= 400 responses.
 function adaptedUsageTee(res, meta, onUsage, answer) {
-  const sse = String(res.headers?.['content-type'] || '').includes('text/event-stream');
+  // (the provider behind Codex sends its streams without a content type)
+  const sse = String(res.headers?.['content-type'] || '').includes('text/event-stream') || (answer === RESPONSES_ANSWER && res.statusCode === 200);
   const JSON_MAX = 32 * 1024 * 1024;
   const ERR_MAX = 65_536;
   const ce = String(res.headers?.['content-encoding'] || '').trim().toLowerCase();
