@@ -10,6 +10,8 @@ It runs on your machine, listens on `127.0.0.1` only, serves only clients that p
 passes your Claude Code credentials through to the API unchanged. Nothing changes for a Claude Code session that is
 not routed through it.
 
+Codex conversations can be served too, set by hand: see [docs/codex.md](docs/codex.md).
+
 ## Requirements
 
 - Node.js 22 or later
