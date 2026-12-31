@@ -379,6 +379,7 @@ function usageTee(res, meta, onUsage, onThinking) {
 // What the reader below takes from an answer, by protocol: the usage in an event, the type of an error body.
 const GEMINI_ANSWER = { usage: (ev) => geminiUsageToStandard(ev?.response?.usageMetadata || ev?.usageMetadata), errorType: geminiErrorType };
 const HELD_START_MAX = 64 * 1024;   // of a Codex answer, before its first real event (measured: under 3 KB)
+const HELD_START_MS = 60_000;   // and for how long: Codex gives a silent answer up only once it has the headers
 const RESPONSES_ANSWER = { usage: responsesUsageToStandard, errorType: (text) => responsesError(text).type };
 
 // Reads a Gemini/CCPA or Responses SSE or JSON response as it streams through, translating its usage to standard fields.
@@ -1018,6 +1019,7 @@ function handle(req, res, kind) {
           onEvent = (ev) => {
             if (ev?.type === 'response.created' || ev?.type === 'response.in_progress') return;
             onEvent = null;
+            clearTimeout(limit);
             const refusal = responsesError(ev);
             if (refusal) console.error(`ERROR #${n} ${ur.statusCode}: ${refusal.type}`);
             if (refusal?.tooLong && main && compact && prepare && !stuck) { replaced = true; refusedAsTooLong(''); }
@@ -1036,7 +1038,9 @@ function handle(req, res, kind) {
             for (const c of held) res.write(c);
             ur.pipe(res);
           };
+          const limit = setTimeout(() => onEvent?.(null), HELD_START_MS);
           ur.on('data', keep);
+          ur.on('close', () => clearTimeout(limit));
           ur.on('end', () => onEvent?.(null));   // ended before such an event
         } else res.writeHead(ur.statusCode, h);
         const peeking = Boolean(onEvent);
