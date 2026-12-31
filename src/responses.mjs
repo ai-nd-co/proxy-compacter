@@ -32,7 +32,7 @@ export function responsesOrigin(headers, parsed) {
   const cm = parsed?.client_metadata ?? {};
   let meta = {};
   try { meta = JSON.parse(headers?.['x-codex-turn-metadata'] ?? cm['x-codex-turn-metadata']) ?? {}; } catch { /* no metadata: a side request */ }
-  const thread = threadId(headers?.['thread-id'] ?? cm.thread_id ?? meta.thread_id);
+  const thread = threadId(headers?.['thread-id']);
   const starter = threadId(headers?.['x-codex-parent-thread-id'] ?? cm['x-codex-parent-thread-id'] ?? meta.parent_thread_id);
   const kind = !thread ? 'side' : meta.request_kind === 'turn' ? 'main' : meta.request_kind === 'compaction' ? 'compaction' : 'side';
   return { thread, parent: threadId(meta.forked_from_thread_id) ?? starter, sub: starter !== null, kind };
@@ -44,8 +44,8 @@ const CONTEXT_RE = /^\s*(# AGENTS\.md instructions|<(?:environment_context|skill
 const STATE_RE = /^\s*(<(?:skills_instructions|model_instructions|multi_agent_\w+)>)/;
 // The hub bridge's news of changed role files: each file whole, under a line with its path.
 const ROLE_NEWS_RE = /^\s*(?:<role-files>\s*)?# YOUR ROLE FILES HAVE CHANGED/;
-const ROLE_FILE_RE = /^(?====== (?:[~/]|[A-Za-z]:).* =====$)/m;
-const OWN_SUMMARY = 'Another language model started to solve';   // what Codex's own readable compaction leaves
+const ROLE_FILE_RE = /^(?====== (?:(?:[~/]|[A-Za-z]:).*|[^\s/.]*[/.]\S*) =====$)/m;
+const rolePaths = (t) => t.split(ROLE_FILE_RE).slice(1).map((file) => file.slice(6, file.indexOf(' =====')));
 const UNKNOWN_MAX = 2000;
 
 const typeOf = (x) => x?.type || (x?.role ? 'message' : '');
@@ -60,6 +60,14 @@ const isEncrypted = (x) => partsOf(x.content).some((p) => p?.type === 'encrypted
 const text = (t) => ({ type: 'text', text: t });
 const reminder = (t) => text(`<system-reminder>\n${t.replace(/<(\/?)\s*system-reminder\b/gi, '< $1system-reminder')}\n</system-reminder>`);
 const partText = (p) => (typeof p?.text === 'string' ? p.text : typeof p?.refusal === 'string' ? p.refusal : `[${p?.type || 'unknown part'}]`);
+
+// Context as material for the summary. News of role files is sent on word for word (carriedItems), so only its paths
+// stand here, and the text where it counts for the size alone.
+const contextBlocks = (p) => (isRoleNews(p)
+  ? [reminder(`role files changed, the newest text of each is in force and is sent on whole: ${rolePaths(p.text).join(', ') || '(no path named)'}`), { type: 'thinking', thinking: p.text }]
+  : [reminder(partText(p))]);
+// A person's text that starts like a harness's wrapper (pasted, say) would be taken for the harness's.
+const WRAPPER_RE = /^\s*<(?:system-reminder|local-command-\w+|bash-stdout|function_results|compacted-history|[a-z][\w-]*-hook)[\s>]/;
 
 function partBlock(p) {
   if (p?.type !== 'input_image') return text(partText(p));
@@ -86,8 +94,8 @@ function toMessage(x, index, unknown, cwd) {
   const some = (blocks) => (blocks.length ? blocks : [text('')]);
   if (type === 'message') {
     if (x.role === 'assistant') return assistant(...some(parts.map((p) => text(partText(p)))));
-    if (x.role === 'user') return user(...some(parts.map((p) => (isContext(p) ? reminder(p.text) : partBlock(p)))));
-    return user(...some(parts.map((p) => reminder(partText(p)))));
+    if (x.role === 'user') return user(...some(parts.flatMap((p) => (isContext(p) ? contextBlocks(p) : WRAPPER_RE.test(p?.text ?? '') ? text(`[pasted] ${p.text}`) : partBlock(p)))));
+    return user(...some(parts.flatMap(contextBlocks)));
   }
   if (isCall(type)) {
     const name = [x.namespace, x.name ?? type.slice(0, -'_call'.length)].filter(Boolean).join('__').replace(/[^A-Za-z0-9_-]/g, '_');
@@ -113,7 +121,7 @@ function toMessage(x, index, unknown, cwd) {
 // Fields that carry what was said or done. Ids of items, status, phase, metadata and reasoning are left out: they differ
 // between two sendings of one history. An unknown type counts whole, without those.
 const KEY_FIELDS = ['role', 'name', 'namespace', 'call_id', 'arguments', 'input', 'action', 'tools', 'author', 'recipient', 'reasoning', 'result', 'revised_prompt'];
-const partKey = ({ type, text: t, refusal, image_url, file_id, ...rest }) => (t !== undefined || refusal !== undefined || type === 'input_image' ? [type, t, refusal, image_url, file_id] : [type, rest]);
+const partKey = ({ type, text: t, refusal, image_url, file_id, ...rest }) => (t !== undefined || refusal !== undefined || type === 'input_image' ? [type, t, refusal, image_url, file_id, rest.detail] : [type, rest]);
 const partKeys = (v) => (Array.isArray(v) ? v.map((p) => (p && typeof p === 'object' ? partKey(p) : p)) : v);
 function matchKey(x) {
   const type = typeOf(x);
@@ -144,7 +152,7 @@ export function responsesToCanonical(parsed) {
       waiting.push({ type: 'thinking', thinking: '', signature: x.encrypted_content ?? '' });   // for its size only
       continue;
     }
-    if (x?.role === 'user') for (const p of partsOf(x.content)) if (isContext(p)) cwd = /<environment_context>[^]*?<cwd>(\/[^<]*)<\/cwd>/.exec(p.text)?.[1] ?? cwd;
+    if (x?.role === 'user') for (const p of partsOf(x.content)) if (/^\s*<environment_context>/.test(p?.text ?? '')) cwd = /<cwd>(\/[^<]*)<\/cwd>/.exec(p.text)?.[1] ?? cwd;
     const m = { ...toMessage(x, i, unknown, cwd), [MATCH_KEY]: matchKey(x) };
     if (m.role === 'assistant') {
       m.content.unshift(...waiting);
@@ -169,8 +177,7 @@ export function responsesToCanonical(parsed) {
   const body = { model: parsed.model || '', system, tools: [], messages };
   // Codex's own compaction leaves its summary in the head, before the first assistant item
   const first = messages.findIndex((m) => m.role === 'assistant');
-  const own = items.slice(0, first < 0 ? undefined : start[first]).flatMap((x) => (isOwnCompaction(typeOf(x)) ? [x.encrypted_content ?? '']
-    : x?.role === 'user' ? partsOf(x.content).map((p) => p?.text).filter((t) => typeof t === 'string' && t.startsWith(OWN_SUMMARY)) : []));
+  const own = items.slice(0, first < 0 ? undefined : start[first]).filter((x) => isOwnCompaction(typeOf(x))).map((x) => x.encrypted_content ?? '');
   Object.defineProperty(body, RESPONSES_PROTOCOL, { value: { raw: parsed, start, unknown: [...unknown], own } });
   return body;
 }
@@ -183,7 +190,7 @@ export function responsesSessionKey(thread, body) {
 
 // What a part of a user or developer message stands for: a later part standing for the same makes it superfluous.
 function partKinds(p) {
-  if (isRoleNews(p)) return p.text.split(ROLE_FILE_RE).slice(1).map((file) => `role file ${file.slice(0, file.indexOf('\n'))}`);
+  if (isRoleNews(p)) { const files = rolePaths(p.text).map((f) => `role file ${f}`); return files.length ? files : [p.text]; }
   const kind = CONTEXT_RE.exec(p?.text ?? '')?.[1] ?? STATE_RE.exec(p?.text ?? '')?.[1];
   // a skill is one kind per name: two loaded skills are both in force
   if (kind === '<skill') return [`skill ${/<name>([^<]*)/.exec(p.text)?.[1] ?? p.text}`];

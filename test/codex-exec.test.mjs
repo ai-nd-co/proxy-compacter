@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { removeAtEnd } from './fixtures/clean-up.mjs';
 import { execCalls } from '../src/codex-exec.mjs';
-import { responsesToCanonical } from '../src/responses.mjs';
+import { applyResponsesRule, responsesToCanonical } from '../src/responses.mjs';
 import { canon } from '../src/substitute.mjs';
 import { changedPaths, skillFilesRead } from '../src/trigger.mjs';
 import { assistant, exec, execOut, head, request, user } from './fixtures/codex-items.mjs';
@@ -51,7 +51,7 @@ test('shell writes: absolute ones as before, relative ones against the directory
   assert.deepEqual(run('echo > ~/a.txt > $X/b.txt'), []);
 });
 
-test('a skill read through the shell comes back as its whole file: .codex, .claude and .agents folders, relative too', (t) => {
+test('a skill read through the shell comes back as its whole file: .codex, .claude and .agents folders, relative too', { skip: process.platform === 'win32' && 'POSIX paths' }, (t) => {
   const root = fs.realpathSync(removeAtEnd(t, fs.mkdtempSync(path.join(os.tmpdir(), 'pc-exec-'))));
   for (const [kind, name] of [['.codex', 'prune'], ['.claude', 'water'], ['.agents', 'plant'], ['.codex', 'never-read']]) {
     fs.mkdirSync(path.join(root, kind, 'skills', name), { recursive: true });
@@ -69,4 +69,18 @@ test('the summariser and the hash see the call as it was', () => {
   const x = exec('c1', 'tools.exec_command({cmd:"ls"})'), at = (i) => responsesToCanonical(request([...head(), assistant('ok'), i, user('x')])).messages.find((m) => m.content[0]?.type === 'tool_use');
   assert.deepEqual(JSON.parse(JSON.stringify(at(x).content[0])), { type: 'tool_use', id: 'c1', name: 'exec', input: { input: x.input } });
   assert.match(canon(at(x)), /^[0-9a-f]{64}$/);
+});
+
+test('a megabyte of anything is read in time that grows with its length only', () => {
+  const N = 1 << 20, fill = (x) => x.repeat(Math.ceil(N / x.length));
+  const shell = ['\n', ' ', '\n ', '>', 'a>', 'a>1', ' > ', '"', "'", '\\"', '"\\"', '<<a\n', "<<'a", '<<a ', 'tee ', 'tee\n', 'sed ', '\nsed -i', 'sed -i a.b ', 'cd ', '/', 'a/', 'a.', './SKILL.md', ' x/SKILL.md', ';'];
+  const code = [...shell, '/* ', '//', '`', '\\`', '`\\`', '${', '{a', '{a:', 'a,', 'tools.exec_command({', 'tools.exec_command({a:', 'tools.exec_command({cmd:"', 'tools.apply_patch("', 'eval(load("a"))(', 'String.raw`'];
+  const patch = ['*** Add File: a ', ' ', '\n', '\n*** Add File: '].map((x) => `tools.apply_patch(${JSON.stringify(`*** Add File: a${fill(x)}b`)})`);
+  const run = (name, f) => { const t0 = performance.now(); f(); const ms = performance.now() - t0; assert.ok(ms < 5000, `${name}: ${Math.round(ms)} ms`); };
+  for (const x of shell) for (const lead of ['', 'tee', '<<E']) run(JSON.stringify([lead, x]), () => execCalls(`tools.exec_command({cmd:${JSON.stringify(`${lead}${fill(x)}!`)}})`, '/srv'));
+  for (const x of code) for (const lead of ['', 'tools.exec_command({']) run(JSON.stringify([lead, x]), () => execCalls(lead + fill(x), '/srv'));
+  for (const x of patch) run(x.slice(0, 60), () => execCalls(x, '/srv'));
+  const lead = '# YOUR ROLE FILES HAVE CHANGED\n';
+  for (const x of ['<environment_context>', '<cwd>', '<cwd>/', '\n', ' ', '=====', '\n===== ', '\n===== /a =====', '</role-files> ', '<role-files>', '< ', '<system-reminder>', '<name>']) for (const l of [lead, `${lead}===== /a =====\n`, '<environment_context>', '<skill>'])
+    run(JSON.stringify([l.slice(0, 9), x]), () => { const b = responsesToCanonical(request([...head(), assistant('a'), user(l + fill(x)), assistant('b')])); applyResponsesRule(b, { keepHead: 2, prefixLen: 4, summary: 'S' }); });
 });

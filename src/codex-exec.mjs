@@ -3,9 +3,10 @@
 // Best effort: a command or directory that is computed gives nothing.
 import path from 'node:path';
 
-const STRING = String.raw`"[^"\\]*(?:\\[^][^"\\]*)*"|'[^'\\]*(?:\\[^][^'\\]*)*'|(?:String\.raw)?` + '`' + String.raw`[^` + '`' + String.raw`\\]*(?:\\[^][^` + '`' + String.raw`\\]*)*` + '`';
+// (one that is never closed runs to the end: tried again from every quote inside it, it would cost its length squared)
+const STRING = String.raw`"[^"\\]*(?:\\[^][^"\\]*)*(?:"|\\?$)|'[^'\\]*(?:\\[^][^'\\]*)*(?:'|\\?$)|(?:String\.raw)?` + '`' + String.raw`[^` + '`' + String.raw`\\]*(?:\\[^][^` + '`' + String.raw`\\]*)*(?:` + '`' + String.raw`|\\?$)`;
 // strings and comments are skipped whole, so code quoted in one is not taken for a call
-const CODE = new RegExp(String.raw`${STRING}|\/\/[^\n]*|\/\*[^]*?\*\/|\b(?:tools\.(exec_command|apply_patch)|(eval)\(load\((?:'\w+'|\"\w+\")\)\))\(\s*`, 'g');
+const CODE = new RegExp(String.raw`${STRING}|\/\/[^\n]*|\/\*[^]*?(?:\*\/|$)|\b(?:tools\.(exec_command|apply_patch)|(eval)\(load\((?:'\w+'|\"\w+\")\)\))\(\s*`, 'g');
 const LITERAL = new RegExp(String.raw`(${STRING})\s*(?=[,})])`, 'y');
 const KEY = /\s*(?:"(\w+)"|'(\w+)'|(\w+))\s*(:\s*|(?=[,}]))/y, OTHER = /[^,{}()"'`]*/y, NEXT = /\s*,/y;
 const ESCAPES = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', 0: '\0', '\n': '' };
@@ -34,11 +35,11 @@ function propertiesAt(js, i) {
 const blank = (s) => ' '.repeat(s.length);
 // Files a command writes by a relative path. Quoted text and here-documents are left out: a `>` there is no redirection.
 function relativeWrites(command) {
-  const plain = command.replace(/<<-?\s*(['"]?)(\w+)\1[^]*?(?:\n\s*\2(?=\n|$)|$)/g, (s) => { const n = s.indexOf('\n'); return n < 0 ? s : s.slice(0, n) + blank(s.slice(n)); })
-    .replace(/'[^']*'|"[^"\\]*(?:\\[^][^"\\]*)*"/g, blank);
-  const file = String.raw`(?![\/~-])((?=[^\s;&|)]*[A-Za-z_])[\w.@+-][\w./@+-]*)(?=$|[\s;&|)])`;
-  const out = [...plain.matchAll(new RegExp(String.raw`(?:(?:^|[\s)A-Za-z_])>>?|\btee\s+(?:-a\s)?)\s*${file}`, 'g'))].map((m) => m[1]);
-  for (const [part] of plain.matchAll(/(?<=^|[;&|\n])\s*sed\s[^;&|\n]*/g)) {
+  const plain = command.replace(/<<-?\s*(['"]?)(\w+)\1[^]*?(?:\n[ \t]*\2(?=\n|$)|$)/g, (s) => { const n = s.indexOf('\n'); return n < 0 ? s : s.slice(0, n) + blank(s.slice(n)); })
+    .replace(/'[^']*(?:'|$)|"[^"\\]*(?:\\[^][^"\\]*)*(?:"|\\?$)/g, blank);
+  const file = String.raw`(?![\/~-])((?=[\w./@+-]*[A-Za-z_])[\w.@+-][\w./@+-]*)(?=$|[\s;&|)])`;
+  const out = [...plain.matchAll(new RegExp(String.raw`(?:(?:^|[\s)A-Za-z_])>>?\s*|\btee\s+(?:-a\s+)?)${file}`, 'g'))].map((m) => m[1]);
+  for (const [part] of plain.matchAll(/(?<=^|[;&|\n])[ \t]*sed\s[^;&|\n]*/g)) {
     if (/\s-i/.test(part)) for (const [w] of part.matchAll(/(?<=\s)[\w.][\w./@+-]*(?=\s|$)/g)) if (/[./]/.test(w) && !/^s([\/@+]).*\1/.test(w)) out.push(w);   // no script such as s/a/b/
   }
   return out;
@@ -57,6 +58,10 @@ function commandCalls(command, dir) {
 
 // `cwd`: the conversation's working directory, or null.
 export function execCalls(js, cwd = null) {
+  // (a regular expression gives up on a very long literal: that is a command not read, not a failed request)
+  try { return callsIn(js, cwd); } catch { return []; }
+}
+function callsIn(js, cwd) {
   const out = [];
   CODE.lastIndex = 0;
   for (let m; (m = CODE.exec(js));) {
@@ -72,8 +77,8 @@ export function execCalls(js, cwd = null) {
       if (cmd) out.push(...commandCalls(cmd, dir));
     } else {
       const patch = at(LITERAL, js, i), body = patch ? valueOf(patch[1]) ?? '' : '';
-      for (const [, p] of body.matchAll(/^\*\*\* (?:Add File|Update File|Move to): (.+?)\s*$/gm))
-        if (cwd || path.posix.isAbsolute(p)) out.push({ name: 'Edit', input: { file_path: path.posix.resolve(cwd ?? '/', p) } });
+      for (const [, p] of body.matchAll(/^\*\*\* (?:Add File|Update File|Move to): (.+)$/gm))
+        if (cwd || path.posix.isAbsolute(p)) out.push({ name: 'Edit', input: { file_path: path.posix.resolve(cwd ?? '/', p.trimEnd()) } });
     }
     CODE.lastIndex = i;
   }

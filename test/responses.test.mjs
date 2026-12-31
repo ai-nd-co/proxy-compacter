@@ -4,7 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { applyResponsesRule, isResponsesPath, RESPONSES_PROTOCOL, responsesError, responsesOrigin, responsesSessionKey, responsesToCanonical,
   responsesUsageToStandard, splitAgentPath, unpairedCalls } from '../src/responses.mjs';
-import { chooseCut, MATCH_KEY } from '../src/substitute.mjs';
+import { classify } from '../src/compactor.mjs';
+import { chooseCut, estTokens, MATCH_KEY } from '../src/substitute.mjs';
 import { id, said, user, developer, assistant, reasoning, exec, execOut, fn, fnOut, image, tools, agentMessage, compaction, effort, ENV, head, request } from './fixtures/codex-items.mjs';
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
@@ -41,8 +42,7 @@ test('origin: thread, parent and kind from Codex\'s metadata; never the shared s
   assert.deepEqual(responsesOrigin({ 'x-codex-turn-metadata': 'not json' }, {}), { thread: null, parent: null, sub: false, kind: 'side' });
   assert.equal(responsesOrigin({ 'x-codex-turn-metadata': '{"request_kind":"turn"}', 'session-id': 's' }, { prompt_cache_key: 'k' }).kind, 'side', 'no thread id: passed on');
   assert.equal(responsesOrigin({ 'thread-id': '../x' }, {}).thread, null);
-  // the same metadata stands in the body
-  assert.deepEqual(responsesOrigin({}, { client_metadata: { thread_id: 't', 'x-codex-parent-thread-id': 'p', 'x-codex-turn-metadata': '{"request_kind":"turn"}' } }), { thread: 't', parent: 'p', sub: true, kind: 'main' });
+  assert.equal(responsesOrigin({ 'x-codex-turn-metadata': '{"request_kind":"turn"}' }, { client_metadata: { thread_id: 't' } }).thread, null, 'the header alone names it');
 });
 
 test('mapping: leading tools and developer items are the system; the request stays reachable but unserialized', () => {
@@ -61,7 +61,7 @@ test('mapping: leading tools and developer items are the system; the request sta
 test('mapping: messages, context fragments, developer text', () => {
   assert.deepEqual(mapped(user('Now the moss.')), [{ role: 'user', content: [{ type: 'text', text: 'Now the moss.' }] }]);
   assert.deepEqual(mapped(assistant('Done.')), [{ role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }]);
-  for (const lead of ['# AGENTS.md instructions for /srv', '<environment_context>', '<skill>', '<turn_aborted>', '<user_shell_command>', '<subagent_notification>', '<codex_internal_context x="1">', '<goal_context>', '# YOUR ROLE FILES HAVE CHANGED']) {
+  for (const lead of ['# AGENTS.md instructions for /srv', '<environment_context>', '<skill>', '<turn_aborted>', '<user_shell_command>', '<subagent_notification>', '<codex_internal_context x="1">', '<goal_context>']) {
     assert.deepEqual(mapped(user(`${lead}\nx`)), [reminder(`${lead}\nx`)], lead);
   }
   // told apart by part, not by message
@@ -137,7 +137,6 @@ test('match key: ids, status, phase, metadata, annotations and reasoning do not 
   const other = clone(items).filter((x) => x.type !== 'reasoning').map((x) => {
     const y = { internal_chat_message_metadata_passthrough: { turn_id: 't2' }, ...x, id: 'other', status: 'incomplete', phase: 'final_answer' };
     if (Array.isArray(y.content)) y.content = y.content.map(({ annotations, logprobs, ...p }) => p);
-    if (Array.isArray(y.output)) y.output = y.output.map(({ detail, ...p }) => p);
     return y;
   });
   const keys = (its) => canonical(its).messages.map((m) => m[MATCH_KEY]);
@@ -167,8 +166,9 @@ test('session key: the thread, and a new one after each of Codex\'s own compacti
   assert.match(plain, /^responses-thread-1-[0-9a-f]{10}$/);
   assert.equal(key(head()), plain, 'the first request already has it');
   assert.equal(key([...head(), assistant('a'), user('Another language model started to solve this? No.'), compaction(1)]), plain, 'only the head counts');
-  const once = key([...head(), compaction(1), user('go on'), assistant('a')]), readable = key([...head(), user('Another language model started to solve this problem: notes'), assistant('a')]);
-  assert.equal(new Set([plain, once, key([...head(), compaction(1), compaction(2)]), readable]).size, 4);
+  assert.equal(key([...head(), user('Another language model started to solve this problem'), assistant('a')]), plain, 'a person can write that too');
+  const once = key([...head(), compaction(1), user('go on'), assistant('a')]);
+  assert.equal(new Set([plain, once, key([...head(), compaction(1), compaction(2)])]).size, 3);
   assert.equal(key([...head(), compaction(1)]), once);
   assert.equal(key([...head(), assistant('a')], 'child').slice(-10), plain.slice(-10), 'a fork finds its parent\'s key');
 });
@@ -336,4 +336,35 @@ test('errors: HTTP bodies and stream events; too long told apart', () => {
   assert.deepEqual(responsesError('<html>'), { type: 'unknown', tooLong: false, unpaired: false });
   assert.deepEqual(responsesError({ type: 'error' }), { type: 'unknown', tooLong: false, unpaired: false });
   for (const e of [{ type: 'response.created', response: {} }, { type: 'response.completed', response: { error: null } }, null]) assert.equal(responsesError(e), null);
+});
+
+test('what a person typed is theirs, also when it starts like a wrapper of a harness', () => {
+  for (const tag of ['system-reminder', 'local-command-stdout', 'bash-stdout', 'function_results', 'stop-hook', 'compacted-history']) {
+    const typed = `<${tag}>\n${'why is this here? '.repeat(300)}\n</${tag}>`;
+    const items = classify(canonical([user(typed), user(`  ${typed} and more`)]).messages, 2, 4);
+    assert.deepEqual(items.map((x) => x.kind), ['user', 'user'], tag);
+    assert.ok(items[0].text.includes(typed) && items[1].text.includes(`${typed} and more`), 'word for word');
+  }
+  assert.equal(classify(canonical([user(ENV)]).messages, 2, 3)[0].kind, 'other', 'Codex\'s own context is not');
+});
+
+test('news of role files is material for no summary: a line names them, their size still counts', () => {
+  const news = `# YOUR ROLE FILES HAVE CHANGED\n===== /r/role.md =====\n${'End with FERN. '.repeat(9000)}\n===== prompts/base.md =====\nMOSS`;
+  for (const make of [developer, user]) {
+    const { messages } = canonical([make(`<role-files>${news}</role-files>`)]), seen = classify(messages, 2, 3).map((x) => x.text).join();
+    assert.ok(!/FERN|MOSS/.test(seen));
+    assert.ok(seen.includes('/r/role.md') && seen.includes('prompts/base.md'));
+    assert.ok(estTokens(messages[2]) > news.length / 4);
+  }
+});
+
+test('carried: role news with any path, and with none that is recognised', () => {
+  const news = (path, text) => developer(`# YOUR ROLE FILES HAVE CHANGED\n===== ${path} =====\n${text}`), odd = developer('# YOUR ROLE FILES HAVE CHANGED\nsee the board'), now = news('prompts/a.md', 'NEW');
+  assert.deepEqual(carried([news('prompts/a.md', 'OLD'), odd, now]).items, [odd, now]);
+});
+
+test('match key: how sharp a picture is to be read counts', () => {
+  const key = (detail) => canonical([user('x', image('QUFB', { detail }))]).messages[2][MATCH_KEY];
+  assert.notEqual(key('low'), key('high'));
+  assert.equal(key(undefined), canonical([user('x', image('QUFB'))]).messages[2][MATCH_KEY]);
 });
