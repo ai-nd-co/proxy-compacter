@@ -14,6 +14,7 @@
 | `COMPACT_READ_ROOTS` | the folders whose skill files may be read back from disk |
 | `COMPACT_CLIENT_KEY` | unset: Codex's built-in provider cannot send that header |
 | `COMPACT_IDLE_MIN_TOKENS` | unset |
+| `COMPACT_LAYOUT` | `3` (the default, 1, repeats short exchanges word for word, which can free too little in a long chat of short messages) |
 
 ## Settings of Codex
 

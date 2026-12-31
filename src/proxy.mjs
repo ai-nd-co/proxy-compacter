@@ -1043,7 +1043,10 @@ function handle(req, res, kind) {
           ur.on('data', keep);
           ur.on('close', () => clearTimeout(limit));
           ur.on('end', () => onEvent?.(null));   // ended before such an event
-        } else res.writeHead(ur.statusCode, h);
+        } else {
+          res.writeHead(ur.statusCode, h);
+          if (isResponses) res.flushHeaders();
+        }
         const peeking = Boolean(onEvent);
         if (isMsg && !isCount) usageTee(ur, { n, url: pathOnly(req.url), session, main, applied, ruleApplied: Boolean(rule), substitutionFailed, bytes: body.length, t: new Date().toISOString() },
           // no new background compaction once stopping: the exit would cut it (the usage is still recorded for the next process)

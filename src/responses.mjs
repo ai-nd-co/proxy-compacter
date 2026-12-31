@@ -39,7 +39,7 @@ export function responsesOrigin(headers, parsed) {
 }
 
 // What stands in a user message without being a person's words, by its lead.
-const CONTEXT_RE = /^\s*(# AGENTS\.md instructions|<(?:environment_context|skill|turn_aborted|user_shell_command|subagent_notification|codex_internal_context|goal_context)\b)/;
+const CONTEXT_RE = /^\s*(# AGENTS\.md instructions(?= for [^\n]*\n\s*<INSTRUCTIONS>)|<(?:environment_context|skill|turn_aborted|user_shell_command|subagent_notification|codex_internal_context|goal_context)\b)/;
 // Developer blocks that state a present condition: a newer one replaces an older one.
 const STATE_RE = /^\s*(<(?:skills_instructions|model_instructions|multi_agent_\w+)>)/;
 // The hub bridge's news of changed role files: each file whole, under a line with its path.

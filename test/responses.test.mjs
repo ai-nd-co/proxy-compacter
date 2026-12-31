@@ -61,7 +61,7 @@ test('mapping: leading tools and developer items are the system; the request sta
 test('mapping: messages, context fragments, developer text', () => {
   assert.deepEqual(mapped(user('Now the moss.')), [{ role: 'user', content: [{ type: 'text', text: 'Now the moss.' }] }]);
   assert.deepEqual(mapped(assistant('Done.')), [{ role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }]);
-  for (const lead of ['# AGENTS.md instructions for /srv', '<environment_context>', '<skill>', '<turn_aborted>', '<user_shell_command>', '<subagent_notification>', '<codex_internal_context x="1">', '<goal_context>']) {
+  for (const lead of ['# AGENTS.md instructions for /srv\n\n<INSTRUCTIONS>', '<environment_context>', '<skill>', '<turn_aborted>', '<user_shell_command>', '<subagent_notification>', '<codex_internal_context x="1">', '<goal_context>']) {
     assert.deepEqual(mapped(user(`${lead}\nx`)), [reminder(`${lead}\nx`)], lead);
   }
   // told apart by part, not by message
@@ -218,7 +218,8 @@ test('carried: of equal items and of present conditions only the last', () => {
   last(tools('mist'), tools('mist'));
   last(effort('low'), effort('high'));
   last(user(ENV), user(ENV.replace('ferns', 'moss')));
-  last(user('# AGENTS.md instructions for /a\none'), user('# AGENTS.md instructions for /a\ntwo'));
+  last(user('# AGENTS.md instructions for /a\n\n<INSTRUCTIONS>\none'), user('# AGENTS.md instructions for /a\n\n<INSTRUCTIONS>\ntwo'));
+  assert.deepEqual(carried([user('# AGENTS.md instructions for /a\nmy draft')]).items, [], 'a person\'s draft is their text');
   last(developer('<model_instructions>\none'), developer('<model_instructions>\ntwo'));
   last(developer('<multi_agent_mode>one'), developer('<multi_agent_mode>two'));
   const both = (...items) => assert.deepEqual(set(items), items);
