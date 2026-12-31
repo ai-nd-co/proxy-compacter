@@ -1,0 +1,20 @@
+// Made-up items and requests in the shapes Codex 0.177.3 sends, for the Responses adapter's tests.
+let seq = 0;
+export const id = (p) => `${p}_${++seq}`;
+export const said = (role, ...parts) => ({ type: 'message', id: id('msg'), role, content: parts.map((p) => (typeof p === 'string' ? { type: 'input_text', text: p } : p)) });
+export const user = (...p) => said('user', ...p);
+export const developer = (...p) => said('developer', ...p);
+export const assistant = (t) => ({ type: 'message', id: id('msg'), role: 'assistant', status: 'completed', phase: 'commentary', content: [{ type: 'output_text', text: t, annotations: [], logprobs: [] }] });
+export const reasoning = (n = 1) => ({ type: 'reasoning', id: id('rs'), summary: [], encrypted_content: `made-up-encrypted-${n}` });
+export const exec = (call_id, input = 'await tools.exec_command({cmd:"ls"})') => ({ type: 'custom_tool_call', id: id('ctc'), status: 'completed', call_id, name: 'exec', input });
+export const execOut = (call_id, ...parts) => ({ type: 'custom_tool_call_output', id: id('out'), call_id, output: parts.map((p) => (typeof p === 'string' ? { type: 'input_text', text: p } : p)) });
+export const fn = (call_id, args, extra = {}) => ({ type: 'function_call', id: id('fc'), status: 'completed', call_id, name: 'send_message', namespace: 'team', arguments: JSON.stringify(args), ...extra });
+export const fnOut = (call_id, output) => ({ type: 'function_call_output', id: id('out'), call_id, output });
+export const image = (data, extra = {}) => ({ type: 'input_image', image_url: `data:image/png;base64,${data}`, ...extra });
+export const tools = (...names) => ({ type: 'additional_tools', id: id('at'), role: 'developer', tools: [{ type: 'namespace', name: 'functions', description: '', tools: names.map((name) => ({ type: 'function', name, parameters: {} })) }] });
+export const agentMessage = (...content) => ({ type: 'agent_message', id: id('am'), author: '/root/fern', recipient: '/root', content });
+export const compaction = (n) => ({ type: 'compaction', id: id('cmp'), encrypted_content: `made-up-opaque-${n}` });
+export const effort = (e) => ({ type: 'configuration_update', reasoning: { effort: e } });
+export const ENV = '<environment_context>\n<cwd>/srv/ferns</cwd>\n</environment_context>';
+export const head = () => [tools('exec', 'wait'), developer('Base text.'), developer('Role: made-up gardener.', '<skills_instructions>\nlist one\n</skills_instructions>'), user(ENV), user('Water the ferns.')];
+export const request = (input) => ({ model: 'gpt-example', stream: true, input, store: false, prompt_cache_key: 'shared', client_metadata: { thread_id: 'thread-1' } });

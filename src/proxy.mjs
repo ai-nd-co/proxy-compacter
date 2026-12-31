@@ -12,6 +12,7 @@ import zlib from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 import { alignedEnv, applyRule, envKey, hasThinking, replayPlan, sha, stripAllThinking, stripThinkingWhere, thinkingKey } from './substitute.mjs';
 import { applyGeminiRule, geminiErrorType, geminiSessionKey, geminiToCanonical, geminiUsageToStandard, isGeminiGeneratePath, isGeminiMainThread, isGeminiModelsPath, isGeminiSideRequest, rewriteGeminiModelLimits } from './gemini.mjs';
+import { applyResponsesRule, isResponsesPath, RESPONSES_PROTOCOL, responsesError, responsesOrigin, responsesSessionKey, responsesToCanonical, responsesUsageToStandard, splitAgentPath } from './responses.mjs';
 import { AGENT_HEADER, RuleStore, Trigger, agentNoteFrom, isMainThread, parseGraftList, readRootsOf, requestEstimate, rereadSettings, ruleIdOf, sessionKey, usesHourCache } from './trigger.mjs';
 import { appendPrivate, checkTrustedFile, ensurePrivate, writeFileAtomic } from './safefs.mjs';
 
@@ -204,6 +205,7 @@ function withBinding(body) {
   }
   return false;
 }
+const notedCodex = new Set();     // Codex: threads alarmed for a compressed body, item types without a mapping
 const notedNoRule = new Set();
 const notedStripAll = new Set(); // conversations already alarmed for stripping all thinking on the no-rule path
 const notedFrozen = new Set();   // conversations already noted for a frozen signature journal
@@ -374,11 +376,18 @@ function usageTee(res, meta, onUsage, onThinking) {
   });
 }
 
-// Reads a Gemini/CCPA SSE or JSON response as it streams through, translating usageMetadata to standard usage fields.
+// What the reader below takes from an answer, by protocol: the usage in an event, the type of an error body.
+const GEMINI_ANSWER = { usage: (ev) => geminiUsageToStandard(ev?.response?.usageMetadata || ev?.usageMetadata), errorType: geminiErrorType };
+const HELD_START_MAX = 64 * 1024;   // of a Codex answer, before its first real event (measured: under 3 KB)
+const HELD_START_MS = 60_000;   // and for how long: Codex gives a silent answer up only once it has the headers
+const RESPONSES_ANSWER = { usage: responsesUsageToStandard, errorType: (text) => responsesError(text).type };
+
+// Reads a Gemini/CCPA or Responses SSE or JSON response as it streams through, translating its usage to standard fields.
 // Decodes compressed responses on the tee copy only (never altering bytes piped to the client), parses complete SSE
 // events across multi-line data blocks, bounds all buffers, and preserves error status text for >= 400 responses.
-function geminiUsageTee(res, meta, onUsage) {
-  const sse = String(res.headers?.['content-type'] || '').includes('text/event-stream');
+function adaptedUsageTee(res, meta, onUsage, answer, onEvent = null) {
+  // (the provider behind Codex sends its streams without a content type)
+  const sse = String(res.headers?.['content-type'] || '').includes('text/event-stream') || (answer === RESPONSES_ANSWER && res.statusCode === 200);
   const JSON_MAX = 32 * 1024 * 1024;
   const ERR_MAX = 65_536;
   const ce = String(res.headers?.['content-encoding'] || '').trim().toLowerCase();
@@ -397,11 +406,14 @@ function geminiUsageTee(res, meta, onUsage) {
   let lastError = null;
   let finalized = false;
   const takeEvent = (ev) => {
-    const um = ev?.response?.usageMetadata || ev?.usageMetadata;
-    const u = geminiUsageToStandard(um);
+    if (onEvent?.(ev)) finalized = true;   // another request took this one's place: nothing of this answer counts
+    if (finalized) return;
+    const u = answer.usage(ev);
     if (u) lastUsage = u;
+    // Codex closes its connection after the event that carries the usage, so the end of the stream is never seen
+    if (u && answer === RESPONSES_ANSWER) finalize();
     if (res.statusCode >= 400 && !lastError && ev?.error) {
-      const e = geminiErrorType(JSON.stringify(ev));
+      const e = answer.errorType(JSON.stringify(ev));
       if (e !== 'unknown') lastError = e;
     }
   };
@@ -434,7 +446,7 @@ function geminiUsageTee(res, meta, onUsage) {
   const finalize = () => {
     if (finalized) return;
     finalized = true;
-    const error = res.statusCode >= 400 ? (lastError || geminiErrorType(errBuf || buf)) : undefined;
+    const error = res.statusCode >= 400 ? (lastError || answer.errorType(errBuf || buf)) : undefined;
     if (error) console.error(`ERROR #${meta.n} ${res.statusCode}: ${error}`);
     if (USAGE_LOG) { try { appendPrivate(USAGE_LOG, JSON.stringify({ ...meta, status: res.statusCode, usage: usageNumbers(lastUsage || {}), error }) + '\n'); } catch (e) { console.error(`usage log write failed: ${e.code || e.message}`); } }
     if (res.statusCode === 200 && lastUsage) { try { onUsage?.(lastUsage); } catch (e) { console.error(`usage handling failed #${meta.n}: ${e.message}`); } }
@@ -608,6 +620,8 @@ function control(req, res) {
 // Admission, before anything of the body is read (also before a `100 Continue`): what this request is, or null when it
 // has been answered already. Browser pages and rebound host names never reach anything, the control endpoint included.
 function admit(req, res) {
+  const named = splitAgentPath(req.url);
+  if (named) { req.url = named.url; req.agentName = named.agent; }
   if (!hostOk(req)) { reject(req, res, 421, 'invalid_request_error', 'proxy-compacter: unexpected Host header'); return null; }
   if (fromBrowser(req)) { reject(req, res, 403, 'permission_error', 'proxy-compacter: browser requests are refused'); return null; }
   if (CONTROL_FILE && req.url.startsWith(CONTROL_PREFIX)) {
@@ -624,6 +638,8 @@ function admit(req, res) {
     reject(req, res, 401, 'authentication_error', `proxy-compacter: missing or wrong ${CLIENT_KEY_HEADER} header (route Claude Code with \`proxy-compacter env\` or \`proxy-compacter wrap\`)`);
     return null;
   }
+  // Codex tries a WebSocket first and falls back to a plain POST after this answer
+  if (isResponsesPath(req.url) && String(req.headers.upgrade || '').toLowerCase() === 'websocket') { reject(req, res, 426, 'invalid_request_error', 'proxy-compacter: no WebSocket here; use POST'); return null; }
   if (Number(req.headers['content-length'] || 0) > MAX_BODY) { reject(req, res, 413, 'request_too_large', `proxy-compacter: request body over ${MAX_BODY} bytes`); return null; }
   if (active >= MAX_ACTIVE) { reject(req, res, 529, 'overloaded_error', `proxy-compacter: ${MAX_ACTIVE} requests already in progress; retry`); return null; }
   return 'request';
@@ -711,6 +727,7 @@ function handle(req, res, kind) {
       for (const [k, v] of Object.entries(req.headers)) if (!HOP.has(k)) headers[k] = v;
       headers['content-length'] = buf.length;
       delete headers['accept-encoding']; // the usage tee reads the stream
+      if (isResponses) headers['accept-encoding'] = 'identity';   // so do the refusals inside it
       if (isMsg && betaSent(bind, headers['anthropic-beta']) && !hasBeta(headers['anthropic-beta']))
         headers['anthropic-beta'] = headers['anthropic-beta'] ? `${headers['anthropic-beta']},${BINDING_BETA}` : BINDING_BETA;
       return headers;
@@ -718,7 +735,7 @@ function handle(req, res, kind) {
     // The provider's own count of what would be sent, with the caller's credentials (free of charge); null when it cannot
     // say. Anthropic requests only.
     const countReal = async (cand) => {
-      if (isGemini || clientGone || released) return null;
+      if (adapted || clientGone || released) return null;
       let out = null, stop = () => {};
       try {
         const o = JSON.parse(cand.body), pick = {};
@@ -756,11 +773,12 @@ function handle(req, res, kind) {
     const known = (cand) => trigger.counted.get(fpOf(cand)) ?? bounded.get(fpOf(cand)) ?? null;
     // the stated size; asked once per request, and again after every failed try as long as there was no answer
     const stated = async (cand) => trigger.counted.get(fpOf(cand)) ?? countReal(cand);
-    // Whether a request may not go yet. When it could be over the cap, the provider counts it first. (Gemini has no count
+    // Whether a request may not go yet. When it could be over the cap, the provider counts it first. (Gemini and Codex have no count
     // here: the calibrated estimate decides.)
     const overCap = async (cand) => {
       const hash = ruleIdOf(cand.rule), size = trigger.sizeOf(session, cand.estimate, hash);
-      if (isGemini) return size > trigger.hardCap;
+      // (a request Codex sends again after a refusal is too long still)
+      if (adapted) return size > trigger.hardCap || (isResponses && trigger.counted.size > 0 && trigger.counted.get(fpOf(cand)) > trigger.hardCap);
       const most = Math.max(size, trigger.boundOf(session, cand.estimate, hash));
       if (most <= trigger.hardCap && !trigger.counted.has(trigger.counted.size ? fpOf(cand) : '')) return false;
       const n = await stated(cand);
@@ -778,38 +796,57 @@ function handle(req, res, kind) {
         // Rules and thinking journals may have changed while the request was waiting.
         prepared = undefined;
         const cand = prepare(matched());
+        if (outcome === 'stuck') { stuck = true; console.error(`ALARM #${n} ${session}: over the hard cap and nothing is left to compact; sent on as it is, a refusal goes to Codex`); return cand; }
         if (!await overCap(cand)) { if (clientGone || released) return null; return cand; }
       }
     };
-    let prepare = null, prepared, preparedFor, matched = null, sentFp = null;
+    let prepare = null, prepared, preparedFor, matched = null, sentFp = null, stuck = false;
     const messagePath = req.method === 'POST' && /^\/v1\/messages(\/count_tokens)?(?:\?|$)/.exec(req.url);
     const isMsg = Boolean(messagePath);
     const isCount = Boolean(messagePath?.[1]);
     const reqCE = String(req.headers['content-encoding'] || '').trim().toLowerCase();
     const isGemini = !isMsg && req.method === 'POST' && isGeminiGeneratePath(req.url) && (!reqCE || reqCE === 'identity');
-    if ((isMsg || isGemini) && body.length) {
+    const codexPost = req.method === 'POST' && isResponsesPath(req.url);
+    const isResponses = codexPost && (!reqCE || reqCE === 'identity');
+    const adapted = isGemini || isResponses;
+    if (codexPost && !isResponses) {
+      const thread = responsesOrigin(req.headers, null).thread;
+      if (!notedCodex.has(thread)) { notedCodex.add(thread); console.error(`ALARM #${n} responses-${thread}: Codex sends compressed requests: passed on as they are, never compacted (set features.enable_request_compression=false)`); }
+    }
+    if ((isMsg || adapted) && body.length) {
       try {
         const rawParsed = JSON.parse(body);
-        const geminiSide = isGemini && isGeminiSideRequest(rawParsed);
-        parsed = isGemini ? geminiToCanonical(rawParsed) : rawParsed;
-        if (!parsed) throw new Error('invalid request body');
+        const origin = isResponses ? responsesOrigin(req.headers, rawParsed) : null;
+        const side = isGemini ? isGeminiSideRequest(rawParsed) : origin?.kind === 'side';
+        parsed = isGemini ? geminiToCanonical(rawParsed) : isResponses ? (side ? null : responsesToCanonical(rawParsed)) : rawParsed;
+        if (!parsed && !(isResponses && side)) throw new Error('invalid request body');
         const geminiCred = isGemini ? String(req.headers['x-goog-api-key'] || req.headers.authorization || new URL(req.url, 'http://localhost').searchParams.get('key') || '') : '';
-        session = isGemini ? geminiSessionKey(rawParsed, parsed, geminiCred) : sessionKey(parsed);
-        if (session) trigger?.noteAgent(session, req.headers[AGENT_HEADER], parsed);
-        main = isGemini ? isGeminiMainThread(rawParsed) : (!isCount && isMainThread(parsed));
-        if (!geminiSide) {
-          const betas = isGemini ? [] : String(req.headers['anthropic-beta'] || '').split(',').map((b) => b.trim());
+        if (!isResponses) {
+          session = isGemini ? geminiSessionKey(rawParsed, parsed, geminiCred) : sessionKey(parsed);
+          if (session) trigger?.noteAgent(session, req.headers[AGENT_HEADER], parsed);
+          main = isGemini ? isGeminiMainThread(rawParsed) : (!isCount && isMainThread(parsed));
+        } else if (!side) {
+          session = responsesSessionKey(origin.thread, parsed);
+          if (origin.parent) store?.parents.set(session, responsesSessionKey(origin.parent, parsed));
+          // a sub-agent is reached by its parent's address, so the name there is not its own
+          if (trigger && req.agentName && !origin.sub) trigger.st(session).agentName = req.agentName;
+          main = origin.kind === 'main' && parsed.messages.length >= 3;
+          if (origin.kind === 'compaction') console.error(`ALARM #${n} ${session}: Codex compacts this conversation itself; its request gets the stored summary, and nothing is started for it`);
+          for (const type of parsed[RESPONSES_PROTOCOL].unknown) if (!notedCodex.has(`type ${type}`)) { notedCodex.add(`type ${type}`); console.error(`note #${n} ${session}: an item type without a mapping (${/^[a-z_]{1,64}$/.test(type) ? type : 'unreadable'}); kept as it is in every compaction`); }
+        }
+        if (!side) {
+          const betas = adapted ? [] : String(req.headers['anthropic-beta'] || '').split(',').map((b) => b.trim());
           matched = () => store && Array.isArray(parsed.messages) ? store.matchAny(parsed.messages, session)?.rule || null : null;
           prepare = (candidate) => {
             if (prepared && candidate === preparedFor) return prepared;
-            if (isGemini) {
+            if (adapted) {
               if (!store || !candidate) {
                 preparedFor = candidate;
                 prepared = { body: received, applied: null, rule: null, env: null, binding: false, estimate: trigger ? requestEstimate(parsed) : 0 };
                 return prepared;
               }
-              const appliedObj = applyGeminiRule(rawParsed, candidate);
-              const appliedCanon = geminiToCanonical(appliedObj);
+              const appliedObj = isGemini ? applyGeminiRule(rawParsed, candidate) : applyResponsesRule(parsed, candidate);
+              const appliedCanon = isGemini ? geminiToCanonical(appliedObj) : responsesToCanonical(appliedObj);
               preparedFor = candidate;
               prepared = {
                 body: Buffer.from(JSON.stringify(appliedObj)),
@@ -826,7 +863,7 @@ function handle(req, res, kind) {
             prepared = { ...next, estimate: !isCount && trigger ? requestEstimate(next.body === received ? parsed : JSON.parse(next.body)) : 0 };
             return prepared;
           };
-          if (!isCount && compact && Array.isArray(parsed.messages) && parsed.messages.length && (isGemini || (Array.isArray(parsed.tools) && parsed.tools.length))) {
+          if (!isCount && compact && Array.isArray(parsed.messages) && parsed.messages.length && (isGemini || (isResponses ? origin.kind === 'main' : Array.isArray(parsed.tools) && parsed.tools.length))) {
             requestAt = trigger.onRequest(session, parsed, false);
           }
           let next = prepare(matched());
@@ -861,20 +898,20 @@ function handle(req, res, kind) {
       } catch (e) {
         // Never forward thinking that may be bound to a summary (Anthropic): strip all of it (reasoning lost, request valid).
         // by its kind only: a parse error's message quotes the request
-        console.error(`ALARM #${n} substitute failed (${/^[A-Za-z]{1,40}$/.test(e?.name || '') ? e.name : 'error'}); ${isGemini ? 'forwarding original' : 'stripping all thinking from the original'}`);
+        console.error(`ALARM #${n} substitute failed (${/^[A-Za-z]{1,40}$/.test(e?.name || '') ? e.name : 'error'}); ${adapted ? 'forwarding original' : 'stripping all thinking from the original'}`);
         body = received; applied = null; rule = null; binding = false; substitutionFailed = true; sentFp = null;
-        if (!isGemini) {
+        if (!adapted) {
           try { const o = JSON.parse(body); if (Array.isArray(o.messages)) { o.messages = stripAllThinking(o.messages); body = Buffer.from(JSON.stringify(o)); } } catch {}
         }
         if (!isCount && parsed && trigger) {
-          try { fwdEst = requestEstimate(isGemini ? parsed : (body === received ? parsed : JSON.parse(body))); } catch { fwdEst = Infinity; }
+          try { fwdEst = requestEstimate(adapted ? parsed : (body === received ? parsed : JSON.parse(body))); } catch { fwdEst = Infinity; }
         }
       }
       if (!isCount && parsed && trigger) {
         // (a restored history was not measured by overCap)
         const own = main && compact && trigger.counted.size ? trigger.counted.get(sentFp ? sentFp() : fpOf({ body })) ?? null : null;
-        const size = own ?? (substitutionFailed && !isGemini ? trigger.boundOf(session, fwdEst, null) : trigger.sizeOf(session, fwdEst, ruleIdOf(rule)));
-        if (size > trigger.hardCap && main && compact) {
+        const size = own ?? (substitutionFailed && !adapted ? trigger.boundOf(session, fwdEst, null) : trigger.sizeOf(session, fwdEst, ruleIdOf(rule)));
+        if (size > trigger.hardCap && main && compact && !stuck) {
           // a failed substitution, or a refusal of the same request that arrived meanwhile: cut off, the caller retries it whole
           console.error(`ALARM #${n} ${session}: ~${Math.ceil(size)} tokens, over hard cap ${trigger.hardCap}${substitutionFailed ? ', and it could not be substituted' : ''}; not forwarded, the caller retries`);
           res.destroy();
@@ -887,22 +924,25 @@ function handle(req, res, kind) {
         fs.mkdirSync(CAPTURE_DIR, { recursive: true, mode: 0o700 });
         const stem = path.join(CAPTURE_DIR, `${String(n).padStart(4, '0')}${isCount ? '-ct' : ''}`);
         fs.writeFileSync(`${stem}.json`, body, { mode: 0o600 });
-        fs.writeFileSync(`${stem}.meta.json`, JSON.stringify({ url: pathOnly(req.url), beta: req.headers['anthropic-beta'], session, main, applied, ...(isGemini ? { protocol: 'gemini' } : {}) }, null, 1), { mode: 0o600 });
+        fs.writeFileSync(`${stem}.meta.json`, JSON.stringify({ url: pathOnly(req.url), beta: req.headers['anthropic-beta'], session, main, applied, ...(adapted ? { protocol: isGemini ? 'gemini' : 'responses' } : {}) }, null, 1), { mode: 0o600 });
       } catch (e) { console.error(`capture write failed: ${e.code || e.message}`); }
       console.error(`#${n} ${pathOnly(req.url)} ${body.length}B session=${session} main=${main} applied=${applied}`);
     }
+    const answer = isGemini ? GEMINI_ANSWER : RESPONSES_ANSWER;
     const send = () => {
       const headers = upstreamHeaders(body, binding);
+      let finished = false;   // Codex: the answer's last event was read; a close after it is a normal end
+      let replaced = false;   // another request took this one's place: nothing of its answer counts any more
       // the caller's connection closed while this request waited: nothing goes upstream
       if (released) return;
       up = (UPSTREAM.protocol === 'http:' ? http : https).request({ hostname: UPSTREAM_HOST, port: UPSTREAM.port || (UPSTREAM.protocol === 'http:' ? 80 : 443), path: req.url, method: req.method, headers }, (ur) => {
         // The provider counted more than its window: our size was wrong. Handing that answer on makes the client compact
         // the whole conversation itself; the request waits for our compaction instead and is sent again.
-        if (main && compact && !isCount && (ur.statusCode === 400 || ur.statusCode === 413)) {
+        if (main && compact && !isCount && !stuck && (ur.statusCode === 400 || ur.statusCode === 413)) {
           const got = [];
           let bytes = 0, passed = false;
           const meta = { n, url: pathOnly(req.url), session, main, applied, ruleApplied: Boolean(rule), substitutionFailed, bytes: body.length, t: new Date().toISOString() };
-          if (isGemini) geminiUsageTee(ur, meta, null); else usageTee(ur, meta, null, null);   // logs the refusal
+          if (adapted) adaptedUsageTee(ur, meta, null, answer); else usageTee(ur, meta, null, null);   // logs the refusal
           const eh = { ...ur.headers };
           delete eh['transfer-encoding']; delete eh['connection'];
           ur.on('error', (e) => { console.error(`upstream response error #${n}: ${e.code || e.message}`); res.destroy(); });
@@ -916,9 +956,8 @@ function handle(req, res, kind) {
             if (passed) { res.end(); return; }
             const answer = Buffer.concat(got), text = answer.toString('utf8');
             // (a model with a window smaller than the cap is not ours to compact for: its answer is handed on)
-            if (TOO_LONG.test(text) && prepare && statedSize(text, trigger.hardCap).max >= trigger.hardCap) {
-              if (substitutionFailed || !sentFp) { console.error(`ALARM #${n} ${session}: refused as too long and it could not be substituted; connection cut, the caller retries`); res.destroy(); return; }
-              resendSmaller(text).catch((e) => { console.error(`#${n} resend failed: ${e?.name || 'error'}`); res.destroy(); });
+            if ((isResponses ? responsesError(text).tooLong : TOO_LONG.test(text)) && prepare && statedSize(text, trigger.hardCap).max >= trigger.hardCap) {
+              refusedAsTooLong(text);
               return;
             }
             res.writeHead(ur.statusCode, eh);
@@ -971,26 +1010,64 @@ function handle(req, res, kind) {
           });
           return;
         }
-        res.writeHead(ur.statusCode, h);
+        // Codex: a refusal can come as the first event of a 200 stream that is neither `created` nor `in_progress`. Until
+        // that one is read nothing is passed on; afterwards the stream goes out as it came.
+        let onEvent = null;
+        if (isResponses && ur.statusCode === 200 && (rule || (main && compact))) {
+          let bytes = 0;
+          const held = [], keep = (c) => { held.push(c); if ((bytes += c.length) > HELD_START_MAX) onEvent?.(null); };
+          onEvent = (ev) => {
+            if (ev?.type === 'response.created' || ev?.type === 'response.in_progress') return;
+            onEvent = null;
+            clearTimeout(limit);
+            const refusal = responsesError(ev);
+            if (refusal) console.error(`ERROR #${n} ${ur.statusCode}: ${refusal.type}`);
+            if (refusal?.tooLong && main && compact && prepare && !stuck) { replaced = true; refusedAsTooLong(''); }
+            else if (refusal?.unpaired && rule) {
+              const fits = trigger.sizeOf(session, requestEstimate(parsed), null) <= trigger.hardCap;
+              console.error(`ALARM #${n} ${session}: the provider refused the compacted request (${refusal.type}: a tool call without its pair); ${fits ? 'the original is sent once' : 'the original is over the hard cap, so the refusal is passed on'}`);
+              if (fits) {
+                replaced = true;
+                body = received; applied = null; rule = null; binding = false; substitutionFailed = true; sentFp = null; fwdEst = requestEstimate(parsed);
+                send();
+              }
+            }
+            ur.off('data', keep);
+            if (replaced) { ur.destroy(); return; }
+            res.writeHead(ur.statusCode, h);
+            res.flushHeaders();   // a silent answer has no bytes yet that would carry them
+            for (const c of held) res.write(c);
+            ur.pipe(res);
+          };
+          const limit = setTimeout(() => onEvent?.(null), HELD_START_MS);
+          ur.on('data', keep);
+          ur.on('close', () => clearTimeout(limit));
+          ur.on('end', () => onEvent?.(null));   // ended before such an event
+        } else {
+          res.writeHead(ur.statusCode, h);
+          if (isResponses) res.flushHeaders();
+        }
+        const peeking = Boolean(onEvent);
         if (isMsg && !isCount) usageTee(ur, { n, url: pathOnly(req.url), session, main, applied, ruleApplied: Boolean(rule), substitutionFailed, bytes: body.length, t: new Date().toISOString() },
           // no new background compaction once stopping: the exit would cut it (the usage is still recorded for the next process)
           main && trigger ? (u) => {
             trigger.onUsage(session, u, parsed, fwdEst, ruleIdOf(rule), { requestAt, lastCompactionMs: rule?.made?.ms, start: !stopping });
           } : null,
           rule ? (k) => store.addSig(rule, `${k}:${env}`) : null);
-        else if (isGemini) geminiUsageTee(ur, { n, url: pathOnly(req.url), session, main, applied, substitutionFailed, bytes: body.length, t: new Date().toISOString() },
+        else if (adapted) adaptedUsageTee(ur, { n, url: pathOnly(req.url), session, main, applied, substitutionFailed, bytes: body.length, t: new Date().toISOString() },
           main && trigger ? (u) => {
             trigger.onUsage(session, u, parsed, fwdEst, ruleIdOf(rule), { requestAt, lastCompactionMs: rule?.made?.ms, start: !stopping });
-          } : null);
+          } : null, answer, (ev) => { finished ||= isResponses && /^response\.(?:completed|incomplete|failed)$/.test(ev?.type); onEvent?.(ev); return replaced; });
         // The upstream can die after its headers (a reset mid-stream). Unhandled, that 'error' on the response stream
         // takes the whole process down; handled, only this answer is cut and the client retries it.
-        ur.on('error', (e) => { console.error(`upstream response error #${n}: ${e.code || e.message}`); res.destroy(); });
-        ur.pipe(res);
+        ur.on('error', (e) => { if (replaced || (finished && clientGone)) return; console.error(`upstream response error #${n}: ${e.code || e.message}`); res.destroy(); });
+        if (!peeking) ur.pipe(res);
       });
       // Before the answer started: a 502 the client retries. After it started (a reset mid-stream): cut the client's
       // connection too. Ending it cleanly handed the client a truncated answer as if it were complete.
       up.on('error', (e) => {
         console.error(`upstream error #${n}: ${e.code || e.name}`);
+        if (replaced) return;
         if (res.headersSent) { res.destroy(); return; }
         res.writeHead(502); res.end();
       });
@@ -1002,6 +1079,10 @@ function handle(req, res, kind) {
       // the cache is written when the request goes out: the last-seen time of an idle-wake conversation is recorded here
       if (idleTracked) trigger.seenSent(session);
       up.end(body);
+    };
+    const refusedAsTooLong = (text) => {
+      if (substitutionFailed || !sentFp) { console.error(`ALARM #${n} ${session}: refused as too long and it could not be substituted; connection cut, the caller retries`); res.destroy(); return; }
+      resendSmaller(text).catch((e) => { console.error(`#${n} resend failed: ${e?.name || 'error'}`); res.destroy(); });
     };
     const resendSmaller = async (text) => {
       const { size, tokens } = statedSize(text, trigger.hardCap);

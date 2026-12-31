@@ -9,7 +9,13 @@ import path from 'node:path';
 import { BackgroundFile, appendPrivate, readArchiveFile, writeFileAtomic } from './safefs.mjs';
 import { agedOutNote, agedOutOf, renderAgedSection, renderArchive, renderOpenItems, rendersOpenItems } from './archive.mjs';
 import { applyGeminiRule, compactAttachmentForRule, GEMINI_PROTOCOL, geminiToCanonical, isAnonymousGeminiSession, legacyGeminiMessages } from './gemini.mjs';
-import { applyRule, canon, changedInPrefix, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isIntactResume2, isToolChange, latestMediaOf, matchesPrefixDigests, matchRule, mediaCompatible, mediaDigests, mediaOmitConflict, mediaOmitEntries, mediaOmitFingerprint, mediaOmitPrefixHash, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, messageDigests, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking, validMediaOmit } from './substitute.mjs';
+import { applyResponsesRule, RESPONSES_PROTOCOL, responsesToCanonical } from './responses.mjs';
+import { applyRule, STANDS_FOR, canon, changedInPrefix, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isIntactResume2, isToolChange, latestMediaOf, matchesPrefixDigests, matchRule, mediaCompatible, mediaDigests, mediaOmitConflict, mediaOmitEntries, mediaOmitFingerprint, mediaOmitPrefixHash, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, messageDigests, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking, validMediaOmit } from './substitute.mjs';
+
+// Conversations of the protocols other than Anthropic's: each has a thread id of its own, their session keys and rules are
+// kept apart from Claude's by a prefix, and what is there for the ways Claude Code changes its history is off.
+const isAdapted = (body) => Boolean(body?.[GEMINI_PROTOCOL] || body?.[RESPONSES_PROTOCOL]);
+const isAdaptedSession = (session) => typeof session === 'string' && /^(?:gemini|responses)-/i.test(session);
 
 // Conversation key: Claude Code's session id plus a hash of the client's first message. Subagents share the
 // parent's session id but start from a different first message, so each conversation gets its own state/rules.
@@ -17,8 +23,8 @@ export function sessionKey(body) {
   let id = 'default';
   try {
     const s = JSON.parse(body.metadata?.user_id || '{}').session_id;
-    // Keep Anthropic session keys disjoint from the internal `gemini-` namespace (case-insensitive for macOS/Windows).
-    if (typeof s === 'string' && /^[A-Za-z0-9-]{1,80}$/.test(s) && !/^gemini-/i.test(s)) id = s;
+    // Keep Anthropic session keys disjoint from the adapters' namespaces (case-insensitive for macOS/Windows).
+    if (typeof s === 'string' && /^[A-Za-z0-9-]{1,80}$/.test(s) && !isAdaptedSession(s)) id = s;
   } catch {}
   const m0 = Array.isArray(body.messages) && body.messages.length ? canon(body.messages[0]) : '';
   return `${id}-${sha(m0).slice(0, 10)}`;
@@ -54,6 +60,8 @@ export function isClientContinuation(message, isGemini = false) {
   }
   return false;
 }
+// Whether this conversation goes on from one the client compacted itself. Codex's leaves its mark in the head.
+const continuesCompacted = (body) => (body?.[RESPONSES_PROTOCOL] ? body[RESPONSES_PROTOCOL].own.length > 0 : isClientContinuation(body?.messages?.[0], Boolean(body?.[GEMINI_PROTOCOL])));
 
 const ATTACHMENT_TYPES = new Set(['image', 'document']);
 
@@ -74,6 +82,7 @@ export function spanAttachments(messages, includeAssistant = false) {
 
 // Files changed in a span: written by the agent's file tools, or by common shell writes (sed -i, redirection, tee).
 // Only paths are carried here; the few files the agent worked from are re-read separately (`reads`, off by default).
+const standardCalls = (content) => content.flatMap((b) => (b?.[STANDS_FOR] ? b[STANDS_FOR].map((c) => ({ type: b.type, id: b.id, ...c })) : [b]));
 const FILE_TOOLS = { Edit: 'file_path', MultiEdit: 'file_path', Write: 'file_path', NotebookEdit: 'notebook_path' };
 const PATH = String.raw`(\/[\w.@+~-][\w./@+~-]*)`;
 const SHELL_WRITES = [
@@ -113,7 +122,7 @@ export function changedPaths(messages) {
   const out = [];
   for (const m of messages) {
     if (m.role !== 'assistant' || !Array.isArray(m.content)) continue;
-    for (const b of m.content) {
+    for (const b of standardCalls(m.content)) {
       if (b?.type !== 'tool_use') continue;
       const k = FILE_TOOLS[b.name];
       if (k) { const p = b.input?.[k]; if (typeof p === 'string' && path.isAbsolute(p) && !notWritten(p)) out.push(listedPath(p)); continue; }
@@ -327,7 +336,7 @@ export function usedFiles(messages, { withWrites = false } = {}) {
   const out = [];
   for (const m of messages) {
     if (m.role !== 'assistant' || !Array.isArray(m.content)) continue;
-    for (const b of m.content) {
+    for (const b of standardCalls(m.content)) {
       if (b?.type !== 'tool_use' || failed(results.get(b.id))) continue;
       const k = READ_TOOLS[b.name] || (withWrites && b.name === 'Write' ? 'file_path' : null);
       if (k) { const p = b.input?.[k]; if (typeof p === 'string' && path.isAbsolute(p)) out.push(p); continue; }
@@ -1021,12 +1030,12 @@ const mergeSkills = (list) => {
 // Skill files a span read directly (live 2026-12-08: a skill of another workspace is "Unknown skill" to the Skill tool, so
 // the agent read its SKILL.md with Read, or with cat/sed/head in Bash, and the replay, which only saw Skill calls, lost
 // it at the next compaction, twice in a day). A successful Read of, or a Bash command naming, an absolute
-// `.../.claude/skills/<name>/SKILL.md`, `.../.agents/skills/<name>/SKILL.md`, or `.../builtin/skills/<name>/SKILL.md`
+// `.../.claude/skills/<name>/SKILL.md` (also `.agents`, `.codex`), or `.../builtin/skills/<name>/SKILL.md`
 // becomes a carried skill: the whole file as it is on disk now (frontmatter left out, as the Skill tool shows it),
 // inside the read roots, a regular file (never a direct file symlink, though symlinked skill/workspace directories
 // whose named and real paths both lie inside the read roots and match the skill shape are accepted), at most
 // PIN_FILE_CHARS, no credential-like content (SECRET_TEXT, as pins and re-reads).
-const SKILL_DIR_SEG = String.raw`(?:\/\.(?:claude|agents)\/skills|\/builtin\/skills)`;
+const SKILL_DIR_SEG = String.raw`(?:\/\.(?:claude|agents|codex)\/skills|\/builtin\/skills)`;
 const SKILL_FILE = new RegExp(String.raw`${SKILL_DIR_SEG}\/([^/\s'"` + '`' + String.raw`;&|<>()]+)\/SKILL\.md$`);
 // Strip only the recognized skill-directory segment so secretPath() still rejects credential-named skills or parents.
 const secretSkillPath = (p) => secretPath(String(p).replace(new RegExp(String.raw`${SKILL_DIR_SEG}\/`, 'g'), '/skill-root/'));
@@ -1045,7 +1054,7 @@ export function skillFilesRead(span, readRoots = null, home = os.homedir()) {
   const paths = [];
   for (const m of span || []) {
     if (m?.role !== 'assistant' || !Array.isArray(m.content)) continue;
-    for (const b of m.content) {
+    for (const b of standardCalls(m.content)) {
       if (b?.type !== 'tool_use' || !ok.has(b.id)) continue;
       if (b.name === 'Read' && typeof b.input?.file_path === 'string' && path.isAbsolute(b.input.file_path) && SKILL_FILE.test(b.input.file_path)) paths.push(b.input.file_path);
       if (b.name === 'Bash' && typeof b.input?.command === 'string') {
@@ -1425,6 +1434,7 @@ export class RuleStore {
   constructor(dir, log = console.error, { keepHydrated = KEEP_HYDRATED_RULES, dehydrateBytes = DEHYDRATE_ATTACHMENTS_BYTES } = {}) {
     if (!dir) throw new Error('RuleStore needs a directory (STORE_DIR)');
     this.dir = dir; this.log = log; this.cache = new Map();
+    this.parents = new Map(); // session -> the session its history was copied from (Codex forks and sub-agents), set by the proxy
     this.keepHydrated = Number.isInteger(keepHydrated) && keepHydrated >= 0 ? keepHydrated : KEEP_HYDRATED_RULES;
     this.dehydrateBytes = Number.isFinite(dehydrateBytes) && dehydrateBytes >= 0 ? dehydrateBytes : DEHYDRATE_ATTACHMENTS_BYTES;
   }
@@ -1584,9 +1594,11 @@ export class RuleStore {
     const isGeminiSess = typeof session === 'string' && /^gemini-/i.test(session);
     const isAnon = isGeminiSess ? isAnonymousGeminiSession(session) : session.startsWith('default-');
     // Gemini rules are strictly scoped to their own protocol + project + conversation session (never borrowed across
-    // sessions or protocols). Anthropic keeps cross-session lookup but never scans Gemini rule directories.
-    const others = isGeminiSess ? [] : (fs.existsSync(this.dir)
-      ? fs.readdirSync(this.dir, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name !== session && !/^gemini-/i.test(e.name)).map((e) => e.name).sort()
+    // sessions or protocols). Anthropic keeps cross-session lookup but never scans the adapters' rule directories.
+    // A Codex conversation also looks at the one its history was copied from (`parents`): a rule still has to match by hash.
+    const adapted = isAdaptedSession(session);
+    const others = adapted ? [this.parents.get(session)].filter(Boolean) : (fs.existsSync(this.dir)
+      ? fs.readdirSync(this.dir, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name !== session && !isAdaptedSession(e.name)).map((e) => e.name).sort()
       : []);
     const legacy = isGeminiSess ? legacyGeminiMessages(messages) : null;
     const legacyKey = legacy && !isAnon && legacy.length
@@ -1613,11 +1625,11 @@ export class RuleStore {
     }
     // Preserve Gemini ambiguity refusals (so neither legacy fallback nor runOnce overrides them), while keeping
     // Claude cross-conversation fallback to an independently exact shorter rule unchanged.
-    if (isGeminiSess && ambiguous) return { hit: null, ambiguous: true };
+    if (adapted && ambiguous) return { hit: null, ambiguous: true };
     // A longer rule of this conversation whose replaced span changed in place (see tolerantMatch).
     // never under an anonymous key: requests without a session id from different conversations share it
     // Never after an ambiguous match of its own rules: which history this is cannot be told.
-    if (!isAnon && !isGeminiSess && !ambiguousIn.has(session)) {
+    if (!isAnon && !adapted && !ambiguousIn.has(session)) {
       const own = best?.session === session ? best.rule.alignedFrom ?? best.rule : null;
       const t = this.tolerantMatch(messages, session, own, best?.rule.prefixLen ?? 0);
       // the older rule matched by itself: this may be the last request it can be fingerprinted from (see recordResume)
@@ -1721,7 +1733,7 @@ export class RuleStore {
   // goes out, or an older summary (live 2026-12-08: a resumed client re-encoded one old tool call; live 2026-12-26: the
   // image of one old user message became a note, 1 of 8142 messages differed, and the request was over the context limit).
   // Taken only on strong evidence that this is the same history, by the per-message digests stored with the rule:
-  //  - the rule is this conversation's own (never the shared `default-` key, never a Gemini rule);
+  //  - the rule is this conversation's own (never the shared `default-` key, never an adapter's rule);
   //  - its last TOLERANT_TAIL messages are unchanged and at their places. Going back to an earlier message and editing it
   //    makes the client write everything after it anew, answers included, so such a request does not end the span with
   //    the same run of messages, unless every one of them, answers included, came out the same again;
@@ -1734,7 +1746,7 @@ export class RuleStore {
   // `base` is the conversation's own rule that matched exactly, if any: the longer rule must carry its stack. `floor`: the
   // length already matched. Two candidates of different histories: none is taken. The rule made after it serves this conversation only (`ownOnly`). Logged once per rule and process.
   tolerantMatch(messages, session, base, floor = 0) {
-    if (typeof session === 'string' && session.toLowerCase().startsWith('gemini-')) return null;
+    if (isAdaptedSession(session)) return null;
     const all = this.rules(session);
     let ids = null;   // looked up only when a stack has to be followed; one identity costs a hash of the media list
     const byId = (id) => (ids ??= new Map(all.map((r) => [ruleId(r), r]))).get(id) || null;
@@ -1968,6 +1980,7 @@ export function projected(body, rule) {
     const out = geminiToCanonical(applyGeminiRule(body._geminiRaw, rule));
     if (out) return stripAllThinking(out.messages);
   }
+  if (body?.[RESPONSES_PROTOCOL]) return stripAllThinking(responsesToCanonical(applyResponsesRule(body, rule)).messages);
   // the same plan as the proxy; the beta header is not known here, so both variants (tool state replayed or not, which
   // also decides the synthetic calls) are built and the larger one counts
   const variant = (betas) => { const p = replayPlan(rule, body.messages, body.tools, betas);
@@ -2003,6 +2016,7 @@ export class Trigger {
   constructor({ store, compact, recompact = null, pointers = null, digestLater = null, render = null, dedupe = null, cleanup = null, trigger = 400_000, triggerFloor = trigger, fraction = 0.5, hardCap = 900_000, blockingMs = 1_500_000, summaryBudget = 150_000, retryMs = 600_000, holdRetryMs = 15_000, changedFiles = false, reads = 0, pin = null, roleDir = null, roots = {}, readRoots = null, minSpan = 0, archiveDir = null, graft = null, validate = null, idleSecs = 3600, idleMinTokens = 0, openerLeads = [], agentNote = '', log = console.error }) {
     this.openerLeads = Array.isArray(openerLeads) ? openerLeads : [];
     this.agentNote = agentNote;
+    this.uncuttable = new WeakSet();   // requests (bodies) with nothing left to compact
     Object.assign(this, { store, compact, recompact, pointers, digestLater, render, dedupe, cleanup, trigger, triggerFloor, fraction, hardCap, blockingMs, summaryBudget, retryMs, holdRetryMs, changedFiles, reads, pin, roleDir, roots, readRoots, minSpan, archiveDir, validate, log });
     this.counted = new Map(); // fingerprint of a request as sent -> its real size as the provider stated it
     this.holds = new Map(); // session -> how long and how often its over-cap requests have waited
@@ -2093,7 +2107,7 @@ export class Trigger {
       for (const k of siblings) if (!known.has(k) && [...known].some((j) => this.sharesMessages(k, j, 1))) { known.add(k); grew = true; }
     }
     // a key recognised as main earlier in this process stays main (its graft may have waited a round)
-    const main = session === oldKey || this.graftMainKeys?.has(session) || isClientContinuation(body.messages?.[0], Boolean(body?.[GEMINI_PROTOCOL])) || this.continues(session, oldKey, keepHead)
+    const main = session === oldKey || this.graftMainKeys?.has(session) || continuesCompacted(body) || this.continues(session, oldKey, keepHead)
       || [...known].some((k) => this.sharesMessages(session, k, keepHead));
     if (main) (this.graftMainKeys ??= new Set()).add(session);
     if (!main) {
@@ -2264,7 +2278,7 @@ export class Trigger {
         this.saveCalibration(session, { scale: s.scale, applied: s.applied, usage: s.usageSample || null, hubName: hub }, at);
       }
     }
-    if (!s.latestPrefix && namedSession && isClientContinuation(body.messages[0], Boolean(body?.[GEMINI_PROTOCOL]))) {
+    if (!s.latestPrefix && namedSession && continuesCompacted(body)) {
       // Native compaction changes the conversation key. Ordinary forks and subagents have different keys too,
       // so only the client's continuation message supersedes the earlier histories under this session ID.
       for (const [key, state] of this.state) {
@@ -2272,7 +2286,7 @@ export class Trigger {
       }
     }
     s.prevPrefix = s.latestPrefix; s.prevThinking = s.latestThinking;
-    s.continuation = isClientContinuation(body.messages[0], Boolean(body?.[GEMINI_PROTOCOL]));
+    s.continuation = continuesCompacted(body);
     const digests = body.messages.map(messageDigests);
     s.latestPrefix = digests.map((d) => d.digest);
     // not where rule matching takes no marker for an image: under the shared `default-` key, in a Gemini request
@@ -2289,13 +2303,12 @@ export class Trigger {
     const own = this.st(session).hubName;
     if (own && VALID_HUB_NAME.test(own)) return own;
     if (typeof prev?.hubName === 'string' && VALID_HUB_NAME.test(prev.hubName)) return prev.hubName;
-    const isGemini = Boolean(body?.[GEMINI_PROTOCOL]);
-    const cont = isClientContinuation(body?.messages?.[0], isGemini);
-    // On Gemini every conversation has its own unique cascade_id UUID, so a continuation may safely inherit from sibling
-    // keys of the same sid. On non-Gemini (Claude Code), subagents share the session UUID, so restrict to the pinned
+    const cont = continuesCompacted(body);
+    // Behind an adapter every conversation has its own unique id, so a continuation may safely inherit from sibling
+    // keys of the same sid. In Claude Code, subagents share the session UUID, so restrict to the pinned
     // main-thread predecessor (`preferredKey`) or direct message overlap (`sharesMessages`).
     const allowed = (k) => k !== session && k.replace(/-[0-9a-f]{10}$/, '') === sid
-      && (preferredKey ? k === preferredKey : (isGemini ? (cont || this.sharesMessages(session, k, keepHead)) : this.sharesMessages(session, k, keepHead)));
+      && (preferredKey ? k === preferredKey : (isAdapted(body) ? (cont || this.sharesMessages(session, k, keepHead)) : this.sharesMessages(session, k, keepHead)));
     let best = null;
     const consider = (name, at) => {
       if (typeof name === 'string' && VALID_HUB_NAME.test(name) && (!best || at >= best.at)) best = { name, at };
@@ -2601,6 +2614,7 @@ export class Trigger {
   // outside the conversation's lock, the wait grows from `holdRetryMs` to HOLD_WAIT_MAX_MS and is cut short when the
   // first out-of-usage window ends. The only ways out are 'under' (send it), 'gone' (`gone()`: the caller left, its
   // retry waits again) and 'quit' (`quit()`: this process is stopping; the caller retries against the next one).
+  // Codex alone has a fourth, 'stuck': nothing is left to compact, so no later try can help; Codex's own compaction can.
   // `measure()` (optional): the real size of what would be sent, from the provider, or null when it cannot say; asked
   // only once a try has failed, so an estimate that reads high does not hold a request for good.
   // The caller leaves and returns every five minutes, so the count of tries and the time held belong to the conversation
@@ -2630,6 +2644,7 @@ export class Trigger {
         if (gone()) return 'gone';
         let size = over();
         if (size <= this.hardCap) return 'under';
+        if (this.uncuttable.has(body) && session.startsWith('responses-')) return 'stuck';
         const stated = measure ? await measure() : null;
         if (gone()) return 'gone';
         if (Number.isFinite(stated)) { size = stated; if (stated <= this.hardCap) { this.log(`[compact] ${session}: really ${stated} tokens, not over the hard cap; sent`); return 'under'; } }
@@ -2822,7 +2837,7 @@ export class Trigger {
     // that rule's cut compacts as usual.
     const ref = this.st(session).applied ? this.ruleById(session, this.st(session).applied, { hydrate: false }) : null;
     const byId = (id) => this.ruleById(session, id, { hydrate: false });
-    if (ref && !carriesStack(prev, ref, byId) && !session.startsWith('default-') && !/^gemini-/i.test(session)) {
+    if (ref && !carriesStack(prev, ref, byId) && !session.startsWith('default-') && !isAdaptedSession(session)) {
       // a longer rule of another conversation won the match, while one of this conversation's own carries the stack
       let unclear = false;
       const exact = matchRule(M, this.store.rules(session), { align: true, onAmbiguous: (a, b) => { unclear = true; this.store.noteAmbiguous(session, a, b); } });
@@ -2842,7 +2857,7 @@ export class Trigger {
     }
     const prevAttachments = prev === matched ? matchedAttachments : (Array.isArray(prev?.attachments) ? prev.attachments.slice() : []);
     const c = chooseCut(M, prev, this.fraction);
-    if (!c) { this.log(`[compact] ${session}: no valid cut yet (${M.length} messages); retrying on the next response`); return null; }
+    if (!c) { this.log(`[compact] ${session}: no valid cut yet (${M.length} messages); retrying on the next response`); this.uncuttable.add(body); return null; }
     // Once the stacked summaries are most of the conversation, what is left to compact is small and each round frees
     // little: the size is back over the trigger within minutes and the next round takes the recent work too (live,
     // 2026-10-13: five rounds, the last two freeing 12% and 6%). Below `minSpan` estimated tokens the background
@@ -2880,6 +2895,7 @@ export class Trigger {
         const fixed = total - (estTokensOf(M.slice(c.base)) + reducibleReads + reducibleSummary) * this.st(session).scale;
         if (fixed > this.hardCap) {
           this.log(`[compact] ${session}: skipping blocking compaction: irreducible carried prefix (~${Math.round(fixed)} est tokens) already exceeds hard cap ${this.hardCap} and only ~${c.spanTokens} est tokens left to compact (under ${this.minSpan})`);
+          this.uncuttable.add(body);
           return null;
         }
       }
@@ -3025,13 +3041,13 @@ export class Trigger {
     const skillRoots = process.platform === 'linux' ? (this.readRoots ?? (body?.[GEMINI_PROTOCOL] ? readRootsOf() : null)) : (this.readRoots ?? []);
     const readSkills = skillFilesRead(M.slice(c.base, c.cut), skillRoots);
     // Prefer the role-pinned predecessor when one exists (so Claude subagents sharing a session id cannot override
-    // the main thread). Without role pins, Gemini conversations (unique cascade_id per thread) inherit across native
-    // continuations, while non-Gemini conversations require direct message overlap (`sharesMessages`).
+    // the main thread). Without role pins, an adapter's conversations (a unique id per thread) inherit across native
+    // continuations, while Claude's require direct message overlap (`sharesMessages`).
     const canInherit = !prev && !session.startsWith('default-') && !isAnonymousGeminiSession(session);
     const inhFrom = canInherit ? this.store.inheritedPins(session, (key) => this.continues(session, key, c.keepHead))?.from : null;
     const skillPred = inhFrom
       ? (key) => key === inhFrom
-      : (body?.[GEMINI_PROTOCOL] ? (key) => this.continues(session, key, c.keepHead) : (key) => this.sharesMessages(session, key, c.keepHead));
+      : (isAdapted(body) ? (key) => this.continues(session, key, c.keepHead) : (key) => this.sharesMessages(session, key, c.keepHead));
     const inheritedSkills = canInherit ? (this.store.inheritedSkills?.(session, skillPred) || null) : null;
     if (readSkills.length) this.log(`[compact] ${session}: skills read as files: ${readSkills.map((k) => k.name).join(', ')}`);
     if (inheritedSkills?.skills.length) this.log(`[compact] ${session}: ${inheritedSkills.skills.length} skill(s) taken from the session's conversation ${inheritedSkills.from}`);

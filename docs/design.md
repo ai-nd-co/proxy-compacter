@@ -16,6 +16,7 @@ the measured rules the design rests on. For installing and using it, see the [RE
   background compaction. The latest client prefix must still match the candidate when the rule is saved.
   Re-compaction appends the new summary to the previous one (older summaries are never re-summarized).
 - `src/compactor.mjs` — builds the summary text for one span with GLM (see Compaction). The proxy places it.
+- `src/responses.mjs`, `src/codex-exec.mjs` — the adapter for Codex (OpenAI Responses): see [codex.md](codex.md).
 - `src/backends.mjs` — the summariser backends besides GLM: `claude-cli`, `codex-cli`, `agy-cli` (see Summariser backends).
 - `bin/proxy-compacter.mjs`, `src/cli.mjs`, `src/config.mjs`, `src/service.mjs` — the installer CLI (see Installing it
   as a service).
@@ -36,7 +37,7 @@ stalled endpoint fails the swap instead of hanging the client. A blocking reques
 `COMPACT_TOTAL_TIMEOUT_MS` deadline across the wait for the session lock and all compaction rounds.
 The blocking deadline uses the default when the setting is unset or non-positive.
 
-A main-thread request over `COMPACT_HARD_CAP` never goes upstream: Claude Code would compact the whole conversation
+A main-thread request over `COMPACT_HARD_CAP` never goes upstream (one exception, Codex: [codex.md](codex.md)): Claude Code would compact the whole conversation
 itself close to its window, which replaces everything by one short summary. It is held until a compaction has brought it
 under the cap (`holdUntilUnder`):
 - Each try has a deadline of its own. After a failed one the next starts after `COMPACT_HOLD_RETRY_MS` (default 15000),
@@ -51,7 +52,7 @@ under the cap (`holdUntilUnder`):
   not grow: at three times its estimate)
   the provider counts it first (`/v1/messages/count_tokens`, the caller's own credentials, 30 s at most). Without an
   answer that upper bound counts, and it is asked again after every failed try. A count belongs to exactly the request
-  it was made for. Gemini requests are not counted: their calibrated estimate decides.
+  it was made for. Gemini and Codex requests are not counted: their calibrated estimate decides.
 - A 400 or 413 that says the prompt is too long is not handed on: exactly that request is never sent again, it is held,
   compacted and sent smaller. A refusal by a model whose own window is smaller than the cap is handed on. If a
   substitution fails on a request that could be over the cap, the connection is cut and the caller retries.

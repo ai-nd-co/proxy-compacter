@@ -69,12 +69,17 @@ const stripCC = (b, media = false) => {
   if (rest.type === 'tool_result' && Array.isArray(rest.content)) rest.content = rest.content.map((x) => stripCC(x, media));
   return rest;
 };
-export const canon = (msg) => JSON.stringify(Array.isArray(msg.content) ? { ...msg, content: msg.content.map((b) => stripCC(b)) } : msg);
-export const mediaCanon = (msg) => JSON.stringify(Array.isArray(msg.content) ? { ...msg, content: msg.content.map((b) => stripCC(b, msg.role === 'user')) } : msg);
+// A message may bring its own match key (the Responses adapter gives one to each): it stands for the message in every form
+// below, images included, so such a message has no media entries.
+export const MATCH_KEY = Symbol('proxy-compacter.matchKey');
+// On a tool_use whose tool runs others (Codex's `exec`): the standard calls it stands for, [{ name, input }].
+export const STANDS_FOR = Symbol('proxy-compacter.standsFor');
+export const canon = (msg) => msg[MATCH_KEY] ?? JSON.stringify(Array.isArray(msg.content) ? { ...msg, content: msg.content.map((b) => stripCC(b)) } : msg);
+export const mediaCanon = (msg) => msg[MATCH_KEY] ?? JSON.stringify(Array.isArray(msg.content) ? { ...msg, content: msg.content.map((b) => stripCC(b, msg.role === 'user')) } : msg);
 // One entry per placeholder of mediaCanon, in order: 'm:' + digest of an image or document, 'x:' + digest of a marker.
 // Computed only for a rule whose media-tolerant hash already matched.
 function messageMedia(msg) {
-  if (msg.role !== 'user' || !Array.isArray(msg.content)) return [];
+  if (msg.role !== 'user' || msg[MATCH_KEY] || !Array.isArray(msg.content)) return [];
   const out = [];
   const visit = (b) => {
     if (!b || typeof b !== 'object' || Array.isArray(b)) return;
@@ -170,6 +175,7 @@ const isToolSearchResult = (b) => b?.type === 'tool_result' && Array.isArray(b.c
 const isToolLoaded = (content, j) => content[j]?.type === 'text' && content[j].text === TOOL_LOADED_TEXT && j > 0 && isToolSearchResult(content[j - 1]);
 const resumeCache = new WeakMap();
 export function resumeCanon(msg) {
+  if (msg?.[MATCH_KEY]) return msg[MATCH_KEY];
   if (msg && typeof msg === 'object' && resumeCache.has(msg)) return resumeCache.get(msg);
   let content = typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : msg.content;
   if (Array.isArray(content)) {
@@ -184,7 +190,7 @@ export function resumeCanon(msg) {
 }
 // mediaDigests with sorted keys: a resume may rebuild an image's source object in another key order.
 function resumeMessageMedia(msg) {
-  if (msg.role !== 'user') return [];
+  if (msg.role !== 'user' || msg[MATCH_KEY]) return [];
   // string content is one text block, as resumeCanon reads it (a marker sent as the whole string is a placeholder there)
   const content = typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : msg.content;
   if (!Array.isArray(content)) return [];
@@ -215,6 +221,7 @@ const isTrailingToolLoaded = (content, j) => isToolLoaded(content, j) || (isTool
   && content.slice(0, j).every((b) => b?.type === 'tool_result' || isToolLoadedText(b)) && content.slice(j + 1).every(isToolLoadedText));
 const resume2Cache = new WeakMap();
 export function resume2Canon(msg) {
+  if (msg?.[MATCH_KEY]) return msg[MATCH_KEY];
   if (msg && typeof msg === 'object' && resume2Cache.has(msg)) return resume2Cache.get(msg);
   let content = typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : msg.content;
   if (Array.isArray(content)) {

@@ -497,7 +497,7 @@ export function geminiSessionKey(parsed, canonical, credTag = '') {
 export const isAnonymousGeminiSession = (session) => typeof session === 'string' && /^gemini-(?:ccpa-[^-]+-anon_|direct-[^-]+-anon-)/.test(session);
 
 // Render re-read/pinned files as plain text fallback (used on direct Gemini API or when read_file is absent).
-function renderReadsAsText(reads) {
+export function renderReadsAsText(reads) {
   return [
     READS_NOTE,
     ...reads.map((r) => `\n=== File: ${r.input?.file_path || 'unknown'} ===\n${r.text}`),
