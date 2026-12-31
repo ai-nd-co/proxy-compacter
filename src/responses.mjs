@@ -5,23 +5,26 @@
 // - Tools and developer items before the first other item are the canonical `system`, never part of a span: they always
 //   come from the request in hand.
 // - A reasoning item is folded into the message of the item after it, so no cut parts the two.
-// - `body[RESPONSES_PROTOCOL]` = { raw, start, unknown }: the request; the raw index each canonical message starts at
-//   (one entry more, the end); item types without a mapping here, for the log.
+// - `body[RESPONSES_PROTOCOL]` = { raw, start, unknown, own }: the request; the raw index each canonical message starts at
+//   (one entry more, the end); item types without a mapping here, for the log; what Codex's own compactions left.
 // - `message[MATCH_KEY]`: what prefix matching compares, made of named raw fields and not of the readable text, so a
 //   later change of the mapping never costs a stored rule.
-import { READS_NOTE, renderChangedFiles, renderSkillsText, sha } from './substitute.mjs';
+import { MATCH_KEY, renderChangedFiles, renderSkillsText, sha } from './substitute.mjs';
+import { renderReadsAsText } from './gemini.mjs';
 
 export const RESPONSES_PROTOCOL = Symbol('proxy-compacter.responses');
-export const MATCH_KEY = Symbol('proxy-compacter.matchKey');
 
-// `/agent/<name>/…`: Codex's built-in provider cannot carry a header of ours, so its base URL names the agent.
-const PATH_RE = /^(?:\/agent\/([A-Za-z0-9._-]{1,80}))?\/(?:backend-api\/codex\/|v1\/)?responses(?:\?|$)/;
-export const isResponsesPath = (url) => PATH_RE.test(String(url || ''));
-export const responsesAgent = (url) => PATH_RE.exec(String(url || ''))?.[1] ?? null;
+export const isResponsesPath = (url) => /^\/(?:backend-api\/codex\/|v1\/)?responses(?:\?|$)/.test(String(url || ''));
+// `/agent/<name>/backend-api/codex/…`: Codex's built-in provider cannot carry a header of ours, so its base URL names the
+// agent. { agent, url } with the upstream's own path, for every path below it; null for any other.
+export function splitAgentPath(url) {
+  const m = /^\/agent\/([A-Za-z0-9._-]{1,80})(\/backend-api\/codex\/.*)$/.exec(String(url || ''));
+  return m && { agent: m[1], url: m[2] };
+}
 
 // Whose request this is, from Codex's own metadata. kind: 'main' (a turn; a sub-agent's too, in its own thread),
 // 'compaction' (Codex's own one) or 'side' (anything else, and a request that names no thread: passed on untouched).
-// parent: the thread this one's history was copied from or, for a sub-agent, the one that started it. `session_id` and
+// parent: the thread this one's history was copied from or, for a sub-agent, the one that started it (`sub`). `session_id` and
 // `prompt_cache_key` are shared by a whole tree of agents and identify none of them.
 const threadId = (v) => (typeof v === 'string' && /^[A-Za-z0-9-]{1,80}$/.test(v) ? v : null);
 export function responsesOrigin(headers, parsed) {
@@ -29,9 +32,9 @@ export function responsesOrigin(headers, parsed) {
   let meta = {};
   try { meta = JSON.parse(headers?.['x-codex-turn-metadata'] ?? cm['x-codex-turn-metadata']) ?? {}; } catch { /* no metadata: a side request */ }
   const thread = threadId(headers?.['thread-id'] ?? cm.thread_id ?? meta.thread_id);
-  const parent = threadId(meta.forked_from_thread_id ?? headers?.['x-codex-parent-thread-id'] ?? cm['x-codex-parent-thread-id'] ?? meta.parent_thread_id);
+  const starter = threadId(headers?.['x-codex-parent-thread-id'] ?? cm['x-codex-parent-thread-id'] ?? meta.parent_thread_id);
   const kind = !thread ? 'side' : meta.request_kind === 'turn' ? 'main' : meta.request_kind === 'compaction' ? 'compaction' : 'side';
-  return { thread, parent, kind };
+  return { thread, parent: threadId(meta.forked_from_thread_id) ?? starter, sub: starter !== null, kind };
 }
 
 // What stands in a user message without being a person's words, by its lead.
@@ -161,17 +164,18 @@ export function responsesToCanonical(parsed) {
   }
   start.push(items.length);
   const body = { model: parsed.model || '', system, tools: [], messages };
-  Object.defineProperty(body, RESPONSES_PROTOCOL, { value: { raw: parsed, start, unknown: [...unknown] } });
+  // Codex's own compaction leaves its summary in the head, before the first assistant item
+  const first = messages.findIndex((m) => m.role === 'assistant');
+  const own = items.slice(0, first < 0 ? undefined : start[first]).flatMap((x) => (isOwnCompaction(typeOf(x)) ? [x.encrypted_content ?? '']
+    : x?.role === 'user' ? partsOf(x.content).map((p) => p?.text).filter((t) => typeof t === 'string' && t.startsWith(OWN_SUMMARY)) : []));
+  Object.defineProperty(body, RESPONSES_PROTOCOL, { value: { raw: parsed, start, unknown: [...unknown], own } });
   return body;
 }
 
-// `responses-<thread>-<digest>`. Codex's own compaction leaves its summary in the head, before the first assistant item:
-// each one gives the thread a new key. The parent's id with the same body gives the key the parent's rules are under.
+// `responses-<thread>-<digest>`: each compaction of Codex's own gives the thread a new key. The parent's id with the same
+// body gives the key the parent's rules are under.
 export function responsesSessionKey(thread, body) {
-  const { raw, start } = body[RESPONSES_PROTOCOL], first = body.messages.findIndex((m) => m.role === 'assistant');
-  const own = raw.input.slice(0, first < 0 ? undefined : start[first]).flatMap((x) => (isOwnCompaction(typeOf(x)) ? [x.encrypted_content ?? '']
-    : x?.role === 'user' ? partsOf(x.content).map((p) => p?.text).filter((t) => typeof t === 'string' && t.startsWith(OWN_SUMMARY)) : []));
-  return `responses-${thread}-${sha(JSON.stringify(own)).slice(0, 10)}`;
+  return `responses-${thread}-${sha(JSON.stringify(body[RESPONSES_PROTOCOL].own)).slice(0, 10)}`;
 }
 
 // What a part of a user or developer message stands for: a later part standing for the same makes it superfluous.
@@ -197,7 +201,8 @@ function carriedItems(items) {
   const seen = new Set(), out = [];
   for (let i = items.length - 1; i >= 0; i--) {
     const x = items[i], type = typeOf(x);
-    if (type === 'reasoning' || isCall(type) || isOutput(type) || type === 'web_search_call' || type === 'image_generation_call') continue;
+    const search = type.startsWith('tool_search_');   // makes a tool known, as `additional_tools` does: call and output
+    if (type === 'reasoning' || (isCall(type) && !search) || (isOutput(type) && !search) || type === 'web_search_call' || type === 'image_generation_call') continue;
     let item = x, kinds, note = false;
     if (type === 'message') {
       if (x.role === 'assistant') continue;
@@ -209,7 +214,7 @@ function carriedItems(items) {
       // the note Codex puts before a tools update is the same each time and stays with its update
       note = typeOf(items[i + 1]) === 'additional_tools' && out.at(-1) === items[i + 1];
     } else if (type === 'agent_message' && !isEncrypted(x)) continue;
-    else kinds = [type === 'configuration_update' ? type : isOwnCompaction(type) ? `${type} ${i}` : matchKey(x)];
+    else kinds = [type === 'configuration_update' ? type : isOwnCompaction(type) || search ? `${type} ${i}` : matchKey(x)];
     if (!note && kinds.every((k) => seen.has(k))) continue;
     kinds.forEach((k) => seen.add(k));
     out.push(item);
@@ -240,7 +245,7 @@ export function applyResponsesRule(body, rule) {
   const content = [say(rule.summary)];
   if (rule.changedFiles?.length) content.push(say(renderChangedFiles(rule.changedFiles)));
   if (rule.skills?.length) content.push(say(renderSkillsText(rule.skills)));
-  if (rule.reads?.length) content.push(say([READS_NOTE, ...rule.reads.map((r) => `\n=== File: ${r.input?.file_path || 'unknown'} ===\n${r.text}`)].join('\n')));
+  if (rule.reads?.length) content.push(say(renderReadsAsText(rule.reads)));
   (rule.attachments || []).forEach((a, i) => content.push(say(`attachment ${i + 1} (${a.type}, from the user's message):`), attachmentPart(a)));
   // without an id: the provider takes a made-up one, and then finds nothing in its cache
   const input = [...raw.input.slice(0, start[keepHead]), ...carriedItems(raw.input.slice(start[keepHead], start[prefixLen])),
@@ -260,11 +265,13 @@ export function responsesUsageToStandard(event) {
   return { input_tokens: Math.max(0, u.input_tokens - read - created), cache_read_input_tokens: read, cache_creation_input_tokens: created, output_tokens: n(u.output_tokens) };
 }
 
-// An error answer (its body as text) or a stream event (parsed) as { type, tooLong }; null for an event that is none.
+// An error answer (its body as text) or a stream event (parsed) as { type, tooLong, unpaired }; null for an event that is
+// none. unpaired: a call without its output, or the reverse (unpairedCalls).
 export function responsesError(answer) {
   let o = answer;
   if (typeof answer === 'string') { try { o = JSON.parse(answer); } catch { o = { message: answer }; } } else if (o?.type !== 'error' && o?.type !== 'response.failed') return null;
   const e = o?.response?.error ?? o?.error ?? o ?? {};
   const type = [e.code, e.type].find((t) => typeof t === 'string' && t !== 'error' && /^[A-Za-z0-9_]{1,64}$/.test(t)) ?? 'unknown';
-  return { type, tooLong: type === 'context_length_exceeded' || /exceeds the context window|maximum context length/i.test(String(e.message ?? '')) };
+  const message = String(e.message ?? '');
+  return { type, tooLong: type === 'context_length_exceeded' || /exceeds the context window|maximum context length/i.test(message), unpaired: /^No tool (?:call|output) found for /.test(message) };
 }

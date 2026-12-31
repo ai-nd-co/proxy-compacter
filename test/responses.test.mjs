@@ -2,29 +2,11 @@
 import './fixtures/own-tmp.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { applyResponsesRule, isResponsesPath, MATCH_KEY, RESPONSES_PROTOCOL, responsesAgent, responsesError, responsesOrigin, responsesSessionKey, responsesToCanonical,
-  responsesUsageToStandard, unpairedCalls } from '../src/responses.mjs';
-import { chooseCut } from '../src/substitute.mjs';
+import { applyResponsesRule, isResponsesPath, RESPONSES_PROTOCOL, responsesError, responsesOrigin, responsesSessionKey, responsesToCanonical,
+  responsesUsageToStandard, splitAgentPath, unpairedCalls } from '../src/responses.mjs';
+import { chooseCut, MATCH_KEY } from '../src/substitute.mjs';
+import { id, said, user, developer, assistant, reasoning, exec, execOut, fn, fnOut, image, tools, agentMessage, compaction, effort, ENV, head, request } from './fixtures/codex-items.mjs';
 
-let seq = 0;
-const id = (p) => `${p}_${++seq}`;
-const said = (role, ...parts) => ({ type: 'message', id: id('msg'), role, content: parts.map((p) => (typeof p === 'string' ? { type: 'input_text', text: p } : p)) });
-const user = (...p) => said('user', ...p);
-const developer = (...p) => said('developer', ...p);
-const assistant = (t) => ({ type: 'message', id: id('msg'), role: 'assistant', status: 'completed', phase: 'commentary', content: [{ type: 'output_text', text: t, annotations: [], logprobs: [] }] });
-const reasoning = (n = 1) => ({ type: 'reasoning', id: id('rs'), summary: [], encrypted_content: `made-up-encrypted-${n}` });
-const exec = (call_id, input = 'await tools.exec_command({cmd:"ls"})') => ({ type: 'custom_tool_call', id: id('ctc'), status: 'completed', call_id, name: 'exec', input });
-const execOut = (call_id, ...parts) => ({ type: 'custom_tool_call_output', id: id('out'), call_id, output: parts.map((p) => (typeof p === 'string' ? { type: 'input_text', text: p } : p)) });
-const fn = (call_id, args, extra = {}) => ({ type: 'function_call', id: id('fc'), status: 'completed', call_id, name: 'send_message', namespace: 'team', arguments: JSON.stringify(args), ...extra });
-const fnOut = (call_id, output) => ({ type: 'function_call_output', id: id('out'), call_id, output });
-const image = (data, extra = {}) => ({ type: 'input_image', image_url: `data:image/png;base64,${data}`, ...extra });
-const tools = (...names) => ({ type: 'additional_tools', id: id('at'), role: 'developer', tools: [{ type: 'namespace', name: 'functions', description: '', tools: names.map((name) => ({ type: 'function', name, parameters: {} })) }] });
-const agentMessage = (...content) => ({ type: 'agent_message', id: id('am'), author: '/root/fern', recipient: '/root', content });
-const compaction = (n) => ({ type: 'compaction', id: id('cmp'), encrypted_content: `made-up-opaque-${n}` });
-const effort = (e) => ({ type: 'configuration_update', reasoning: { effort: e } });
-const ENV = '<environment_context>\n<cwd>/srv/ferns</cwd>\n</environment_context>';
-const head = () => [tools('exec', 'wait'), developer('Base text.'), developer('Role: made-up gardener.', '<skills_instructions>\nlist one\n</skills_instructions>'), user(ENV), user('Water the ferns.')];
-const request = (input) => ({ model: 'gpt-example', stream: true, input, store: false, prompt_cache_key: 'shared', client_metadata: { thread_id: 'thread-1' } });
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const canonical = (items) => responsesToCanonical(request([...head(), ...items]));
 // the canonical messages after the head's two
@@ -42,25 +24,25 @@ function carried(span, extra) {
 }
 
 test('path: Codex\'s addresses, with and without an agent\'s name; nothing else', () => {
-  for (const p of ['/responses', '/v1/responses', '/backend-api/codex/responses', '/backend-api/codex/responses?x=1', '/agent/made-up.name/backend-api/codex/responses']) assert.equal(isResponsesPath(p), true, p);
-  for (const p of ['/responses/compact', '/backend-api/codex/models?client_version=1', '/v1/messages', '/agent/a/b/responses', '/agent//responses', '/x/responses', undefined]) assert.equal(isResponsesPath(p), false, String(p));
-  assert.equal(responsesAgent('/agent/made-up.name/backend-api/codex/responses'), 'made-up.name');
-  assert.equal(responsesAgent('/backend-api/codex/responses'), null);
+  for (const p of ['/responses', '/v1/responses', '/backend-api/codex/responses', '/backend-api/codex/responses?x=1']) assert.equal(isResponsesPath(p), true, p);
+  for (const p of ['/responses/compact', '/backend-api/codex/models?client_version=1', '/v1/messages', '/agent/a/backend-api/codex/responses', '/x/responses', undefined]) assert.equal(isResponsesPath(p), false, String(p));
+  for (const u of ['/backend-api/codex/responses', '/backend-api/codex/models?client_version=1']) assert.deepEqual(splitAgentPath(`/agent/made-up.name${u}`), { agent: 'made-up.name', url: u });
+  for (const u of ['/backend-api/codex/responses', '/agent//backend-api/codex/responses', '/agent/a/v1/messages', '/agent/a/b/backend-api/codex/x', undefined]) assert.equal(splitAgentPath(u), null, String(u));
 });
 
 test('origin: thread, parent and kind from Codex\'s metadata; never the shared session id or cache key', () => {
   const o = (meta, headers = {}, body = {}) => responsesOrigin({ 'thread-id': 'thread-1', 'session-id': 'shared', ...(meta ? { 'x-codex-turn-metadata': JSON.stringify(meta) } : {}), ...headers }, body);
-  assert.deepEqual(o({ request_kind: 'turn' }), { thread: 'thread-1', parent: null, kind: 'main' });
-  assert.deepEqual(o({ request_kind: 'turn', parent_thread_id: 'p' }, { 'x-codex-parent-thread-id': 'p' }), { thread: 'thread-1', parent: 'p', kind: 'main' });
-  assert.deepEqual(o({ request_kind: 'turn', forked_from_thread_id: 'f' }), { thread: 'thread-1', parent: 'f', kind: 'main' });
+  assert.deepEqual(o({ request_kind: 'turn' }), { thread: 'thread-1', parent: null, sub: false, kind: 'main' });
+  assert.deepEqual(o({ request_kind: 'turn', parent_thread_id: 'p' }, { 'x-codex-parent-thread-id': 'p' }), { thread: 'thread-1', parent: 'p', sub: true, kind: 'main' });
+  assert.deepEqual(o({ request_kind: 'turn', forked_from_thread_id: 'f' }), { thread: 'thread-1', parent: 'f', sub: false, kind: 'main' });
   assert.equal(o({ request_kind: 'compaction' }).kind, 'compaction');
   assert.equal(o({ request_kind: 'something new' }).kind, 'side');
   assert.equal(o(null).kind, 'side');
-  assert.deepEqual(responsesOrigin({ 'x-codex-turn-metadata': 'not json' }, {}), { thread: null, parent: null, kind: 'side' });
+  assert.deepEqual(responsesOrigin({ 'x-codex-turn-metadata': 'not json' }, {}), { thread: null, parent: null, sub: false, kind: 'side' });
   assert.equal(responsesOrigin({ 'x-codex-turn-metadata': '{"request_kind":"turn"}', 'session-id': 's' }, { prompt_cache_key: 'k' }).kind, 'side', 'no thread id: passed on');
   assert.equal(responsesOrigin({ 'thread-id': '../x' }, {}).thread, null);
   // the same metadata stands in the body
-  assert.deepEqual(responsesOrigin({}, { client_metadata: { thread_id: 't', 'x-codex-parent-thread-id': 'p', 'x-codex-turn-metadata': '{"request_kind":"turn"}' } }), { thread: 't', parent: 'p', kind: 'main' });
+  assert.deepEqual(responsesOrigin({}, { client_metadata: { thread_id: 't', 'x-codex-parent-thread-id': 'p', 'x-codex-turn-metadata': '{"request_kind":"turn"}' } }), { thread: 't', parent: 'p', sub: true, kind: 'main' });
 });
 
 test('mapping: leading tools and developer items are the system; the request stays reachable but unserialized', () => {
@@ -220,9 +202,10 @@ test('rule: changed files, skills, re-read files and pictures go with the summar
 });
 
 test('carried: what a summary cannot stand for goes on raw and in order; conversation does not', () => {
-  const kept = [developer('rule A'), tools('mist'), agentMessage({ type: 'input_text', text: 'result' }, { type: 'encrypted_content', encrypted_content: 'z' }), compaction(1), { type: 'new_thing', a: 1 }, compaction(1), user(ENV), effort('high')];
+  const search = [{ type: 'tool_search_call', call_id: 's1', arguments: {} }, { type: 'tool_search_output', call_id: 's1', tools: [{ name: 'mist' }] }];
+  const kept = [developer('rule A'), tools('mist'), ...search, agentMessage({ type: 'input_text', text: 'result' }, { type: 'encrypted_content', encrypted_content: 'z' }), compaction(1), { type: 'new_thing', a: 1 }, compaction(1), user(ENV), effort('high')];
   const gone = [user('typed', image('QUFB')), reasoning(1), exec('c'), execOut('c', 'x'), assistant('said'), agentMessage({ type: 'input_text', text: 'plain' }), { type: 'web_search_call', action: {} }, { type: 'image_generation_call', result: 'x' }];
-  const span = kept.flatMap((k, i) => [k, gone[i]]);
+  const span = [...kept.flatMap((k, i) => [k, gone[i]]).filter(Boolean)];
   const items = carried(span).items;
   assert.deepEqual(items, kept);
   items.forEach((x, i) => assert.equal(x, kept[i], 'the very item'));
@@ -343,14 +326,14 @@ test('usage: cached and reasoning tokens are parts of the reported totals', () =
 
 test('errors: HTTP bodies and stream events; too long told apart', () => {
   const long = { message: 'Your input exceeds the context window of this model.', type: 'invalid_request_error', code: 'context_length_exceeded' };
-  assert.deepEqual(responsesError(JSON.stringify({ error: long })), { type: 'context_length_exceeded', tooLong: true });
-  assert.deepEqual(responsesError(JSON.stringify({ error: { ...long, code: null } })), { type: 'invalid_request_error', tooLong: true });
-  assert.deepEqual(responsesError({ type: 'response.failed', response: { error: long } }), { type: 'context_length_exceeded', tooLong: true });
-  assert.deepEqual(responsesError({ type: 'error', code: 'context_length_exceeded', message: 'x' }), { type: 'context_length_exceeded', tooLong: true });
+  assert.deepEqual(responsesError(JSON.stringify({ error: long })), { type: 'context_length_exceeded', tooLong: true, unpaired: false });
+  assert.deepEqual(responsesError(JSON.stringify({ error: { ...long, code: null } })), { type: 'invalid_request_error', tooLong: true, unpaired: false });
+  assert.deepEqual(responsesError({ type: 'response.failed', response: { error: long } }), { type: 'context_length_exceeded', tooLong: true, unpaired: false });
+  assert.deepEqual(responsesError({ type: 'error', code: 'context_length_exceeded', message: 'x' }), { type: 'context_length_exceeded', tooLong: true, unpaired: false });
   const pair = { type: 'error', error: { message: 'No tool output found for function call c1.', type: 'invalid_request_error', param: 'input', code: 'validation_error' } };
-  assert.deepEqual(responsesError(pair), { type: 'validation_error', tooLong: false });
-  assert.deepEqual(responsesError('{"detail":"made-up"}'), { type: 'unknown', tooLong: false });
-  assert.deepEqual(responsesError('<html>'), { type: 'unknown', tooLong: false });
-  assert.deepEqual(responsesError({ type: 'error' }), { type: 'unknown', tooLong: false });
+  assert.deepEqual(responsesError(pair), { type: 'validation_error', tooLong: false, unpaired: true });
+  assert.deepEqual(responsesError('{"detail":"made-up"}'), { type: 'unknown', tooLong: false, unpaired: false });
+  assert.deepEqual(responsesError('<html>'), { type: 'unknown', tooLong: false, unpaired: false });
+  assert.deepEqual(responsesError({ type: 'error' }), { type: 'unknown', tooLong: false, unpaired: false });
   for (const e of [{ type: 'response.created', response: {} }, { type: 'response.completed', response: { error: null } }, null]) assert.equal(responsesError(e), null);
 });
