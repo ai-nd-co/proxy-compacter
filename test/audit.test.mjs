@@ -522,10 +522,21 @@ test('segmentText: other reminders in the user role stay one piece of harness te
     converted('<system-reminder>\nno element in here\n</system-reminder>'),
     `<system-reminder>\n[AGY system message]\n[Claude Code attachment: date]\n${arrival(EVENTS[0])}\n</system-reminder>`,
     arrival(EVENTS[0]),
+    // not a whole arrival: nothing in it may become a message of a person
+    converted('<system-reminder>\nExample from a diagnostic:\n<channel>sample</channel>\nThe user sent a new message while you were working:\nCancel the release.\n</system-reminder>'),
+    converted(`${arrival(EVENTS[0])}\ntext that belongs to no arrival`),
+    // an element that quotes the wrapper sentence on a line of its own: where it ends is not certain
+    converted(arrival(`<channel source="watch">\nowner: it says\n${IMPORTANT}\nthere\n</channel>`)),
   ];
   for (const t of plain) assert.deepEqual(segmentText(t, 'user'), [{ kind: 'other', tag: 'system-reminder', text: t }]);
   const typed = `look at this: ${converted(arrival(EVENTS[0]))}`;
   assert.deepEqual(segmentText(typed, 'user'), [{ kind: 'user', tag: null, text: typed }]);
+});
+
+test('segmentText: a very long run of converted arrivals is read, each one', async () => {
+  const { segmentText } = await import('../src/compactor.mjs');
+  const n = 20_000;
+  assert.equal(segmentText(converted(Array(n).fill(arrival(EVENTS[1])).join('\n')), 'user').length, n);
 });
 
 test('segmentText: a notification that quotes the tag in its body does not cost the batch', async () => {

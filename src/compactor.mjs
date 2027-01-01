@@ -208,7 +208,7 @@ export function segmentText(text, role = 'user') {
     const env = envelopeAt(text, q);
     if (!env) break;
     const arrivals = env.tag === 'system-reminder' ? convertedArrivals(text.slice(q, env.end)) : null;
-    if (arrivals) segs.push(...arrivals);
+    if (arrivals) for (const s of arrivals) segs.push(s);
     else segs.push({ kind: tagKind(env.tag), tag: env.tag, text: text.slice(q, env.end) });
     p = env.end;
   }
@@ -226,16 +226,33 @@ export function segmentText(text, role = 'user') {
 
 // A conversation that was moved to Antigravity and back has its mid-turn arrivals in the USER role: the converter puts
 // the whole system message into a second reminder, under its own two label lines. Read as one leading envelope it was
-// material, and the owner's messages in it were left to the notes (live, 2027-01-01: 4 of 29). Only this exact lead,
-// and only when a channel element is inside; null otherwise, and the envelope stays what it was.
-const CONVERTED_LEAD = /^<system-reminder>\s*\[AGY system message\]\s*\[Claude Code attachment: queued_command\]\s*(?=<system-reminder>)/;
+// material, and the owner's messages in it were left to the notes (live, 2027-01-01: 4 of 29). Strict on purpose: only
+// this exact lead, and only when everything inside is whole arrivals, each with its lead line and its wrapper sentence.
+// Null otherwise, and the envelope stays what it was.
+const CONVERTED_LEAD = '<system-reminder>\n[AGY system message]\n[Claude Code attachment: queued_command]\n<system-reminder>';
+const onlyReminderTags = (t) => !t.replace(/<\/?system-reminder>/g, '').trim();
 function convertedArrivals(envelope) {
-  const m = CONVERTED_LEAD.exec(envelope);
-  if (!m) return null;
-  const segs = systemSegments(envelope.slice(m[0].length, -'</system-reminder>'.length));
-  if (!segs.some((s) => s.kind === 'notification')) return null;
-  // the inner reminder's own tags are not material
-  return segs.filter((s) => s.kind !== 'other' || s.text.replace(/<\/?system-reminder>/g, '').trim());
+  if (!envelope.startsWith(CONVERTED_LEAD)) return null;
+  const text = envelope.slice(CONVERTED_LEAD.length);
+  const segs = [];
+  let p = 0;
+  for (const [ws, we] of wrapperLineSpans(text)) {
+    const one = singleArrival(text, p, ws);
+    if (!one) return null;
+    segs.push({ kind: 'notification', tag: 'channel', text: text.slice(one.start, one.end), midTurn: true });
+    p = we;
+  }
+  return segs.length && onlyReminderTags(text.slice(p)) ? segs : null;
+}
+// The same arrivals in an archived user turn, outside tool results: cut as the classifier cuts them.
+function archivedConverted(body, spans) {
+  const out = [];
+  for (let at = body.indexOf(CONVERTED_LEAD); at !== -1;) {
+    const env = inSpans(spans, at) ? null : scanEnvelope(body, at);
+    for (const s of (env?.end != null && convertedArrivals(body.slice(at, env.end))) || []) out.push(s.text);
+    at = body.indexOf(CONVERTED_LEAD, env ? Math.max(env.end ?? env.scannedTo, at + 1) : at + 1);
+  }
+  return out;
 }
 
 // One arrival exactly as Claude Code 2.1.290 writes it, between the previous wrapper sentence (or the start) at `from`
@@ -5136,6 +5153,7 @@ export function recoverPointers(archiveText, items, hash = null) {
       const spans = toolResultSpans(t.body);
       for (const x of archivedEvents(t.body, spans, work)) pool.add(x);
       if (t.role === 'system') { for (const sg of segmentText(t.body, 'system')) if (sg.kind === 'notification') pool.add(sg.text); }
+      else for (const x of archivedConverted(t.body, spans)) pool.add(x);
       if (t.role === 'user' && heads.size && (!exact || [...heads].some((w) => t.body.includes(w)))) for (const x of archivedTyped(t.body, wanted, work, spans)) pool.add(x);
     }
   } catch (e) {
