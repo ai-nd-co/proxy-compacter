@@ -244,16 +244,6 @@ function convertedArrivals(envelope) {
   }
   return segs.length && onlyReminderTags(text.slice(p)) ? segs : null;
 }
-// The same arrivals in an archived user turn, outside tool results: cut as the classifier cuts them.
-function archivedConverted(body, spans) {
-  const out = [];
-  for (let at = body.indexOf(CONVERTED_LEAD); at !== -1;) {
-    const env = inSpans(spans, at) ? null : scanEnvelope(body, at);
-    for (const s of (env?.end != null && convertedArrivals(body.slice(at, env.end))) || []) out.push(s.text);
-    at = body.indexOf(CONVERTED_LEAD, env ? Math.max(env.end ?? env.scannedTo, at + 1) : at + 1);
-  }
-  return out;
-}
 
 // One arrival exactly as Claude Code 2.1.290 writes it, between the previous wrapper sentence (or the start) at `from`
 // and its own wrapper sentence at `to`:
@@ -5037,6 +5027,9 @@ function archivedEvents(body, spans, work) {
   const out = new Set();
   // one forward pass: the start of the current line and the current tool-result span move forward only (r3 #3)
   let line = 0, nl = body.indexOf('\n'), sp = 0, prev = 0;
+  // In a turn with converted arrivals an element ends where its wrapper sentence follows. One that ends anywhere else may
+  // be cut at a closing tag its text quotes: never a recovered message.
+  const converted = body.includes(CONVERTED_LEAD);
   for (let p = body.indexOf('<channel'); p >= 0; p = body.indexOf('<channel', p + 1)) {
     work.chars += p - prev; prev = p;
     while (nl >= 0 && nl < p) { line = nl + 1; nl = body.indexOf('\n', line); }
@@ -5047,7 +5040,10 @@ function archivedEvents(body, spans, work) {
     // a failed scan is charged too: many unclosed tags must not cost a scan to the end each (r2 #3)
     work.chars += (r.end ?? r.scannedTo ?? body.length) - p;
     if (work.chars > RECOVER_CHARS) throw Object.assign(new Error('archive search over its bound'), { tooLarge: true });
-    if (r.end != null) out.add(body.slice(p, r.end));
+    if (r.end == null) continue;
+    const text = body.slice(p, r.end);
+    out.add(text);
+    if (converted && !body.startsWith('\n\nIMPORTANT: This is NOT from your user', r.end)) work.capped.add(text);
   }
   return out;
 }
@@ -5153,7 +5149,6 @@ export function recoverPointers(archiveText, items, hash = null) {
       const spans = toolResultSpans(t.body);
       for (const x of archivedEvents(t.body, spans, work)) pool.add(x);
       if (t.role === 'system') { for (const sg of segmentText(t.body, 'system')) if (sg.kind === 'notification') pool.add(sg.text); }
-      else for (const x of archivedConverted(t.body, spans)) pool.add(x);
       if (t.role === 'user' && heads.size && (!exact || [...heads].some((w) => t.body.includes(w)))) for (const x of archivedTyped(t.body, wanted, work, spans)) pool.add(x);
     }
   } catch (e) {
