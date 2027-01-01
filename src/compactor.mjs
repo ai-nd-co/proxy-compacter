@@ -4854,9 +4854,6 @@ function archivedEvents(body, spans, work) {
   const out = new Set();
   // one forward pass: the start of the current line and the current tool-result span move forward only (r3 #3)
   let line = 0, nl = body.indexOf('\n'), sp = 0, prev = 0;
-  // In a turn with converted arrivals an element ends where its wrapper sentence follows. One that ends anywhere else may
-  // be cut at a closing tag its text quotes: never a recovered message.
-  const converted = body.includes(CONVERTED_LEAD);
   for (let p = body.indexOf('<channel'); p >= 0; p = body.indexOf('<channel', p + 1)) {
     work.chars += p - prev; prev = p;
     while (nl >= 0 && nl < p) { line = nl + 1; nl = body.indexOf('\n', line); }
@@ -4867,10 +4864,7 @@ function archivedEvents(body, spans, work) {
     // a failed scan is charged too: many unclosed tags must not cost a scan to the end each (r2 #3)
     work.chars += (r.end ?? r.scannedTo ?? body.length) - p;
     if (work.chars > RECOVER_CHARS) throw Object.assign(new Error('archive search over its bound'), { tooLarge: true });
-    if (r.end == null) continue;
-    const text = body.slice(p, r.end);
-    out.add(text);
-    if (converted && !body.startsWith('\n\nIMPORTANT: This is NOT from your user', r.end)) work.capped.add(text);
+    if (r.end != null) out.add(body.slice(p, r.end));
   }
   return out;
 }
