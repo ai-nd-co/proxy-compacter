@@ -207,7 +207,9 @@ export function segmentText(text, role = 'user') {
     const q = skipSpace(text, p);
     const env = envelopeAt(text, q);
     if (!env) break;
-    segs.push({ kind: tagKind(env.tag), tag: env.tag, text: text.slice(q, env.end) });
+    const arrivals = env.tag === 'system-reminder' ? convertedArrivals(text.slice(q, env.end)) : null;
+    if (arrivals) for (const s of arrivals) segs.push(s);
+    else segs.push({ kind: tagKind(env.tag), tag: env.tag, text: text.slice(q, env.end) });
     p = env.end;
   }
   const rest = text.slice(p);
@@ -220,6 +222,27 @@ export function segmentText(text, role = 'user') {
       : { kind: 'user', tag: null, text: rest });
   }
   return segs;
+}
+
+// A conversation that was moved to Antigravity and back has its mid-turn arrivals in the USER role: the converter puts
+// the whole system message into a second reminder, under its own two label lines. Read as one leading envelope it was
+// material, and the owner's messages in it were left to the notes (live, 2027-01-01: 4 of 29). Strict on purpose: only
+// this exact lead, and only when everything inside is whole arrivals, each with its lead line and its wrapper sentence.
+// Null otherwise, and the envelope stays what it was.
+const CONVERTED_LEAD = '<system-reminder>\n[AGY system message]\n[Claude Code attachment: queued_command]\n<system-reminder>';
+const onlyReminderTags = (t) => !t.replace(/<\/?system-reminder>/g, '').trim();
+function convertedArrivals(envelope) {
+  if (!envelope.startsWith(CONVERTED_LEAD)) return null;
+  const text = envelope.slice(CONVERTED_LEAD.length);
+  const segs = [];
+  let p = 0;
+  for (const [ws, we] of wrapperLineSpans(text)) {
+    const one = singleArrival(text, p, ws);
+    if (!one) return null;
+    segs.push({ kind: 'notification', tag: 'channel', text: text.slice(one.start, one.end), midTurn: true });
+    p = we;
+  }
+  return segs.length && onlyReminderTags(text.slice(p)) ? segs : null;
 }
 
 // One arrival exactly as Claude Code 2.1.290 writes it, between the previous wrapper sentence (or the start) at `from`
