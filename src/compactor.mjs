@@ -207,7 +207,9 @@ export function segmentText(text, role = 'user') {
     const q = skipSpace(text, p);
     const env = envelopeAt(text, q);
     if (!env) break;
-    segs.push({ kind: tagKind(env.tag), tag: env.tag, text: text.slice(q, env.end) });
+    const arrivals = env.tag === 'system-reminder' ? convertedArrivals(text.slice(q, env.end)) : null;
+    if (arrivals) segs.push(...arrivals);
+    else segs.push({ kind: tagKind(env.tag), tag: env.tag, text: text.slice(q, env.end) });
     p = env.end;
   }
   const rest = text.slice(p);
@@ -220,6 +222,20 @@ export function segmentText(text, role = 'user') {
       : { kind: 'user', tag: null, text: rest });
   }
   return segs;
+}
+
+// A conversation that was moved to Antigravity and back has its mid-turn arrivals in the USER role: the converter puts
+// the whole system message into a second reminder, under its own two label lines. Read as one leading envelope it was
+// material, and the owner's messages in it were left to the notes (live, 2027-01-01: 4 of 29). Only this exact lead,
+// and only when a channel element is inside; null otherwise, and the envelope stays what it was.
+const CONVERTED_LEAD = /^<system-reminder>\s*\[AGY system message\]\s*\[Claude Code attachment: queued_command\]\s*(?=<system-reminder>)/;
+function convertedArrivals(envelope) {
+  const m = CONVERTED_LEAD.exec(envelope);
+  if (!m) return null;
+  const segs = systemSegments(envelope.slice(m[0].length, -'</system-reminder>'.length));
+  if (!segs.some((s) => s.kind === 'notification')) return null;
+  // the inner reminder's own tags are not material
+  return segs.filter((s) => s.kind !== 'other' || s.text.replace(/<\/?system-reminder>/g, '').trim());
 }
 
 // One arrival exactly as Claude Code 2.1.290 writes it, between the previous wrapper sentence (or the start) at `from`
