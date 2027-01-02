@@ -409,7 +409,7 @@ async function install(ctx, flags) {
   cfg.cliPath = copyTo ? p.join(copyTo, 'bin', 'proxy-compacter.mjs') : ctx.cliPath;
   // macOS and Windows: file re-reads and pins off (no descriptor path check there; see rereadSettings in trigger.mjs)
   if (ctx.platform !== 'linux') {
-    const { COMPACT_PIN, ...rest } = old?.env && typeof old.env === 'object' ? old.env : {};
+    const { COMPACT_PIN, COMPACT_SKILL_DOCS, ...rest } = old?.env && typeof old.env === 'object' ? old.env : {};
     cfg.env = { ...rest, COMPACT_READS: '0' };
   }
   // a service of this name that was not installed from this config (a hand-written unit) is never touched
