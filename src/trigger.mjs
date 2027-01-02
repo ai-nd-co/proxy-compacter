@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { BackgroundFile, appendPrivate, readArchiveFile, writeFileAtomic } from './safefs.mjs';
+import { SKILL_DOCS_MAX, SKILL_DOC_PATHS, docNames, docPaths, docsShown } from './skill-docs.mjs';
 import { agedOutNote, agedOutOf, renderAgedSection, renderArchive, renderOpenItems, rendersOpenItems } from './archive.mjs';
 import { applyRule, canon, changedInPrefix, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isToolChange, latestMediaOf, matchesPrefixDigests, matchRule, mediaDigests, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, messageDigests, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking } from './substitute.mjs';
 
@@ -336,17 +337,22 @@ export function usedFiles(messages, { withWrites = false } = {}) {
 // workspace `docs/...`" against that workspace. Both unset = off.
 // Every file re-read or pinned must lie inside one of the `readRoots` (readRootsOf), by the name the conversation used
 // and by its real path: a request names the files, so without roots any file this user can read could be replayed.
+// COMPACT_SKILL_DOCS (characters, 0 or unset = off) needs neither of the two: it replays the files the skills refer to and
+// the agent has read, and with pins off the files they say to read first too.
 export function rereadSettings(env = process.env, platform = process.platform) {
   const reads = /^\d+$/.test(env.COMPACT_READS || '') ? Math.min(10, Number(env.COMPACT_READS)) : 0;
   const pin = env.COMPACT_PIN ? new RegExp(env.COMPACT_PIN) : null;
-  const pinExtras = (p) => (p ? { roleDir: path.isAbsolute(env.COMPACT_ROLE_DIR || '') ? path.resolve(env.COMPACT_ROLE_DIR) : null, roots: readFirstRoots(env.COMPACT_READ_FIRST_ROOTS) } : {});
-  if (platform === 'linux' || (!reads && !pin)) {
-    if (!reads && !pin) return { reads, pin, ...pinExtras(pin), warning: null };
+  const skillDocs = /^\d+$/.test(env.COMPACT_SKILL_DOCS || '') ? Math.min(PIN_TOTAL_CHARS, Number(env.COMPACT_SKILL_DOCS)) : 0;
+  const docs = skillDocs ? { skillDocs } : {};
+  const pinExtras = (p) => ({ ...(p ? { roleDir: path.isAbsolute(env.COMPACT_ROLE_DIR || '') ? path.resolve(env.COMPACT_ROLE_DIR) : null } : {}),
+    ...(p || skillDocs ? { roots: readFirstRoots(env.COMPACT_READ_FIRST_ROOTS) } : {}), ...docs });
+  if (platform === 'linux' || (!reads && !pin && !skillDocs)) {
+    if (!reads && !pin && !skillDocs) return { reads, pin, ...pinExtras(pin), warning: null };
     const readRoots = readRootsOf(env);
-    return { reads, pin, ...pinExtras(pin), readRoots, warning: readRoots.length ? null : 'note: COMPACT_READS/COMPACT_PIN are set but no read root is (COMPACT_READ_ROOTS, or COMPACT_ROLE_DIR / COMPACT_READ_FIRST_ROOTS): no file is re-read' };
+    return { reads, pin, ...pinExtras(pin), readRoots, warning: readRoots.length ? null : `note: ${skillDocs ? 'COMPACT_READS/COMPACT_PIN/COMPACT_SKILL_DOCS' : 'COMPACT_READS/COMPACT_PIN'} are set but no read root is (COMPACT_READ_ROOTS, or COMPACT_ROLE_DIR / COMPACT_READ_FIRST_ROOTS): no file is re-read` };
   }
   const ignored = env.COMPACT_ALLOW_UNSAFE_REREAD ? '; COMPACT_ALLOW_UNSAFE_REREAD is no longer honoured' : '';
-  return { reads: 0, pin: null, ...pinExtras(null), warning: `note: COMPACT_READS/COMPACT_PIN are off on ${platform} (no descriptor path check${ignored})` };
+  return { reads: 0, pin: null, warning: `note: COMPACT_READS/COMPACT_PIN${skillDocs ? '/COMPACT_SKILL_DOCS' : ''} are off on ${platform} (no descriptor path check${ignored})` };
 }
 // The directories re-read and pinned files must lie inside. COMPACT_READ_ROOTS: absolute directories separated by the
 // platform's path delimiter (`:`; `;` on Windows); relative entries are ignored. Unset: the workspace of COMPACT_ROLE_DIR
@@ -789,6 +795,67 @@ export function expandSkillReadFirst(skills, { pin = null, roots = {}, files = [
   }
   return { files: out, from, skills: exempt };
 }
+
+// (the `.claude/skills/` a skill's own files lie under is no credential folder; anything else in the path still counts)
+const secretDocPath = (p) => secretPath(String(p).replace(/\/\.claude\/skills\//g, '/skill-root/'));
+// The Markdown files the replayed `skills` refer to and the agent has read, newest use first, as { path, skill } (`path`:
+// the real one, or the named one when it is gone). Referred to: named anywhere in the skill's text (docNames, docPaths) or
+// lying below the skill's own directory. Read: shown in `span` (docsShown), or in `carried`, the paths an earlier rule
+// replayed or remembered, so that a file stays for as long as its skill does. A SKILL.md is a skill, not a file of one.
+export function skillDocsRead(skills, span, { carried = [], roots = {}, home = os.homedir() } = {}) {
+  const from = [];
+  for (const k of Array.isArray(skills) ? skills : []) {
+    if (!validSkill(k) || !path.isAbsolute(skillDir(k.text))) continue;
+    const written = path.normalize(skillDir(k.text));
+    const names = new Set(), dirs = [...new Set([written, realOf(written)].filter(Boolean))];
+    const list = docNames(k.text.slice(k.text.indexOf('\n') + 1));
+    for (const dir of dirs) for (const n of list) for (const p of docPaths(n, { dir, workspace: skillWorkspaceOf(dir), roots, home })) names.add(p);
+    from.push({ name: validSkillName(k.name) ? k.name : path.basename(written), names, dirs, workspaces: dirs.map(skillWorkspaceOf).filter(Boolean) });
+  }
+  if (!from.length) return [];
+  const bases = [...new Set([...from.flatMap((f) => f.workspaces), ...Object.values(roots)])];
+  const out = new Map();
+  for (const p of [...docsShown(span, { home, bases }), ...carried]) {
+    if (typeof p !== 'string' || !path.isAbsolute(p) || !/\.md$/i.test(p)) continue;
+    const real = realOf(p), all = real ? [path.normalize(p), real] : [path.normalize(p)];
+    const f = from.find((x) => all.some((q) => x.names.has(q) || x.dirs.some((d) => q.startsWith(d + path.sep))));
+    const key = real ?? all[0];
+    if (!f || out.has(key) || all.some((q) => path.basename(q) === 'SKILL.md')) continue;
+    out.set(key, { path: key, named: all[0], skill: f.name });
+  }
+  return [...out.values()];
+}
+// Those files as they are on disk now, whole or not at all, within `total` characters and `max` files. `sent`: what is
+// replayed already (a file with the same content is sent once). The guards are those of every re-read file, with one
+// difference: the `.claude/skills/` folder itself does not make a path credential-like, as for a SKILL.md. Returns
+// { reads, keep, same }: `keep` are the paths to remember, those left out for room included; `same` those sent already
+// under another path.
+export function captureSkillDocs(docs, { total, max = SKILL_DOCS_MAX, perFile = PIN_FILE_CHARS, sent = [], readRoots = null, log = () => {} }) {
+  const reads = [], keep = [], same = [];
+  const texts = new Set(sent.map((r) => r.text));
+  let used = 0;
+  for (const { path: p, named, skill } of docs) {
+    const out = (why) => log(`skill doc left out: ${skill} -> ${p} (${why})`);
+    if (!isFileAt(p)) { out('missing or not a regular file'); continue; }
+    if (!insideRoots(p, readRoots) || !insideRoots(named, readRoots)) { out('outside the read roots'); continue; }
+    if (realOf(p) !== p || !listablePath(p) || secretDocPath(p) || secretDocPath(named) || VOLATILE.test(p)) { out('credential-like path or not allowed'); continue; }
+    const lines = readTextFile(p, readRoots);
+    if (!lines) { out('unreadable or not text'); continue; }
+    if (SECRET_TEXT.test(lines.join('\n'))) { out('credential-like content'); continue; }
+    const text = lines.map((l, i) => `${String(i + 1).padStart(6)}\t${l}`).join('\n') || '(empty file)';
+    if (keep.length < SKILL_DOC_PATHS) keep.push(p);
+    if (texts.has(text)) { same.push(p); out('same content as a file already sent'); continue; }
+    if (text.length > perFile || used + text.length > total) { out(`${text.length} chars, over the ${Math.min(perFile, total)} cap with ${used} used`); continue; }
+    if (reads.length >= max) { out(`${text.length} chars, over the cap of ${max} files`); continue; }
+    texts.add(text);
+    used += text.length;
+    reads.push({ path: p, input: { file_path: p }, text });
+    log(`skill doc: ${skill} -> ${p} (${text.length} chars)`);
+  }
+  return { reads, keep, same };
+}
+// The files a stored rule brought back or remembered, for the next one.
+const ruleDocs = (r) => [...(Array.isArray(r?.skillDocs) ? r.skillDocs : []), ...(Array.isArray(r?.reads) ? r.reads : []).map((x) => x?.path)].filter((p) => typeof p === 'string');
 
 // The conversation's agent-hub name, from the agent-hub plugin's SessionStart text that Claude Code carries:
 // `SessionStart:<reason> hook success: [agent-hub] ...` with the name quoted in one of the plugin's sentences. Claude
@@ -1500,7 +1567,7 @@ export class RuleStore {
       for (const r of this.rules(e.name)) {
         const at = Date.parse(r.made?.at || '') || 0;
         const list = ruleSkills(r);
-        if (list.length && (!best || at > best.at)) best = { at, from: e.name, skills: list };
+        if (list.length && (!best || at > best.at)) best = { at, from: e.name, skills: list, docs: ruleDocs(r) };
       }
     }
     return best;
@@ -1637,10 +1704,10 @@ export class Trigger {
   // never earlier than the configured trigger).
   // `graft` (optional, parseGraftList): the one-time graft list (COMPACT_GRAFT); `validate`: the compactor's
   // validateBlocks, applied to an old rule's blocks and to the grafted stack.
-  constructor({ store, compact, recompact = null, pointers = null, digestLater = null, render = null, dedupe = null, trigger = 400_000, triggerFloor = trigger, fraction = 0.5, hardCap = 900_000, blockingMs = 1_500_000, summaryBudget = 150_000, retryMs = 600_000, holdRetryMs = 15_000, changedFiles = false, reads = 0, pin = null, roleDir = null, roots = {}, readRoots = null, minSpan = 0, archiveDir = null, graft = null, validate = null, idleSecs = 3600, idleMinTokens = 0, openerLeads = [], agentNote = '', log = console.error }) {
+  constructor({ store, compact, recompact = null, pointers = null, digestLater = null, render = null, dedupe = null, trigger = 400_000, triggerFloor = trigger, fraction = 0.5, hardCap = 900_000, blockingMs = 1_500_000, summaryBudget = 150_000, retryMs = 600_000, holdRetryMs = 15_000, changedFiles = false, reads = 0, pin = null, roleDir = null, roots = {}, readRoots = null, skillDocs = 0, minSpan = 0, archiveDir = null, graft = null, validate = null, idleSecs = 3600, idleMinTokens = 0, openerLeads = [], agentNote = '', log = console.error }) {
     this.openerLeads = Array.isArray(openerLeads) ? openerLeads : [];
     this.agentNote = agentNote;
-    Object.assign(this, { store, compact, recompact, pointers, digestLater, render, dedupe, trigger, triggerFloor, fraction, hardCap, blockingMs, summaryBudget, retryMs, holdRetryMs, changedFiles, reads, pin, roleDir, roots, readRoots, minSpan, archiveDir, validate, log });
+    Object.assign(this, { store, compact, recompact, pointers, digestLater, render, dedupe, trigger, triggerFloor, fraction, hardCap, blockingMs, summaryBudget, retryMs, holdRetryMs, changedFiles, reads, pin, roleDir, roots, readRoots, skillDocs, minSpan, archiveDir, validate, log });
     this.counted = new Map(); // fingerprint of a request as sent -> its real size as the provider stated it
     this.holds = new Map(); // session -> how long and how often its over-cap requests have waited
     // Idle-wake compaction: off unless `idleMinTokens` > 0 (then nothing below reads or writes the last-seen file).
@@ -2584,9 +2651,10 @@ export class Trigger {
     const plan = this.pin ? expandPinned(pinned, { pin: this.pin, roots: this.roots, exclude: collapse.dropped, log: logPin, readRoots: this.readRoots }) : { files: pinned, roles: pinned, skills: [] };
     // after the role files: the files the replayed skills say to read first (their own budget). A function of the
     // skills, so a graft deferred below can capture again for the skills that stay (`quiet`: no second set of lines).
-    let pinnedCount = 0;
+    let pinnedCount = 0, docReads = [], docPathsKept = [];
     const replayReads = (list, quiet = false) => {
-      const sk = this.pin ? expandSkillReadFirst(list, { pin: this.pin, roots: this.roots, files: plan.files, exclude: [...collapse.dropped, ...(plan.twins || [])], log: quiet ? () => {} : logPin, readRoots: this.readRoots,
+      const named = list;
+      const sk = this.pin || this.skillDocs > 0 ? expandSkillReadFirst(named, { pin: this.pin, roots: this.roots, files: plan.files, exclude: [...(collapse?.dropped || []), ...(plan.twins || [])], log: quiet ? () => {} : logPin, readRoots: this.readRoots,
         workspaces: plan.roles.map(workspaceOf).filter(Boolean) }) : null;
       const pinFiles = sk ? [...plan.files, ...sk.files] : plan.files;
       const pinSkipped = [];
@@ -2603,7 +2671,21 @@ export class Trigger {
       // a pinned file, or a copy collapsed into one, is replayed whole or not at all: never as an ordinary (possibly cut)
       // re-read
       pinnedCount = pinReads.length;
-      return [...pinReads, ...(this.reads > 0 ? captureReads(M.slice(c.base, c.cut), { max: this.reads, picks, exclude: [...pinFiles, ...(collapse?.dropped || []), ...(plan.twins || [])], readRoots: this.readRoots }) : [])];
+      // the other files the skills refer to and the agent has read, in a budget of their own, after everything pinned. Never
+      // more files than a rule may hold (validRule, also that of a version without them). A read-first file that found no
+      // room above may still find it here, and one that finds none here either may still be an ordinary (partial) re-read; another copy of a role file, and a pin collapsed away, never come back this way.
+      docReads = [];
+      let docCopies = [];
+      if (this.skillDocs > 0) {
+        const shut = new Set([...plan.files, ...pinReads.map((r) => r.path), ...(collapse?.dropped || []), ...(plan.twins || [])]);
+        const isTwin = (p) => this.pin && this.pin.test(p) && isRoleFile(p) && plan.files.some((q) => path.basename(q) === path.basename(p));
+        const docs = skillDocsRead(named, M.slice(c.base, c.cut), { roots: this.roots || {}, carried: [...ruleDocs(prev), ...(inheritedSkills?.docs || [])] }).filter((d) => !shut.has(d.path) && !isTwin(d.path));
+        const got = captureSkillDocs(docs, { total: this.skillDocs, max: Math.max(0, Math.min(SKILL_DOCS_MAX, 10 + PIN_MAX - pinReads.length - this.reads)), sent: pinReads, readRoots: this.readRoots, log: quiet ? () => {} : logPin });
+        docReads = got.reads;
+        docPathsKept = got.keep;
+        docCopies = got.same;
+      }
+      return [...pinReads, ...docReads, ...(this.reads > 0 ? captureReads(M.slice(c.base, c.cut), { max: this.reads, picks, exclude: [...pinFiles, ...docReads.map((r) => r.path), ...docCopies, ...(collapse?.dropped || []), ...(plan.twins || [])], readRoots: this.readRoots }) : [])];
     };
     const reads = replayReads(skills);
     // the whole state or no compaction: dropping one tool would bring back the very 400 this replay prevents
@@ -2626,6 +2708,8 @@ export class Trigger {
       toolAdds,
       ...(changed.length ? { changedFiles: changed } : {}),
       ...(reads.length ? { reads } : {}),
+      // (looked at by nothing but the next compaction, and ignored by a version that does not know it)
+      ...(docPathsKept.length ? { skillDocs: docPathsKept } : {}),
       ...(pinned.length ? { pinned } : {}),
       ...(skills.length ? { skills } : {}),
       made: { at, atTokens: total, messages: M.length, base: c.base, ...(prev ? { from: ruleId(prev) } : {}), spanTokensEst: c.spanTokens, boundary: c.boundary, ms: Date.now() - t0 },
@@ -2650,6 +2734,16 @@ export class Trigger {
       const alt = [...blocks.slice(0, last), { ...blocks[last], items: blocks[last].items.map((it, i) => (i === at ? ageOut.fallback : it)) }];
       return estTokensOf(projected(body, { ...rule, blocks: alt, summary: [headerNow(), legacy, this.render(alt)].filter(Boolean).join('\n\n') }));
     };
+    const dropDocs = () => {
+      if (!docReads.length) return;
+      const less = rule.reads.filter((r) => !docReads.includes(r));
+      if (less.length) rule.reads = less; else delete rule.reads;
+      this.log(`[compact] ${session}: skill docs left out this round: ${docReads.length} file(s) would grow the request`);
+      docReads = [];
+      now = estTokensOf(projected(body, rule));
+    };
+    // (before a graft is put off: that is the larger loss)
+    if (graft && (now > limit || withKept() > limit)) dropDocs();
     if (graft && (now > limit || withKept() > limit)) {
       this.log(`graft: ${graft.sid.slice(0, 8)}: not grafted this round: the stack with the grafted parts would grow the request (~${was} -> ~${Math.max(now, withKept())} est); still pending`);
       const graftSkillDirs = new Set((graft.skills || []).map((k) => skillDir(k.text)));
@@ -2667,6 +2761,7 @@ export class Trigger {
         if (kept.length) rule.skills = kept; else delete rule.skills;
         const again = replayReads(kept, true);
         if (again.length) rule.reads = again; else delete rule.reads;
+        if (docPathsKept.length) rule.skillDocs = docPathsKept; else delete rule.skillDocs;
       }
       now = estTokensOf(projected(body, rule));
     }
@@ -2683,6 +2778,8 @@ export class Trigger {
     // A pointer note longer than the items it moved can be what tips the size over: then nothing ages out this round,
     // rather than the whole compaction being refused (Codex r2 #5).
     if (now > limit && ageOut) keepAged('the list with the pointer note would grow the request');
+    // the files of the skills never stand in the way of a compaction: remembered, and tried again at the next one
+    if (now > limit) dropDocs();
     // Only real growth is refused. A span that is mostly carried attachments comes out about even, and refusing that
     // would retry the same span forever instead of moving on to the next one.
     // The open-items list counts like any other part of the replacement: publishing without it (or with the older list)
