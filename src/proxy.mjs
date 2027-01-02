@@ -160,6 +160,8 @@ const trigger = store && new Trigger({
   pin: reread.pin,
   // With pins on: the role-file directory for a conversation with no role file pinned (`<dir>/<hub name>.md`,
   // COMPACT_ROLE_DIR) and named workspaces for read-first paths (COMPACT_READ_FIRST_ROOTS). Unset = off.
+  // The Markdown files a replayed skill refers to and the agent has read: this many characters of them (0 = off).
+  skillDocs: reread.skillDocs || 0,
   roleDir: reread.roleDir,
   roots: reread.roots,
   // every re-read, pinned file, and disk skill read must lie inside these directories (never unrestricted)

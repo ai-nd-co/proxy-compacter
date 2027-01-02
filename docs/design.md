@@ -751,7 +751,8 @@ re-read either. A file with the same content as one already replayed is sent onc
 A path phrased "the Name workspace `docs/…`" resolves only against a root named in
 `COMPACT_READ_FIRST_ROOTS=name=/abs/dir,…` and is otherwise logged as not found. A read-first
 `<root>/.claude/skills/<name>/<file>.md` (root: the role file's workspace or a named root) is the one `.claude` path
-allowed, and only as a read-first file; everything else under `.claude`, and any home `~/.claude`, stays out. A carried pin whose file is gone is
+allowed, and only as a read-first file; everything else under `.claude`, and any home `~/.claude`, stays out
+(except the files of "Files a skill refers to", below). A carried pin whose file is gone is
 dropped. With `COMPACT_ROLE_DIR=/abs/dir` a conversation with no role file pinned gets `<dir>/<hub name>.md`, the
 name taken from the agent-hub plugin's SessionStart text; a conversation with no such text (a session started outside
 the workspace that has the hub hook) takes it from its first user message when that starts "You are the <name> track"
@@ -776,7 +777,8 @@ read-first files (the `.claude/skills` exception only under a pinned role file's
 because the skill's text names a directory), and these files
 share a 60k-character budget of their own. A file already pinned is not repeated. They are derived from the skill's
 text at each compaction (`skill read-first: <skill> -> <path> (<chars> chars)` in the log), so they last as long as
-the skill is replayed. All of these are off without `COMPACT_PIN`.
+the skill is replayed. All of these are off without `COMPACT_PIN`; the files a skill says to read first also work with
+`COMPACT_SKILL_DOCS` alone.
 A conversation with no role file pinned (a pinned `_shared-base.md` alone does not count as one) also takes the role
 files of the newest rule of another conversation of the same Claude session that pinned one, when it continues that
 conversation (Claude Code's continuation message, the first text after the `<system-reminder>` blocks it leads
@@ -790,6 +792,46 @@ summary, sentence included: the stored bytes are never edited, and sending the f
 whole history.) On Gemini, which has no such header, the hub name
 decides instead (a chat whose opening turn Gemini has just cut or replaced may go one compaction without the sentence). The sentence is stored with the summary, so switching it on
 or changing it touches new summaries only and no cached prefix.
+
+### Files a skill refers to
+
+`COMPACT_SKILL_DOCS=<characters>` (unset or 0 = off; 100000 is a sensible value; Linux only) replays the Markdown files a
+replayed skill refers to **and** the agent has read. It needs neither `COMPACT_READS` nor `COMPACT_PIN`, so it also works for
+Codex, where a skill is a `SKILL.md` file read by a command or a `<skill>` item.
+
+- Skills: those the rule replays, and those that stay in the request as they are: in the opening messages, or as the
+  user's text (layouts 1 and 2), and Codex's `<skill>` items.
+- Referred to: a path ending in `.md` anywhere in the skill's text (link target, backticks, command, prose), or any
+  `.md` file below the skill's own directory. A relative path is read against the skill's directory, the workspace
+  holding its `.claude/skills` (or `.agents/skills`, `.codex/skills`), and a named root when its name stands in the
+  three words before it; `~/` and `$HOME/` against the home directory; any other leading `$VARIABLE/` against the
+  workspace and every named root. Whole paths are compared, also the real ones. Not recognised: names with spaces or
+  brackets, a word over 1000 characters, more than 1000 names in a skill.
+- Read: opened with Read, or shown by `cat`, `sed` (not `-i`), `head`, `tail`, `less`, `more`, `bat` or `nl` in a call
+  that did not fail. The command line may hold variables set in it, `cd`, comments and here-documents. It is a tolerant
+  reading: a command that ran but printed nothing of the file (`false && cat a.md; true`) can count, which adds a file a
+  loaded skill names. Where the directory of a relative path is not known, it is looked up in the workspaces of the
+  loaded skills only (through a relative `cd` too), and is one file: that of the newest skill that names it. Not counted: a search (it shows lines,
+  not the file), output sent to a file or a variable, a loop or a glob over files. A file an earlier rule brought back
+  or remembered counts as read, so it survives every later compaction for as long as its skill names it. A file read
+  before its skill was loaded, in a part compacted earlier, was not remembered and does not come back until it is read
+  again.
+- Each file is read from disk at the compaction and replayed whole or left out, the most recently used first: at most
+  the given number of characters (300000 is the most the setting takes, 200000 one file) and 10 files, after the role
+  files and the read-first files and outside their budgets. With pins off the setting also turns on
+  the read-first files (60000 characters), so at 100000 a request can carry about 46000 tokens more than without it.
+  A file already sent, or one with the same content, is not repeated. The root, credential, link and volatile-path guards are those of every re-read file, except that a skills
+  folder (`.claude/skills/` and the like) itself does not make a path credential-like. "Whole" is about this setting: a
+  file left out for room may still come back as an ordinary re-read (`COMPACT_READS`), as without it, and that can be a
+  part of the file.
+- The log names each: `skill doc: <skill> -> <path> (<n> chars)` or `skill doc left out: <skill> -> <path> (<reason>)`.
+  The rule remembers the paths (`skillDocs`, at most 30, those left out for room or missing just now included). A rule
+  still holds at most 20 files in all, so an older version reads it after a rollback; it ignores `skillDocs`, and drops
+  the files at its next compaction. When the request would grow past the usual tolerance (2% and 200 tokens), these
+  files are left out of that rule before anything else gives way. If a file to read first that only this setting brought
+  would go with them, it is tried without the others first, the ordinary re-reads included, as none may take its room.
+  If that is not enough, or no such file is at stake, the rule has the re-read files it would have without the setting,
+  and only then can the compaction be refused. The log has one more line for each step, with the number of files left out.
 
 ## Running it for a real session
 

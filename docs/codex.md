@@ -60,5 +60,8 @@ codex exec -c openai_base_url="http://127.0.0.1:8792/agent/my-agent/backend-api/
 ## Limits
 
 - Files changed and skills read are found only in shell commands written as plain text in the `exec` call.
+- `COMPACT_SKILL_DOCS=100000` with `COMPACT_READ_ROOTS` (and `COMPACT_READ_FIRST_ROOTS` for named workspaces) brings back the
+  Markdown files the skills refer to and the thread has read, as text beside the summary ([design.md](design.md), "Files a
+  skill refers to"). It works without `COMPACT_PIN` and `COMPACT_READS`. Files read by a computed command are not found.
 - There is no exact token count before sending; the size is estimated from the last answer's usage.
 - The body limit of the provider is not known. Codex sends the whole history each time.
