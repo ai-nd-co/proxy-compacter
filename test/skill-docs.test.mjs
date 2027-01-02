@@ -241,14 +241,14 @@ test('shell: a cd inside (…) ends there; a variable may hold a relative path',
 });
 
 // the real compactor, its summariser answering with a fixed text
-const real = (t, layout) => {
+const real = (t, layout, opts = {}) => {
   const logs = [];
   const glm = { baseUrl: 'https://stub.invalid', apiKey: 'k', model: 'm', attempts: 1, async fetch() {
     return { ok: true, status: 200, async json() { return { content: [{ type: 'text', text: `Task: water the ferns.\n- watered ${'and watered again '.repeat(60)}` }], stop_reason: 'end_turn', usage: {} }; } };
   } };
   const dir = fs.mkdtempSync(path.join(t.dir, 'run-'));
   const tr = new Trigger({ store: new RuleStore(path.join(dir, 'store'), () => {}), archiveDir: layout === 3 ? path.join(dir, 'archive') : null, trigger: 10, fraction: 0.5, hardCap: 1e9, retryMs: 0, log: (x) => logs.push(x), render: renderStack,
-    readRoots: [t.dir], skillDocs: 100_000, compact: (a) => compactReal({ ...a, glm, layout, log: () => {} }) });
+    readRoots: [t.dir], skillDocs: 100_000, ...opts, compact: (a) => compactReal({ ...a, glm, layout, log: () => {} }) });
   return async (body) => { const r = await tr.onUsage('s', { cache_read_input_tokens: 1e6 }, body); assert.ok(r, logs.join('\n')); return r; };
 };
 for (const layout of [1, 2, 3]) test(`layout ${layout}: a skill typed in the opening message, and one loaded by the Skill tool, name their files`, { skip }, async () => {
@@ -341,4 +341,64 @@ test('work stays small: no file opened past the count limit, one workspace looku
   const t0 = process.hrtime.bigint();
   T.skillDocsRead([skill(t.skillDir, `${'.'.repeat(100_000)}x docs/soil.md`)], []);
   assert.ok(Number(process.hrtime.bigint() - t0) / 1e6 < 500);
+});
+
+// --- audit round 2 ------------------------------------------------------------------------------------------------
+test('whatever the size of the summary: a compaction that is made without the setting is made with it', { skip }, async () => {
+  const t = ws();
+  const a = t.w('docs/a.md', bulk('a', 450)), b = t.w('docs/b.txt', bulk('b', 10_000));
+  const run = async (skillDocs, size) => {
+    const logs = [], sk = skill(t.skillDir, 'See `docs/a.md`.');
+    const tr = new Trigger({ store: new RuleStore(fs.mkdtempSync(path.join(t.dir, 'store-')), () => {}), trigger: 10, fraction: 0.5, hardCap: 1e9, log: (x) => logs.push(x), render: renderStack, reads: 1, readRoots: [t.dir], skillDocs,
+      compact: async () => { const blocks = [{ header: 'H', layout: 2, attrs: {}, recompacted: 0, items: [{ kind: 'work-summary', text: 's'.repeat(size) }, { kind: 'skill', ...sk }] }]; return { blocks, summary: renderStack(blocks) }; } });
+    const r = await tr.onUsage('s', { cache_read_input_tokens: 1e6 }, bodyOf(12, [...read(b), ...read(a)], 10_000)).catch(() => null);
+    return { r, logs };
+  };
+  let tight = 0;
+  for (let size = 30_000; size <= 75_000; size += 500) {
+    const off = await run(0, size), on = await run(100_000, size);
+    assert.equal(!!on.r, !!off.r, `${size}\n${on.logs.join('\n')}`);
+    if (off.r) assert.deepEqual(paths(off.r), [a], 'the newest file has the one ordinary place');
+    // neither file beside the other fits: the same rule as without the setting, and the path still remembered
+    if (on.r && !paths(on.r).includes(b)) { tight++; assert.deepEqual([on.r.reads, on.r.skillDocs], [off.r.reads, [a]]); }
+  }
+  assert.ok(tight > 5, String(tight));
+});
+
+test('pins off: a large reference goes, the small file to read first stays, and the log counts it', { skip }, async () => {
+  const t = ws();
+  const start = t.w('docs/start.md', bulk('start', 400)), large = t.w('docs/large.md', bulk('large', 70_000));
+  const { logs, compact } = setup(t, [skill(t.skillDir, 'Read `docs/start.md` first. Then `docs/large.md`.')]);
+  const r = await compact(bodyOf(12, [...read(start), ...read(large)], 3_000));
+  assert.deepEqual(paths(r), [start], logs.join('\n'));
+  assert.deepEqual(r.skillDocs, [large]);
+  assert.ok(logs.some((l) => l.includes('1 re-read files (1 pinned)')), logs.join('\n'));
+  assert.ok(logs.some((l) => l.includes('skill docs left out this round: 1 file(s)')));
+  // not even that one fits
+  t.w('docs/start.md', bulk('start', 50_000));
+  const b = setup({ ...t, dir: path.join(t.dir, 'b') }, [skill(t.skillDir, 'Read `docs/start.md` first. Then `docs/large.md`.')], { readRoots: [t.dir] });
+  assert.equal((await b.compact(bodyOf(12, [...read(start), ...read(large)], 3_000))).reads, undefined);
+  assert.ok(b.logs.some((l) => l.includes('0 re-read files (0 pinned)')), b.logs.join('\n'));
+  assert.ok(b.logs.some((l) => l.includes('skill read-first files left out this round: 1 file(s)')));
+});
+
+test('pins on: a skill typed in the opening message keeps its file to read first beside a newer large reference', { skip }, async () => {
+  const t = ws();
+  const first = t.w('docs/first.md', bulk('first', 20_000)), large = t.w('docs/large.md', bulk('large', 75_000));
+  const text = skill(t.skillDir, 'Read `docs/first.md` first. Reference: `docs/large.md`.').text;
+  const body = bodyOf(12, [...read(t.role), ...read(first), ...read(large)]);
+  body.messages[0].content = [{ type: 'text', text: '<command-message>watering</command-message>\n<command-name>/watering</command-name>' }, { type: 'text', text }];
+  assert.deepEqual(paths(await real(t, 1, { pin: PIN })(body)), [t.role, first, large]);
+});
+
+test('a relative cd keeps its folder when skills of several workspaces are loaded', { skip }, () => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-sdoc-')));
+  const w = (rel) => { const p = path.join(dir, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, 'x\n'); return p; };
+  const soil = w('garden/docs/soil.md'), ref = w('garden/.claude/skills/water/references/a.md');
+  const skills = [skill(path.join(dir, 'garden/.claude/skills/water'), 'See `docs/soil.md`.'), skill(path.join(dir, 'shed/.claude/skills/tools'), 'Nothing.')];
+  const got = (command) => T.skillDocsRead(skills, bash(command)).map((d) => d.path);
+  assert.deepEqual(got('cd docs && cat soil.md'), [soil]);
+  assert.deepEqual(got('cd .claude/skills/water && cat references/a.md'), [ref]);
+  assert.deepEqual(got('cd .claude && (cd skills; ls); cd skills/water; cat references/a.md'), [ref]);
+  assert.deepEqual(got('(cd docs); cat soil.md'), []);
 });

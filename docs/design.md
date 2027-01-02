@@ -799,7 +799,7 @@ replayed skill refers to **and** the agent has read. It needs neither `COMPACT_R
   that did not fail. The command line may hold variables set in it, `cd`, comments and here-documents. It is a tolerant
   reading: a command that ran but printed nothing of the file (`false && cat a.md; true`) can count, which adds a file a
   loaded skill names. Where the directory of a relative path is not known, it is looked up in the workspaces of the
-  loaded skills only, and is one file: that of the newest skill that names it. Not counted: a search (it shows lines,
+  loaded skills only (through a relative `cd` too), and is one file: that of the newest skill that names it. Not counted: a search (it shows lines,
   not the file), output sent to a file or a variable, a loop or a glob over files. A file an earlier rule brought back
   or remembered counts as read, so it survives every later compaction for as long as its skill names it. A file read
   before its skill was loaded, in a part compacted earlier, was not remembered and does not come back until it is read
@@ -814,9 +814,10 @@ replayed skill refers to **and** the agent has read. It needs neither `COMPACT_R
 - The log names each: `skill doc: <skill> -> <path> (<n> chars)` or `skill doc left out: <skill> -> <path> (<reason>)`.
   The rule remembers the paths (`skillDocs`, at most 30, those left out for room or missing just now included). A rule
   still holds at most 20 files in all, so an older version reads it after a rollback; it ignores `skillDocs`, and drops
-  the files at its next compaction. When the request would grow past the usual tolerance (2% and 200 tokens), the files
-  are left out of that rule first, before anything else gives way and before the compaction is refused; with pins off so
-  are the files to read first. The log then has one more line with their number.
+  the files at its next compaction. When the request would grow past the usual tolerance (2% and 200 tokens), these
+  files are left out of that rule first, before anything else gives way. If that is not enough, so are the files to read
+  first that only this setting brought: the rule then has the re-read files it would have without the setting, and only
+  then can the compaction be refused. The log has one more line for each step, with the number of files left out.
 
 ## Running it for a real session
 
