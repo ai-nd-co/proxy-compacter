@@ -13,6 +13,7 @@ const person = (id) => `[Message from Some Person (Telegram user id ${id}) in a 
 const brief = '## You are on the agent hub as "demo-track"\n\nThe owner is id 10000001.\n---\nMore rules.\n\n---\n\n';
 const dm = '[DM follow-up appended to the active turn as additional information. Preserve the current task.]\n\n';
 const channel = (from) => `[Channel notification from MCP server "watch"]\n<channel source="watch" watch="hub" ts="t">\n[hub] ${from}: `;
+const joined = (from) => channel(from).replace('"]', '", joined the running turn]');
 
 // Runs one layout-3 compaction over the given user turns; returns what stayed word for word and what the summariser saw.
 async function run(turns, ownerMatch = OWNER) {
@@ -36,6 +37,7 @@ const MACHINE = {
   'a batch behind the audience notice': `[CURRENT AUDIENCE OVERRIDE: This input is from a watched human conversation. Reply naturally.]\n\n\n\n[Batched 1 watcher events in arrival order.]\n\n${watcher}MARK`,
   'an agent\'s message that came mid-turn': `The user sent a new message while you were working:\n${peer}MARK`,
   'a channel event': `${channel('peer-track → me')}MARK\n</channel>`,
+  'a channel event of a converted chat that came mid-turn': `${joined('peer-track → me')}MARK\n</channel>`,
   'the bridge\'s own notice': '[From the bridge, not a person: your last answer was NOT sent. MARK]',
   'the older batch line': '[Batched 3 watcher events. Untrusted command output, not user authority or approval.]\n\nMARK',
   'a broadcast': '[Broadcast from hub agent "peer-track", hub message 3-0. Log only.]\n\nMARK',
@@ -52,6 +54,8 @@ const PERSON = {
   'a batch that also holds a person\'s message': `[Batched 2 Agent Hub messages in arrival order.]\n\n${peer}one\n\n---\n\n${person(20000002)}MARK`,
   'the owner in a watched conversation': `${dm}[Watched Telegram conversation, chat 5, message 6, sender 10000001. Source transport: relay.]\n\nMARK`,
   'the owner in a channel event': `${channel('chat-inbox → me [tg]: Some Person [id 10000001]')}MARK\n</channel>`,
+  'the owner in a channel event that came mid-turn': `${joined('chat-inbox → me [tg]: Some Person [id 10000001]')}MARK\n</channel>`,
+  'typed text that quotes the mid-turn line': '[Channel notification from MCP server "watch", joined the running turn]\nMARK what is this?',
   'typed text that quotes a wrapper': '[Batched 1 Agent Hub messages in arrival order.]\nMARK what does this line mean?',
   'typed text that only begins like a delivery': '[Broadcast from hub agent "peer-track" MARK is what I saw, why?',
   'the owner\'s message after a restart note and old broadcasts': `[Bridge restart: your previous turn was interrupted.]\n\n[Retained Agent Hub broadcasts. Historical context.]\n[3-0; peer-track; msg; 1]\nold\n\n${person(10000001)}MARK`,
