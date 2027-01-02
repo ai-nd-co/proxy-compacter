@@ -402,3 +402,36 @@ test('a relative cd keeps its folder when skills of several workspaces are loade
   assert.deepEqual(got('cd .claude && (cd skills; ls); cd skills/water; cat references/a.md'), [ref]);
   assert.deepEqual(got('(cd docs); cat soil.md'), []);
 });
+
+test('a relative cd through a variable keeps its folder, and a variable may hold the whole path', { skip }, () => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-sdoc-')));
+  const w = (rel) => { const p = path.join(dir, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, 'x\n'); return p; };
+  const soil = w('garden/docs/soil.md');
+  const skills = [skill(path.join(dir, 'garden/.claude/skills/water'), 'See `docs/soil.md`.'), skill(path.join(dir, 'shed/.claude/skills/tools'), 'Nothing.')];
+  const got = (command) => T.skillDocsRead(skills, bash(command)).map((d) => d.path);
+  for (const c of [`D=${dir}/garden/docs; cd "$D" && cat soil.md`, `D=${dir}/garden/docs\ncd \${D}\ncat soil.md`, 'D=docs; cd "$D" && cat soil.md', 'cd "$WS" && cat docs/soil.md',
+    `F=${dir}/garden/docs/soil.md; sed -n 1,40p "$F"`]) assert.deepEqual(got(c), [soil], c);
+  for (const c of [`D=${dir}/shed/docs; cd "$D" && cat soil.md`, `D=${dir}/garden/docs; cat "$D"`, 'cat "$UNKNOWN"']) assert.deepEqual(got(c), [], c);
+});
+
+test('with ordinary re-reads on, a reference left out for room does not come back in place of the file to read first', { skip }, async () => {
+  const t = ws();
+  const start = t.w('docs/start.md', bulk('start', 7_500)), ref = t.w('docs/ref.md', bulk('ref', 10_000));
+  const { logs, compact } = setup(t, [skill(t.skillDir, 'Read `docs/start.md` first. See `docs/ref.md`.')], { reads: 1 });
+  const r = await compact(bodyOf(12, [...read(start), ...read(ref)], 2_500));
+  assert.ok(logs.some((l) => l.includes('skill docs left out this round: 1 file(s)')), logs.join('\n'));
+  assert.deepEqual(paths(r), [start], logs.join('\n'));
+  assert.deepEqual(r.skillDocs, [ref]);
+});
+
+for (const at of ['.claude', '.codex', '.agents']) test(`a file to read first is found from a skill in ${at}/skills, and a newer large reference does not displace it`, { skip }, async () => {
+  const t = ws();
+  const start = t.w('docs/start.md', bulk('start', 20_000)), ref = t.w('docs/ref.md', bulk('ref', 75_000));
+  const sk = skill(path.join(t.root, at, 'skills/watering'), 'Read `docs/start.md` first. See `docs/ref.md`.');
+  const { logs, compact } = setup(t, [sk]);
+  assert.deepEqual(paths(await compact(bodyOf(12, [...read(start), ...read(ref)]))), [start, ref], logs.join('\n'));
+  // the lookup itself: unchanged without the setting
+  const found = (docs) => T.expandSkillReadFirst([sk], { readRoots: [t.dir], docs }).files;
+  assert.deepEqual(found(true), [start]);
+  if (at === '.codex') assert.deepEqual(found(false), []);
+});

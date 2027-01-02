@@ -786,7 +786,9 @@ const skillWorkspaceOf = (dir) => {
   const ws = up(dir, 3), home = os.homedir();
   return ws === home || ws === realOf(home) ? null : ws;
 };
-export function expandSkillReadFirst(skills, { pin = null, roots = {}, files = [], exclude = [], log = () => {}, readRoots = null, workspaces = [] } = {}) {
+// (with COMPACT_SKILL_DOCS a `.codex/skills` or `.agents/skills` folder lies in a workspace too, for both lookups)
+const docWorkspaceOf = (dir) => skillWorkspaceOf(dir.replace(/\/\.(?:codex|agents)(?=\/skills\/[^/]+$)/, '/.claude'));
+export function expandSkillReadFirst(skills, { pin = null, roots = {}, files = [], exclude = [], log = () => {}, readRoots = null, workspaces = [], docs = false } = {}) {
   const said = new Set();
   const note = (m) => { if (!said.has(m)) { said.add(m); log(m); } };
   const out = [], from = new Map(), exempt = [];
@@ -798,7 +800,7 @@ export function expandSkillReadFirst(skills, { pin = null, roots = {}, files = [
     const dir = skillDir(k.text);
     if (!path.isAbsolute(dir) || !listablePath(dir)) continue;
     const name = validSkillName(k.name) ? k.name : path.basename(dir);
-    const where = { root: skillWorkspaceOf(path.normalize(dir)), realRoots, skillRoots };
+    const where = { root: (docs ? docWorkspaceOf : skillWorkspaceOf)(path.normalize(dir)), realRoots, skillRoots };
     const own = realOf(path.join(dir, 'SKILL.md'));
     for (const n of readFirstNames(k.text, { lines: SKILL_READ_FIRST_LINES, cue: skillReadFirstCue, clauses: true, after: true })) {
       const got = resolveReadFirst(n, { ...where, near: path.normalize(dir), roots, readRoots, label: 'skill read-first', from: `skill ${name}`, note });
@@ -825,14 +827,12 @@ export function expandSkillReadFirst(skills, { pin = null, roots = {}, files = [
 // file: that of the newest skill (the last of `skills`) that refers to it.
 export function skillDocsRead(skills, span, { carried = [], roots = {}, home = os.homedir() } = {}) {
   const from = [];
-  // (a `.codex/skills` folder lies in a workspace too; the read-first lookup does not know it, and stays as it is)
-  const workspaceIn = (dir) => skillWorkspaceOf(dir.replace(/\/\.(?:codex|agents)(?=\/skills\/[^/]+$)/, '/.claude'));
   for (const k of Array.isArray(skills) ? skills.toReversed() : []) {
     if (!validSkill(k) || !path.isAbsolute(skillDir(k.text))) continue;
     const written = path.normalize(skillDir(k.text));
     const names = new Set(), dirs = [...new Set([written, realOf(written)].filter(Boolean))];
     const list = docNames(k.text.slice(k.text.indexOf('\n') + 1));
-    const workspaces = dirs.map(workspaceIn);
+    const workspaces = dirs.map(docWorkspaceOf);
     dirs.forEach((dir, i) => { for (const n of list) for (const p of docPaths(n, { dir, workspace: workspaces[i], roots, home })) names.add(p); });
     from.push({ name: validSkillName(k.name) ? k.name : path.basename(written), names, dirs, workspaces: workspaces.filter(Boolean) });
   }
@@ -3198,7 +3198,7 @@ export class Trigger {
       const named = withDocs ? mergeSkills([...skillTexts(M, 0, c.cut), ...list, ...(body?.[RESPONSES_PROTOCOL] ? skillItems(M.slice(0, c.cut)) : [])]) : list;
       // (the replayed ones first: their files to read first lose no room to the others')
       const sk = this.pin || withDocs ? expandSkillReadFirst(withDocs ? [...list, ...named] : list, { pin: this.pin, roots: this.roots, files: plan.files, exclude: [...(collapse?.dropped || []), ...(plan.twins || [])], log: quiet ? () => {} : logPin, readRoots: this.readRoots,
-        workspaces: plan.roles.map(workspaceOf).filter(Boolean) }) : null;
+        workspaces: plan.roles.map(workspaceOf).filter(Boolean), docs: withDocs }) : null;
       const rawPinFiles = sk ? [...plan.files, ...sk.files] : plan.files;
       const pinFiles = [];
       for (const p of rawPinFiles) {
@@ -3227,14 +3227,18 @@ export class Trigger {
       // more files than a rule may hold (validRule, also that of a version without them). A read-first file that found no
       // room above may still find it here, and one that finds none here either may still be an ordinary (partial) re-read; another copy of a role file, and a pin collapsed away, never come back this way.
       let docReads = [], docCopies = [];
-      if (withDocs && !without) {
+      if (withDocs) {
         const shut = new Set([...plan.files, ...pinReads.map((r) => r.path), ...(collapse?.dropped || []), ...(plan.twins || []), ...carriedSkillFiles]);
         const isTwin = (p) => this.pin && this.pin.test(p) && isRoleFile(p) && plan.files.some((q) => path.basename(q) === path.basename(p));
         const docs = skillDocsRead(named, M.slice(c.base, c.cut), { roots: this.roots || {}, carried: [...ruleDocs(prev), ...(inheritedSkills?.docs || [])] }).filter((d) => !shut.has(d.path) && !isTwin(d.path));
-        const got = captureSkillDocs(docs, { total: this.skillDocs, max: Math.max(0, Math.min(SKILL_DOCS_MAX, 10 + PIN_MAX - pinReads.length - this.reads)), sent: pinReads, readRoots: this.readRoots, log: quiet ? () => {} : logPin });
-        docReads = got.reads;
-        docPathsKept = got.keep;
-        docCopies = got.same;
+        // left out to save room: nor as ordinary re-reads, which would take the room of the files to read first
+        if (without) docCopies = docs.map((d) => d.path);
+        else {
+          const got = captureSkillDocs(docs, { total: this.skillDocs, max: Math.max(0, Math.min(SKILL_DOCS_MAX, 10 + PIN_MAX - pinReads.length - this.reads)), sent: pinReads, readRoots: this.readRoots, log: quiet ? () => {} : logPin });
+          docReads = got.reads;
+          docPathsKept = got.keep;
+          docCopies = got.same;
+        }
       }
       return [...pinReads, ...docReads, ...(this.reads > 0 ? captureReads(M.slice(c.base, c.cut), { max: this.reads, picks, exclude: [...rawPinFiles, ...carriedSkillFiles, ...docReads.map((r) => r.path), ...docCopies, ...(collapse?.dropped || []), ...(plan.twins || [])], readRoots: this.readRoots }) : [])];
     };

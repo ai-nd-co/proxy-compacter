@@ -21,7 +21,7 @@ export function docNames(text) {
   }
   return out;
 }
-const VARIABLE = /^\$(?:\{(\w+)[^}]*\}|(\w+))(?=\/)/;
+const VARIABLE = /^\$(?:\{(\w+)[^}]*\}|(\w+))(?=\/|$)/;
 // Every absolute path such a name can mean. `dir`: the skill's directory; `workspace`: the one that holds it (or null);
 // `roots`: the named workspaces. A path behind a variable other than HOME may lie in any of them: what the variable
 // holds is not known here, but a workspace's root is what skills put there.
@@ -113,7 +113,8 @@ export function docsShownBy(command, { cwd = null, home = '/', bases = [] } = {}
     if (cmd === 'cd' && rest.length === 1) { const to = values(rest[0]).slice(0, 8); at = to.length ? to : bases; continue; }
     if (hidden || !READERS.has(cmd) || !stages.slice(1).every((x) => FILTERS.has(x[0]))) continue;
     if (cmd === 'sed' && rest.some((w) => /^(?:-[a-zA-Z]*i|--in-place)/.test(w))) continue;
-    for (const w of rest.flatMap(spelled)) if (!w.startsWith('-') && /\.md$/i.test(w)) { const any = values(w); if (any.length) out.push(any); }
+    // (a variable that stands alone may hold the file's whole path)
+    for (const w of rest.flatMap(spelled)) if (!w.startsWith('-') && (/\.md$/i.test(w) || VARIABLE.exec(w)?.[0] === w)) { const any = values(w).filter((p) => /\.md$/i.test(p)); if (any.length) out.push(any); }
   }
   return out;
 }
