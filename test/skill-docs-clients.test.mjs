@@ -114,15 +114,15 @@ for (const [client, build] of Object.entries(clients)) test(`${client}: a path r
   }
 });
 
-test('Codex: without the setting a <skill> item brings nothing in, pins on', { skip }, async () => {
+for (const [name, skillDocs] of [['without the setting a <skill> item brings nothing in', 0], ['with it, its file to read first comes', 100_000]]) test(`Codex: ${name}, pins on`, { skip }, async () => {
   const t = ws();
   const body = responsesToCanonical(request([tools('exec'), developer('Base text.'), user('Go.'), assistant('first'),
     user(`<skill>\n<name>watering</name>\n<path>${t.skill}</path>\n${fs.readFileSync(t.skill, 'utf8')}\n</skill>`), ...filler.flatMap((i) => [user(`q${i}`), assistant(`a${i}${X}`)]), user('next')]));
-  const logs = [], tr = make(t, logs, { skillDocs: 0, pin: /[\\/]prompts[\\/]tracks[\\/][^\\/]+[.]md$/ });
+  const logs = [], tr = make(t, logs, { skillDocs, pin: /[\\/]prompts[\\/]tracks[\\/][^\\/]+[.]md$/ });
   tr.onRequest('s', body);
   const r = await tr.onUsage('s', { cache_read_input_tokens: 2e6 });
   assert.ok(r, logs.join('\n'));
-  assert.equal(r.reads, undefined);
+  assert.deepEqual(r.reads?.map((x) => x.path), skillDocs ? [t.protocol] : undefined);
 });
 
 test('hard cap: the files an earlier rule brought back are no fixed size', { skip }, async () => {

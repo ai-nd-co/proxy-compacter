@@ -87,8 +87,10 @@ export function docsShownBy(command, { cwd = null, home = '/', bases = [] } = {}
   if (!/\.md\b/i.test(command)) return [];
   const vars = new Map([['HOME', [home]]]);
   const out = [];
+  // the directories the command may be in
+  let at = cwd ? [cwd] : bases;
   // the values of a word: its leading variable, `~` and a relative start replaced
-  const against = (p) => (path.isAbsolute(p) ? [path.normalize(p)] : (cwd ? [cwd] : bases).map((d) => path.resolve(d, p)));
+  const against = (p) => (path.isAbsolute(p) ? [path.normalize(p)] : at.map((d) => path.resolve(d, p)));
   const values = (w) => (w.length > 4096 ? [] : valuesOf(w).filter((d) => d.length <= 4096));
   const valuesOf = (w) => {
     if (w.startsWith('~/')) return [path.join(home, w.slice(2))];
@@ -96,10 +98,10 @@ export function docsShownBy(command, { cwd = null, home = '/', bases = [] } = {}
     if (v) return (vars.get(v[1] ?? v[2]) ?? bases).flatMap((d) => against(path.join(d, w.slice(v[0].length + 1))));
     return w.includes('$') ? [] : against(w);
   };
-  const outer = [];   // the directory to come back to after each `(…)`
+  const outer = [];   // the directories to come back to after each `(…)`
   for (const { stages, hidden, depth } of pipelines(command)) {
-    while (outer.length < depth) outer.push(cwd);
-    if (outer.length > depth) { cwd = outer[depth]; outer.length = depth; }
+    while (outer.length < depth) outer.push(at);
+    if (outer.length > depth) { at = outer[depth]; outer.length = depth; }
     const words = stages[0];
     while (words.length) {
       const a = /^(\w+)=([^]*)$/.exec(words[0]);
@@ -108,7 +110,7 @@ export function docsShownBy(command, { cwd = null, home = '/', bases = [] } = {}
       words.shift();
     }
     const [cmd, ...rest] = words;
-    if (cmd === 'cd' && rest.length === 1) { const to = values(rest[0]); cwd = to.length === 1 ? to[0] : null; continue; }
+    if (cmd === 'cd' && rest.length === 1) { const to = values(rest[0]).slice(0, 8); at = to.length ? to : bases; continue; }
     if (hidden || !READERS.has(cmd) || !stages.slice(1).every((x) => FILTERS.has(x[0]))) continue;
     if (cmd === 'sed' && rest.some((w) => /^(?:-[a-zA-Z]*i|--in-place)/.test(w))) continue;
     for (const w of rest.flatMap(spelled)) if (!w.startsWith('-') && /\.md$/i.test(w)) { const any = values(w); if (any.length) out.push(any); }

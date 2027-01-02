@@ -3166,10 +3166,12 @@ export class Trigger {
     const plan = this.pin ? expandPinned(pinned, { pin: this.pin, roots: this.roots, exclude: collapse.dropped, log: logPin, readRoots: this.readRoots }) : { files: pinned, roles: pinned, skills: [] };
     // after the role files: the files the replayed skills say to read first (their own budget). A function of the
     // skills, so a graft deferred below can capture again for the skills that stay (`quiet`: no second set of lines).
-    let pinnedCount = 0, docReads = [], docPathsKept = [];
-    const replayReads = (list, quiet = false) => {
+    // `without`: 1 leaves out the files the skills only refer to, 2 is what there is with COMPACT_SKILL_DOCS off.
+    let pinnedCount = 0, docPathsKept = [];
+    const replayReads = (list, quiet = false, without = 0) => {
+      const withDocs = this.skillDocs > 0 && without < 2;
       const carriedSkillFiles = new Set();
-      if (this.pin || this.reads > 0 || this.skillDocs > 0) {
+      if (this.pin || this.reads > 0 || withDocs) {
         for (const k of list) {
           if (!validSkill(k)) continue;
           const d = skillDir(k.text);
@@ -3193,8 +3195,9 @@ export class Trigger {
       }
       // the skills that name files: those replayed, and those sent on as they are: in the kept head, kept as the user's text
       // (layouts 1 and 2), or as Codex's own items
-      const named = this.skillDocs > 0 ? mergeSkills([...skillTexts(M, 0, c.cut), ...list, ...(body?.[RESPONSES_PROTOCOL] ? skillItems(M.slice(0, c.cut)) : [])]) : list;
-      const sk = this.pin || this.skillDocs > 0 ? expandSkillReadFirst(this.pin ? list : named, { pin: this.pin, roots: this.roots, files: plan.files, exclude: [...(collapse?.dropped || []), ...(plan.twins || [])], log: quiet ? () => {} : logPin, readRoots: this.readRoots,
+      const named = withDocs ? mergeSkills([...skillTexts(M, 0, c.cut), ...list, ...(body?.[RESPONSES_PROTOCOL] ? skillItems(M.slice(0, c.cut)) : [])]) : list;
+      // (the replayed ones first: their files to read first lose no room to the others')
+      const sk = this.pin || withDocs ? expandSkillReadFirst(withDocs ? [...list, ...named] : list, { pin: this.pin, roots: this.roots, files: plan.files, exclude: [...(collapse?.dropped || []), ...(plan.twins || [])], log: quiet ? () => {} : logPin, readRoots: this.readRoots,
         workspaces: plan.roles.map(workspaceOf).filter(Boolean) }) : null;
       const rawPinFiles = sk ? [...plan.files, ...sk.files] : plan.files;
       const pinFiles = [];
@@ -3223,20 +3226,17 @@ export class Trigger {
       // the other files the skills refer to and the agent has read, in a budget of their own, after everything pinned. Never
       // more files than a rule may hold (validRule, also that of a version without them). A read-first file that found no
       // room above may still find it here, and one that finds none here either may still be an ordinary (partial) re-read; another copy of a role file, and a pin collapsed away, never come back this way.
-      docReads = [];
-      let docsAdded = [], docCopies = [];
-      if (this.skillDocs > 0) {
+      let docReads = [], docCopies = [];
+      if (withDocs && !without) {
         const shut = new Set([...plan.files, ...pinReads.map((r) => r.path), ...(collapse?.dropped || []), ...(plan.twins || []), ...carriedSkillFiles]);
         const isTwin = (p) => this.pin && this.pin.test(p) && isRoleFile(p) && plan.files.some((q) => path.basename(q) === path.basename(p));
         const docs = skillDocsRead(named, M.slice(c.base, c.cut), { roots: this.roots || {}, carried: [...ruleDocs(prev), ...(inheritedSkills?.docs || [])] }).filter((d) => !shut.has(d.path) && !isTwin(d.path));
         const got = captureSkillDocs(docs, { total: this.skillDocs, max: Math.max(0, Math.min(SKILL_DOCS_MAX, 10 + PIN_MAX - pinReads.length - this.reads)), sent: pinReads, readRoots: this.readRoots, log: quiet ? () => {} : logPin });
-        // (with pins off, the files to read first are here for this setting alone, and go like the others when they do not fit)
-        docReads = [...(this.pin || !sk ? [] : pinReads.filter((r) => sk.files.includes(r.path))), ...got.reads];
-        docsAdded = got.reads;
+        docReads = got.reads;
         docPathsKept = got.keep;
         docCopies = got.same;
       }
-      return [...pinReads, ...docsAdded, ...(this.reads > 0 ? captureReads(M.slice(c.base, c.cut), { max: this.reads, picks, exclude: [...rawPinFiles, ...carriedSkillFiles, ...docReads.map((r) => r.path), ...docCopies, ...(collapse?.dropped || []), ...(plan.twins || [])], readRoots: this.readRoots }) : [])];
+      return [...pinReads, ...docReads, ...(this.reads > 0 ? captureReads(M.slice(c.base, c.cut), { max: this.reads, picks, exclude: [...rawPinFiles, ...carriedSkillFiles, ...docReads.map((r) => r.path), ...docCopies, ...(collapse?.dropped || []), ...(plan.twins || [])], readRoots: this.readRoots }) : [])];
     };
     const reads = replayReads(skills);
     // the whole state or no compaction: dropping one tool would bring back the very 400 this replay prevents
@@ -3289,16 +3289,20 @@ export class Trigger {
       const alt = [...blocks.slice(0, last), { ...blocks[last], items: blocks[last].items.map((it, i) => (i === at ? ageOut.fallback : it)) }];
       return estTokensOf(projected(body, { ...rule, blocks: alt, summary: [headerNow(), legacy, this.render(alt)].filter(Boolean).join('\n\n') }));
     };
-    const dropDocs = () => {
-      if (!docReads.length) return;
-      const less = rule.reads.filter((r) => !docReads.includes(r));
-      if (less.length) rule.reads = less; else delete rule.reads;
-      this.log(`[compact] ${session}: skill docs left out this round: ${docReads.length} file(s) would grow the request`);
-      docReads = [];
-      now = estTokensOf(projected(body, rule));
+    // The files of the skills never stand in the way of a compaction: remembered, and tried again next time. First those the
+    // skills only refer to go, then whatever else this setting brought (`replayReads`).
+    let replayed = skills, without = 0;
+    const dropDocs = (fits = () => now <= limit) => {
+      while (this.skillDocs > 0 && without < 2 && !fits()) {
+        const before = rule.reads || [], after = replayReads(replayed, true, ++without);
+        const gone = before.filter((r) => !after.some((x) => x.path === r.path && x.text === r.text)).length;
+        if (after.length) rule.reads = after; else delete rule.reads;
+        if (gone) this.log(`[compact] ${session}: skill ${without === 1 ? 'docs' : 'read-first files'} left out this round: ${gone} file(s) would grow the request`);
+        now = estTokensOf(projected(body, rule));
+      }
     };
     // (before a graft is put off: that is the larger loss)
-    if (graft && (now > limit || withKept() > limit)) dropDocs();
+    if (graft) dropDocs(() => now <= limit && withKept() <= limit);
     if (graft && (now > limit || withKept() > limit)) {
       this.log(`graft: ${graft.sid.slice(0, 8)}: not grafted this round: the stack with the grafted parts would grow the request (~${was} -> ~${Math.max(now, withKept())} est); still pending`);
       const graftSkillDirs = new Set([
@@ -3316,6 +3320,7 @@ export class Trigger {
       const keptDirs = new Set(kept.map((k) => skillDir(k.text)));
       if (skills.some((k) => graftSkillDirs.has(skillDir(k.text)) && !keptDirs.has(skillDir(k.text)))) {
         if (kept.length) rule.skills = kept; else delete rule.skills;
+        [replayed, without] = [kept, 0];
         const again = replayReads(kept, true);
         if (again.length) rule.reads = again; else delete rule.reads;
         if (docPathsKept.length) rule.skillDocs = docPathsKept; else delete rule.skillDocs;
@@ -3334,8 +3339,8 @@ export class Trigger {
     };
     // A pointer note longer than the items it moved can be what tips the size over: then nothing ages out this round,
     // rather than the whole compaction being refused (Codex r2 #5).
-    // The files of the skills never stand in the way of a compaction and go first: remembered, and tried again next time.
-    if (now > limit) dropDocs();
+    // The files of the skills go first.
+    dropDocs();
     if (now > limit && ageOut) keepAged('the list with the pointer note would grow the request');
     // Only real growth is refused. A span that is mostly carried attachments comes out about even, and refusing that
     // would retry the same span forever instead of moving on to the next one.
@@ -3357,7 +3362,7 @@ export class Trigger {
       return null;
     }
     // the list with every item, still within the size the rule may have
-    const keepAgedChecked = (why) => { keepAged(why); if (now > limit) dropDocs(); refuseGrowth(); };
+    const keepAgedChecked = (why) => { keepAged(why); dropDocs(); refuseGrowth(); };
     if (ageOut && !archive) keepAgedChecked('no archive to move aged-out items to');
     if (archive) {
       fs.mkdirSync(path.dirname(archive.path), { recursive: true, mode: 0o700 });
