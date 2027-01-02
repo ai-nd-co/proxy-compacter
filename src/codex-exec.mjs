@@ -49,9 +49,11 @@ function commandCalls(command, dir) {
   const cd = /^\s*cd\s+(['"]?)([\w./@+-]+)\1\s*(?:&&|;|\n)/.exec(command);
   let cwd = cd ? (dir || path.posix.isAbsolute(cd[2]) ? path.posix.resolve(dir ?? '/', cd[2]) : null) : dir;
   if (/(?:^|[\s;&|(])(?:cd|pushd|popd)\s/.test(cd ? command.slice(cd[0].length) : command)) cwd = null;   // moves about: unknown
-  if (!cwd) return [{ name: 'Bash', input: { command } }];
+  // (where a relative `.md` path starts, for the files a skill refers to; the scanner there follows each `cd` itself)
+  const start = dir && /(?<!\/SKILL)\.md\b/i.test(command) ? { cwd: dir } : {};
+  if (!cwd) return [{ name: 'Bash', input: { command, ...start } }];
   return [
-    { name: 'Bash', input: { command: command.replace(/(?<=\s['"]?)(?![\/~])[\w.][\w./@+-]*\/SKILL\.md(?=['"]?(?:[\s;&|)]|$))/g, (p) => path.posix.resolve(cwd, p)) } },
+    { name: 'Bash', input: { command: command.replace(/(?<=\s['"]?)(?![\/~])[\w.][\w./@+-]*\/SKILL\.md(?=['"]?(?:[\s;&|)]|$))/g, (p) => path.posix.resolve(cwd, p)), ...start } },
     ...relativeWrites(command).map((p) => ({ name: 'Write', input: { file_path: path.posix.resolve(cwd, p) } })),
   ];
 }

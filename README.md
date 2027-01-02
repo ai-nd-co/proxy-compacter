@@ -144,7 +144,8 @@ use a config file you would run as a script.
 
 Re-reading files after a compaction (`COMPACT_READS`, `COMPACT_PIN`, Linux only) reads only files inside the
 directories in `COMPACT_READ_ROOTS` (separated by `:`). Without it, the roots are the workspace of `COMPACT_ROLE_DIR`
-and the `COMPACT_READ_FIRST_ROOTS` directories; with neither, nothing is re-read.
+and the `COMPACT_READ_FIRST_ROOTS` directories; with neither, nothing is re-read. `COMPACT_SKILL_DOCS=100000` (characters,
+off by default, same roots) also brings back, whole, the Markdown files that a loaded skill refers to and the agent has read.
 
 Other limits: `COMPACT_MAX_BODY_BYTES` (request body, default 128 MiB), `COMPACT_MAX_REQUESTS` (requests served at
 once, default 256) and `COMPACT_MAX_BUFFERED_BYTES` (body bytes held across all requests, default 512 MiB). Logs hold status codes, error types and counts; `COMPACT_LOG_SAMPLES=1` adds short quotes of the
