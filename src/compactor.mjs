@@ -4431,7 +4431,7 @@ const DELIVERY_WRAP = /^(?:The user sent a new message while you were working:\r
 const DELIVERY_LEAD = new RegExp([
   String.raw`^(?:\[Batched \d+ (?:Agent Hub messages|watcher events) in arrival order\b[^\n]*\]\s*\n)?\[(?:Message from hub agent "[^"\n]+", hub message |Watcher event from "[^"\n]+"|Broadcast from hub agent "[^"\n]+", hub message |Watched Telegram conversation, chat |DM follow-up appended to the active turn\b|Batched \d+ watcher events\. |Retained Agent Hub broadcasts\. |Bridge restart: )[^\n]*\]\s*(?:\n|$)`,
   String.raw`^\[From the bridge, not a person: `,
-  String.raw`^\[Channel notification from MCP server "[^"\n]*"\]\s*\n<channel[\s>]`,
+  String.raw`^\[Channel notification from MCP server "[^"\n]*"(?:, joined the running turn)?\]\s*\n<channel[\s>]`,
   String.raw`^\[Claude Code background task notification\]\s*\n<task-notification>`].join('|'));
 const PERSON_LINE = /(?:^|\n)\[(?:Owner follow-up |Message from (?!hub agent ")|call\] )/;
 // The delivery without the bridge's briefing and notices around it; null when the text is not one.
