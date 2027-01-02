@@ -806,8 +806,9 @@ replayed skill refers to **and** the agent has read. It needs neither `COMPACT_R
   again.
 - Each file is read from disk at the compaction and replayed whole or left out, the most recently used first: at most
   the given number of characters (300000 is the most the setting takes, 200000 one file) and 10 files, after the role
-  files and the read-first files and outside their budgets. A file already sent, or one with the same content, is not
-  repeated. The root, credential, link and volatile-path guards are those of every re-read file, except that a skills
+  files and the read-first files and outside their budgets. With pins off the setting also turns on
+  the read-first files (60000 characters), so at 100000 a request can carry about 46000 tokens more than without it.
+  A file already sent, or one with the same content, is not repeated. The root, credential, link and volatile-path guards are those of every re-read file, except that a skills
   folder (`.claude/skills/` and the like) itself does not make a path credential-like. "Whole" is about this setting: a
   file left out for room may still come back as an ordinary re-read (`COMPACT_READS`), as without it, and that can be a
   part of the file.
