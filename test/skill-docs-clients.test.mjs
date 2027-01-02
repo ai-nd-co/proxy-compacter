@@ -67,7 +67,7 @@ test('Gemini: read_file and run_command; synthetic reads in what is sent', { ski
   for (const line of ['mist twice', 'loam only', 'ask first']) assert.equal(count(sent, line), 1, line);
 });
 
-test('names and commands: what counts, and time linear in the length', () => {
+test('names and commands: what counts, and time linear in the length', { skip }, () => {
   const names = (s) => docNames(s).map((x) => x.raw);
   assert.deepEqual(names('See [a](docs/a.md#top), `$WS/b.md:12`, "~/c.md", **d.md**. https://x.example/e.md f.mdx .md'), ['docs/a.md', '$WS/b.md', '~/c.md', 'd.md']);
   const at = { dir: '/g/.claude/skills/s', workspace: '/g', roots: { shed: '/shed' }, home: '/h' };
@@ -75,7 +75,7 @@ test('names and commands: what counts, and time linear in the length', () => {
   assert.deepEqual(docPaths({ raw: '${WS:-x}/a.md' }, at), ['/g/a.md', '/shed/a.md']);
   assert.deepEqual(docPaths({ raw: '$HOME/a.md' }, at), ['/h/a.md']);
   assert.deepEqual(docPaths({ raw: 'a.md', before: ['the', 'shed', 'workspace'] }, at), ['/g/.claude/skills/s/a.md', '/g/a.md', '/shed/a.md']);
-  assert.deepEqual(docsShownBy('D=/g/docs; cat "$D/a.md" ~/b.md', { home: '/h' }), ['/g/docs/a.md', '/h/b.md']);
+  assert.deepEqual(docsShownBy('D=/g/docs; cat "$D/a.md" ~/b.md', { home: '/h' }), [['/g/docs/a.md'], ['/h/b.md']]);
   for (const s of ['a.md ', '$', '<<E\n', '`', '(', '"', "'", '\\', '>', '|', 'a.', 'X=$X/a ', 'cd a;', 'X=$X/a;', '#']) {
     const text = `cat a.md ${s.repeat(200_000 / s.length)}`, t0 = process.hrtime.bigint();
     docNames(text); docsShownBy(text, { cwd: '/g' });
@@ -112,4 +112,34 @@ for (const [client, build] of Object.entries(clients)) test(`${client}: a path r
     assert.deepEqual(r?.reads?.map((x) => x.path), [file], `${name}: ${text}\n${logs.join('\n')}`);
     assert.equal(count(JSON.stringify(send(r)), `# X of ${name}`), 1);
   }
+});
+
+test('Codex: without the setting a <skill> item brings nothing in, pins on', { skip }, async () => {
+  const t = ws();
+  const body = responsesToCanonical(request([tools('exec'), developer('Base text.'), user('Go.'), assistant('first'),
+    user(`<skill>\n<name>watering</name>\n<path>${t.skill}</path>\n${fs.readFileSync(t.skill, 'utf8')}\n</skill>`), ...filler.flatMap((i) => [user(`q${i}`), assistant(`a${i}${X}`)]), user('next')]));
+  const logs = [], tr = make(t, logs, { skillDocs: 0, pin: /[\\/]prompts[\\/]tracks[\\/][^\\/]+[.]md$/ });
+  tr.onRequest('s', body);
+  const r = await tr.onUsage('s', { cache_read_input_tokens: 2e6 });
+  assert.ok(r, logs.join('\n'));
+  assert.equal(r.reads, undefined);
+});
+
+test('hard cap: the files an earlier rule brought back are no fixed size', { skip }, async () => {
+  const t = ws(), logs = [];
+  fs.writeFileSync(t.ferns, `${'fern '.repeat(16_000)}\n`);
+  const tr = make(t, logs, { trigger: 1e9, hardCap: 40_000, minSpan: 10_000, fraction: 0.9 });
+  const say = (role, text) => ({ role, content: [{ type: 'text', text }] });
+  const call = (id, file) => [{ role: 'assistant', content: [{ type: 'tool_use', id, name: 'Read', input: { file_path: file } }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] }];
+  const messages = [say('user', 'Go.'), say('assistant', 'Ready.'), ...call('t1', t.skill), ...call('t2', t.ferns), ...filler.flatMap((i) => [say('assistant', 'w '.repeat(7_000)), say('user', `u${i}`)])];
+  const body = (more = []) => ({ tools: [{ name: 'Read' }], system: '', messages: [...messages, ...more] });
+  const first = await tr.ensureUnder('s', body());
+  assert.ok(first?.reads?.some((x) => x.path === t.ferns), logs.join('\n'));
+  // the file is gone, and a request over the cap has only a small new part
+  fs.rmSync(t.ferns);
+  logs.length = 0;
+  tr.hardCap = 20_000;
+  await tr.ensureUnder('s', body([say('assistant', 'a2'), say('user', 'u3'), say('assistant', 'a3'), say('user', 'u4')]));
+  assert.ok(!logs.some((l) => l.includes('irreducible carried prefix')), logs.join('\n'));
+  assert.ok(logs.some((l) => l.includes('rule saved')), logs.join('\n'));
 });

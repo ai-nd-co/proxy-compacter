@@ -9,6 +9,7 @@ import path from 'node:path';
 import { BackgroundFile, appendPrivate, readArchiveFile, writeFileAtomic } from './safefs.mjs';
 import { SKILL_DOCS_MAX, SKILL_DOC_PATHS, docNames, docPaths, docsShown } from './skill-docs.mjs';
 import { agedOutNote, agedOutOf, renderAgedSection, renderArchive, renderOpenItems, rendersOpenItems } from './archive.mjs';
+import { skillTexts } from './compactor.mjs';
 import { applyGeminiRule, compactAttachmentForRule, GEMINI_PROTOCOL, geminiToCanonical, isAnonymousGeminiSession, legacyGeminiMessages } from './gemini.mjs';
 import { applyResponsesRule, RESPONSES_PROTOCOL, responsesToCanonical } from './responses.mjs';
 import { applyRule, STANDS_FOR, canon, changedInPrefix, chooseCut, headControlsOf, validHeadControls, estTokens, estTokensOf, hasThinking, isIntactResume2, isToolChange, latestMediaOf, matchesPrefixDigests, matchRule, mediaCompatible, mediaDigests, mediaOmitConflict, mediaOmitEntries, mediaOmitFingerprint, mediaOmitPrefixHash, ownPrefixMatches, prefixHash, rulePrefixMatches, mediaPrefixHash, messageDigest, messageDigests, canFingerprint, needsResumeFingerprint, netToolAdds, PREFIX_CANON, replayPlan, RESUME_CANON, RESUME2_CANON, resume2PrefixHash, prefixDigestsOf, resumeFingerprint, resumeMediaDigests, resumePrefixHash, ruleId, ruleMediaList, ruleToolAdds, renderChangedFiles, ruleToolRefs, sha, spanToolRefs, stripAllThinking, validMediaOmit } from './substitute.mjs';
@@ -820,33 +821,40 @@ export function expandSkillReadFirst(skills, { pin = null, roots = {}, files = [
 // the real one, or the named one when it is gone). Referred to: named anywhere in the skill's text (docNames, docPaths) or
 // lying below the skill's own directory. Read: shown in `span` (docsShown), or in `carried`, the paths an earlier rule
 // replayed or remembered, so that a file stays for as long as its skill does. A SKILL.md is a skill, not a file of one.
+// A relative path in a command whose directory is not known is looked up in the workspaces of these skills only, and is one
+// file: that of the newest skill (the last of `skills`) that refers to it.
 export function skillDocsRead(skills, span, { carried = [], roots = {}, home = os.homedir() } = {}) {
   const from = [];
-  for (const k of Array.isArray(skills) ? skills : []) {
+  // (a `.codex/skills` folder lies in a workspace too; the read-first lookup does not know it, and stays as it is)
+  const workspaceIn = (dir) => skillWorkspaceOf(dir.replace(/\/\.(?:codex|agents)(?=\/skills\/[^/]+$)/, '/.claude'));
+  for (const k of Array.isArray(skills) ? skills.toReversed() : []) {
     if (!validSkill(k) || !path.isAbsolute(skillDir(k.text))) continue;
     const written = path.normalize(skillDir(k.text));
     const names = new Set(), dirs = [...new Set([written, realOf(written)].filter(Boolean))];
     const list = docNames(k.text.slice(k.text.indexOf('\n') + 1));
-    for (const dir of dirs) for (const n of list) for (const p of docPaths(n, { dir, workspace: skillWorkspaceOf(dir), roots, home })) names.add(p);
-    from.push({ name: validSkillName(k.name) ? k.name : path.basename(written), names, dirs, workspaces: dirs.map(skillWorkspaceOf).filter(Boolean) });
+    const workspaces = dirs.map(workspaceIn);
+    dirs.forEach((dir, i) => { for (const n of list) for (const p of docPaths(n, { dir, workspace: workspaces[i], roots, home })) names.add(p); });
+    from.push({ name: validSkillName(k.name) ? k.name : path.basename(written), names, dirs, workspaces: workspaces.filter(Boolean) });
   }
   if (!from.length) return [];
-  const bases = [...new Set([...from.flatMap((f) => f.workspaces), ...Object.values(roots)])];
+  const bases = [...new Set(from.flatMap((f) => f.workspaces))];
   const out = new Map();
-  for (const p of [...docsShown(span, { calls: standardCalls, home, bases }), ...carried]) {
-    if (typeof p !== 'string' || !path.isAbsolute(p) || !/\.md$/i.test(p)) continue;
-    const real = realOf(p), all = real ? [path.normalize(p), real] : [path.normalize(p)];
-    const f = from.find((x) => all.some((q) => x.names.has(q) || x.dirs.some((d) => q.startsWith(d + path.sep))));
-    const key = real ?? all[0];
-    if (!f || out.has(key) || all.some((q) => path.basename(q) === 'SKILL.md')) continue;
-    out.set(key, { path: key, named: all[0], skill: f.name });
+  const refers = (x, all) => all.some((q) => x.names.has(q) || x.dirs.some((d) => q.startsWith(d + path.sep)));
+  for (const any of [...docsShown(span, { calls: standardCalls, home, bases }), ...carried.map((p) => [p])]) {
+    const files = any.filter((p) => path.isAbsolute(p) && /\.md$/i.test(p)).map((p) => [path.normalize(p), realOf(p)].filter(Boolean));
+    let all = null;
+    const f = from.find((x) => (all = files.find((a) => refers(x, a))));
+    if (!f || all.some((q) => path.basename(q) === 'SKILL.md')) continue;
+    const key = all.at(-1);
+    if (!out.has(key)) out.set(key, { path: key, named: all[0], skill: f.name });
   }
   return [...out.values()];
 }
 // Those files as they are on disk now, whole or not at all, within `total` characters and `max` files. `sent`: what is
 // replayed already (a file with the same content is sent once). The guards are those of every re-read file, with one
 // difference: the `.claude/skills/` folder itself does not make a path credential-like, as for a SKILL.md. Returns
-// { reads, keep, same }: `keep` are the paths to remember, those left out for room included; `same` those sent already
+// { reads, keep, same }: `keep` are the paths to remember, as the agent wrote them (a skill may name a link), those left out
+// for room or missing just now included; `same` those sent already
 // under another path.
 export function captureSkillDocs(docs, { total, max = SKILL_DOCS_MAX, perFile = PIN_FILE_CHARS, sent = [], readRoots = null, log = () => {} }) {
   const reads = [], keep = [], same = [];
@@ -854,17 +862,18 @@ export function captureSkillDocs(docs, { total, max = SKILL_DOCS_MAX, perFile = 
   let used = 0;
   for (const { path: p, named, skill } of docs) {
     const out = (why) => log(`skill doc left out: ${skill} -> ${p} (${why})`);
-    if (!isFileAt(p)) { out('missing or not a regular file'); continue; }
+    const remember = () => { if (keep.length < SKILL_DOC_PATHS) keep.push(named); };
+    if (!isFileAt(p)) { remember(); out('missing or not a regular file'); continue; }
     if (!insideRoots(p, readRoots) || !insideRoots(named, readRoots)) { out('outside the read roots'); continue; }
     if (realOf(p) !== p || !listablePath(p) || secretSkillPath(p) || secretSkillPath(named) || VOLATILE.test(p)) { out('credential-like path or not allowed'); continue; }
+    if (reads.length >= max) { remember(); out(`over the cap of ${max} files`); continue; }
     const lines = readTextFile(p, readRoots);
     if (!lines) { out('unreadable or not text'); continue; }
     if (SECRET_TEXT.test(lines.join('\n'))) { out('credential-like content'); continue; }
     const text = lines.map((l, i) => `${String(i + 1).padStart(6)}\t${l}`).join('\n') || '(empty file)';
-    if (keep.length < SKILL_DOC_PATHS) keep.push(p);
+    remember();
     if (texts.has(text)) { same.push(p); out('same content as a file already sent'); continue; }
     if (text.length > perFile || used + text.length > total) { out(`${text.length} chars, over the ${Math.min(perFile, total)} cap with ${used} used`); continue; }
-    if (reads.length >= max) { out(`${text.length} chars, over the cap of ${max} files`); continue; }
     texts.add(text);
     used += text.length;
     reads.push({ path: p, input: { file_path: p }, text });
@@ -2948,7 +2957,7 @@ export class Trigger {
         return null;
       }
       if (prev) {
-        const pinnedSet = new Set([...(prev.pinned || []), ...(this.skillDocs > 0 && Array.isArray(prev.skillDocs) ? prev.skillDocs : [])]);
+        const pinnedSet = new Set(prev.pinned || []);
         const reducibleReads = (prev.reads || []).filter((r) => !pinnedSet.has(r.path)).reduce((a, r) => a + 16 + Math.ceil(r.text.length / 3.5), 0);
         const summaryEst = Math.ceil(prev.summary.length / 3.5);
         const hasBlocks = Array.isArray(prev.blocks) && prev.blocks.length >= 1;
@@ -3182,8 +3191,10 @@ export class Trigger {
           }
         }
       }
-      const named = body?.[RESPONSES_PROTOCOL] ? [...list, ...skillItems(M.slice(0, c.cut))] : list;
-      const sk = this.pin || this.skillDocs > 0 ? expandSkillReadFirst(named, { pin: this.pin, roots: this.roots, files: plan.files, exclude: [...(collapse?.dropped || []), ...(plan.twins || [])], log: quiet ? () => {} : logPin, readRoots: this.readRoots,
+      // the skills that name files: those replayed, and those sent on as they are: in the kept head, kept as the user's text
+      // (layouts 1 and 2), or as Codex's own items
+      const named = this.skillDocs > 0 ? mergeSkills([...skillTexts(M, 0, c.cut), ...list, ...(body?.[RESPONSES_PROTOCOL] ? skillItems(M.slice(0, c.cut)) : [])]) : list;
+      const sk = this.pin || this.skillDocs > 0 ? expandSkillReadFirst(this.pin ? list : named, { pin: this.pin, roots: this.roots, files: plan.files, exclude: [...(collapse?.dropped || []), ...(plan.twins || [])], log: quiet ? () => {} : logPin, readRoots: this.readRoots,
         workspaces: plan.roles.map(workspaceOf).filter(Boolean) }) : null;
       const rawPinFiles = sk ? [...plan.files, ...sk.files] : plan.files;
       const pinFiles = [];
@@ -3213,17 +3224,19 @@ export class Trigger {
       // more files than a rule may hold (validRule, also that of a version without them). A read-first file that found no
       // room above may still find it here, and one that finds none here either may still be an ordinary (partial) re-read; another copy of a role file, and a pin collapsed away, never come back this way.
       docReads = [];
-      let docCopies = [];
+      let docsAdded = [], docCopies = [];
       if (this.skillDocs > 0) {
         const shut = new Set([...plan.files, ...pinReads.map((r) => r.path), ...(collapse?.dropped || []), ...(plan.twins || []), ...carriedSkillFiles]);
         const isTwin = (p) => this.pin && this.pin.test(p) && isRoleFile(p) && plan.files.some((q) => path.basename(q) === path.basename(p));
         const docs = skillDocsRead(named, M.slice(c.base, c.cut), { roots: this.roots || {}, carried: [...ruleDocs(prev), ...(inheritedSkills?.docs || [])] }).filter((d) => !shut.has(d.path) && !isTwin(d.path));
         const got = captureSkillDocs(docs, { total: this.skillDocs, max: Math.max(0, Math.min(SKILL_DOCS_MAX, 10 + PIN_MAX - pinReads.length - this.reads)), sent: pinReads, readRoots: this.readRoots, log: quiet ? () => {} : logPin });
-        docReads = got.reads;
+        // (with pins off, the files to read first are here for this setting alone, and go like the others when they do not fit)
+        docReads = [...(this.pin || !sk ? [] : pinReads.filter((r) => sk.files.includes(r.path))), ...got.reads];
+        docsAdded = got.reads;
         docPathsKept = got.keep;
         docCopies = got.same;
       }
-      return [...pinReads, ...docReads, ...(this.reads > 0 ? captureReads(M.slice(c.base, c.cut), { max: this.reads, picks, exclude: [...rawPinFiles, ...carriedSkillFiles, ...docReads.map((r) => r.path), ...docCopies, ...(collapse?.dropped || []), ...(plan.twins || [])], readRoots: this.readRoots }) : [])];
+      return [...pinReads, ...docsAdded, ...(this.reads > 0 ? captureReads(M.slice(c.base, c.cut), { max: this.reads, picks, exclude: [...rawPinFiles, ...carriedSkillFiles, ...docReads.map((r) => r.path), ...docCopies, ...(collapse?.dropped || []), ...(plan.twins || [])], readRoots: this.readRoots }) : [])];
     };
     const reads = replayReads(skills);
     // the whole state or no compaction: dropping one tool would bring back the very 400 this replay prevents
@@ -3321,9 +3334,9 @@ export class Trigger {
     };
     // A pointer note longer than the items it moved can be what tips the size over: then nothing ages out this round,
     // rather than the whole compaction being refused (Codex r2 #5).
-    if (now > limit && ageOut) keepAged('the list with the pointer note would grow the request');
-    // the files of the skills never stand in the way of a compaction: remembered, and tried again at the next one
+    // The files of the skills never stand in the way of a compaction and go first: remembered, and tried again next time.
     if (now > limit) dropDocs();
+    if (now > limit && ageOut) keepAged('the list with the pointer note would grow the request');
     // Only real growth is refused. A span that is mostly carried attachments comes out about even, and refusing that
     // would retry the same span forever instead of moving on to the next one.
     // The open-items list counts like any other part of the replacement: publishing without it (or with the older list)
@@ -3344,7 +3357,7 @@ export class Trigger {
       return null;
     }
     // the list with every item, still within the size the rule may have
-    const keepAgedChecked = (why) => { keepAged(why); refuseGrowth(); };
+    const keepAgedChecked = (why) => { keepAged(why); if (now > limit) dropDocs(); refuseGrowth(); };
     if (ageOut && !archive) keepAgedChecked('no archive to move aged-out items to');
     if (archive) {
       fs.mkdirSync(path.dirname(archive.path), { recursive: true, mode: 0o700 });
