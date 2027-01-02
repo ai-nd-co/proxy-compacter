@@ -13,8 +13,8 @@ export function docNames(text) {
   const out = [], seen = new Set();
   let before = [];
   for (const tok of String(text).split(/[\s`'"()<>[\]|,;*=]+/)) {
-    if (!tok) continue;
-    const m = tok.length <= 1000 && !tok.includes('://') ? MD.exec(tok) : null;
+    if (!tok || tok.length > 1000) { if (tok) before = []; continue; }
+    const m = !tok.includes('://') ? MD.exec(tok) : null;
     const key = m && `${before.join(' ')}\n${m[1]}`;
     if (m && !seen.has(key)) { seen.add(key); out.push({ raw: m[1], before }); if (out.length >= MAX_NAMES) break; }
     before = [...before, tok.toLowerCase().replace(/(?:'s)?[:.]*$/, '')].slice(-3);
@@ -42,13 +42,13 @@ const READERS = new Set(['cat', 'sed', 'head', 'tail', 'less', 'more', 'bat', 'n
 const FILTERS = new Set([...READERS, 'grep', 'cut', 'fold', 'tr', 'sort', 'uniq', 'awk']);
 const HEREDOC = /<<-?\s*(['"]?)(\w+)\1[^]*?(?:\n[ \t]*\2(?=\n|$)|$)/g;
 // A command line as pipelines: { stages: [[word, ...], ...], hidden } where `hidden` says that its output went to a file,
-// into a substitution, or that it stands after `||`. One pass over the text.
+// into a substitution, or that it stands after `||`, and `depth` in how many `(…)` it is. One pass over the text.
 function pipelines(command) {
   const s = command.replace(HEREDOC, ' ');
   const out = [];
-  let word = null, skip = false, cur = { stages: [[]], hidden: false };
+  let word = null, skip = false, depth = 0, cur = { stages: [[]], hidden: false, depth };
   const endWord = () => { if (word !== null && !skip) cur.stages.at(-1).push(word); if (word !== null) skip = false; word = null; };
-  const end = (hidden = false) => { endWord(); skip = false; out.push(cur); cur = { stages: [[]], hidden }; };
+  const end = (hidden = false) => { endWord(); skip = false; out.push(cur); cur = { stages: [[]], hidden, depth }; };
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (ch === "'") { const j = s.indexOf("'", i + 1), to = j < 0 ? s.length : j; word = (word ?? '') + s.slice(i + 1, to); i = to; continue; }
@@ -65,8 +65,8 @@ function pipelines(command) {
       continue;
     }
     if (ch === '|') { if (s[i + 1] === '|') { i++; end(true); } else { endWord(); cur.stages.push([]); } continue; }
-    if (ch === '\n' || ch === ';' || ch === '&' || ch === ')') { end(); continue; }
-    if (ch === '(' || ch === '`') { const sub = ch === '`' || word?.endsWith('$'); end(sub); continue; }
+    if (ch === '\n' || ch === ';' || ch === '&' || ch === ')') { if (ch === ')' && depth) depth--; end(); continue; }
+    if (ch === '(' || ch === '`') { const sub = ch === '`' || word?.endsWith('$'); if (ch === '(') depth++; end(sub); continue; }
     if (ch === '<') { endWord(); continue; }
     word = (word ?? '') + ch;
   }
@@ -78,7 +78,8 @@ const spelled = (w) => {
   const m = w.length <= 4096 && !w.includes('${') ? /^([^{}]*)\{([^{}]*,[^{}]*)\}([^{}]*)$/.exec(w) : null;
   return m ? m[2].split(',').slice(0, 30).map((x) => m[1] + x + m[3]) : [w];
 };
-// Every `.md` file a shell command showed, as absolute paths. Wider than what captureReads accepts as a read
+// Every `.md` file a shell command showed, each as the absolute paths it can be: one, or one per base when the
+// directory is not known. Wider than what captureReads accepts as a read
 // (`shellReads` refuses a whole line with a variable, a comment or a here-document in it): a file counts here only when
 // a skill names it too, so a wrong guess costs its characters and nothing else. A search (grep, rg) shows lines, not
 // the file, and does not count. `bases`: where a relative path may start when the command does not say.
@@ -87,19 +88,22 @@ export function docsShownBy(command, { cwd = null, home = '/', bases = [] } = {}
   const vars = new Map([['HOME', [home]]]);
   const out = [];
   // the values of a word: its leading variable, `~` and a relative start replaced
-  const values = (w) => valuesOf(w).filter((d) => d.length <= 4096);
+  const against = (p) => (path.isAbsolute(p) ? [path.normalize(p)] : (cwd ? [cwd] : bases).map((d) => path.resolve(d, p)));
+  const values = (w) => (w.length > 4096 ? [] : valuesOf(w).filter((d) => d.length <= 4096));
   const valuesOf = (w) => {
     if (w.startsWith('~/')) return [path.join(home, w.slice(2))];
     const v = VARIABLE.exec(w);
-    if (v) return (vars.get(v[1] ?? v[2]) ?? bases).map((d) => path.join(d, w.slice(v[0].length + 1)));
-    if (w.includes('$')) return [];
-    return path.isAbsolute(w) ? [path.normalize(w)] : (cwd ? [cwd] : bases).map((d) => path.resolve(d, w));
+    if (v) return (vars.get(v[1] ?? v[2]) ?? bases).flatMap((d) => against(path.join(d, w.slice(v[0].length + 1))));
+    return w.includes('$') ? [] : against(w);
   };
-  for (const { stages, hidden } of pipelines(command)) {
+  const outer = [];   // the directory to come back to after each `(…)`
+  for (const { stages, hidden, depth } of pipelines(command)) {
+    while (outer.length < depth) outer.push(cwd);
+    if (outer.length > depth) { cwd = outer[depth]; outer.length = depth; }
     const words = stages[0];
     while (words.length) {
       const a = /^(\w+)=([^]*)$/.exec(words[0]);
-      if (a) vars.set(a[1], /^[~/$]/.test(a[2]) ? values(a[2]).slice(0, 8) : []);
+      if (a) vars.set(a[1], /^[~/$]/.test(a[2]) ? values(a[2]).slice(0, 8) : a[2] && a[2].length <= 4096 && !a[2].includes('$') ? [a[2]] : []);
       else if (!['do', 'then', 'else', 'time', '{'].includes(words[0])) break;
       words.shift();
     }
@@ -107,7 +111,7 @@ export function docsShownBy(command, { cwd = null, home = '/', bases = [] } = {}
     if (cmd === 'cd' && rest.length === 1) { const to = values(rest[0]); cwd = to.length === 1 ? to[0] : null; continue; }
     if (hidden || !READERS.has(cmd) || !stages.slice(1).every((x) => FILTERS.has(x[0]))) continue;
     if (cmd === 'sed' && rest.some((w) => /^(?:-[a-zA-Z]*i|--in-place)/.test(w))) continue;
-    for (const w of rest.flatMap(spelled)) if (!w.startsWith('-') && /\.md$/i.test(w)) out.push(...values(w));
+    for (const w of rest.flatMap(spelled)) if (!w.startsWith('-') && /\.md$/i.test(w)) { const any = values(w); if (any.length) out.push(any); }
   }
   return out;
 }
@@ -123,9 +127,9 @@ export function docsShown(span, { calls = (content) => content, home = '/', base
     for (const b of calls(m.content)) {
       if (b?.type !== 'tool_use' || !ok.has(b.id)) continue;
       const p = b.input?.file_path, cwd = [b.input?.cwd, b.input?.Cwd].find((d) => typeof d === 'string' && path.isAbsolute(d)) ?? null;
-      if (b.name === 'Read' && typeof p === 'string' && path.isAbsolute(p) && /\.md$/i.test(p)) out.push(path.normalize(p));
+      if (b.name === 'Read' && typeof p === 'string' && path.isAbsolute(p) && /\.md$/i.test(p)) out.push([path.normalize(p)]);
       if (b.name === 'Bash' && typeof b.input?.command === 'string') out.push(...docsShownBy(b.input.command, { cwd, home, bases }));
     }
   }
-  return [...new Set(out.reverse())];
+  return [...new Map(out.reverse().map((any) => [any.join('\0'), any])).values()];
 }

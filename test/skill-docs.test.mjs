@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import * as T from '../src/trigger.mjs';
-import { renderStack } from '../src/compactor.mjs';
+import { compact as compactReal, openItem, renderStack } from '../src/compactor.mjs';
 
 const { RuleStore, Trigger, readRootsOf, rereadSettings } = T;
 const PIN = /[\\/]prompts[\\/]tracks[\\/][^\\/]+[.]md$/;
@@ -116,7 +116,7 @@ test('the guards: credential-like path and content, outside the roots, a link, d
   fs.rmSync(gone);
   const r = await compact(bodyOf(12, extra));
   assert.deepEqual(paths(r), [plan], logs.join('\n'));
-  assert.deepEqual(r.skillDocs, [plan]);
+  assert.deepEqual(r.skillDocs, [plan, gone], 'what is only missing is tried again');
   for (const [p, why] of [[secret, 'credential-like content'], [keys, 'credential-like path or not allowed'], [gone, 'missing or not a regular file'], [outside, 'outside the read roots']])
     assert.ok(logs.some((m) => m.endsWith(`skill doc left out: watering -> ${p} (${why})`)), `${p}\n${logs.join('\n')}`);
 });
@@ -168,7 +168,7 @@ test('settings: the budget alone turns it on, with the named roots; off elsewher
   const env = { COMPACT_SKILL_DOCS: '100000', COMPACT_READ_FIRST_ROOTS: 'garden=/srv/garden' };
   const s = rereadSettings(env, 'linux');
   assert.equal(s.skillDocs, 100_000);
-  assert.deepEqual([s.reads, s.pin, s.roots], [0, null, { garden: '/srv/garden' }]);
+  assert.deepEqual([s.reads, s.pin, s.roots], [0, null, { garden: path.resolve('/srv/garden') }]);
   assert.deepEqual(rereadSettings({}, 'linux').skillDocs, undefined);
   assert.equal(rereadSettings({ COMPACT_SKILL_DOCS: 'lots' }, 'linux').skillDocs, undefined);
   assert.equal(rereadSettings(env, 'darwin').skillDocs, undefined);
@@ -212,4 +212,133 @@ test('a path relative to the skill or to the workspace, or both, in every named 
       assert.equal(r.reads[0].text, `     1\t# X of ${name}`);
     }
   }
+});
+
+// --- audit round 1 ------------------------------------------------------------------------------------------------
+test('a relative read whose directory is not known is one file, in the workspace of the newest loaded skill that names it', { skip }, () => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'pc-sdoc-')));
+  const roots = Object.fromEntries(['garden', 'shed', 'orchard'].map((n) => [n, path.join(dir, n)]));
+  for (const r of Object.values(roots)) { fs.mkdirSync(path.join(r, 'docs'), { recursive: true }); fs.writeFileSync(path.join(r, 'docs/a.md'), 'a\n'); }
+  const sk = (n, body) => skill(path.join(roots[n], '.claude/skills', `of-${n}`), body);
+  const got = (skills, span) => T.skillDocsRead(skills, span, { roots }).map((d) => d.path);
+  const cat = bash('cat docs/a.md');
+  assert.deepEqual(got([sk('garden', 'See `docs/a.md`.'), sk('shed', 'See `docs/a.md`.')], cat), [path.join(roots.shed, 'docs/a.md')]);
+  assert.deepEqual(got([sk('shed', 'See `docs/a.md`.'), sk('garden', 'Nothing.')], cat), [path.join(roots.shed, 'docs/a.md')]);
+  // named in another workspace, which no loaded skill lies in: a read by its whole path counts, a relative one does not
+  const named = [sk('garden', `See \`${roots.orchard}/docs/a.md\`.`)];
+  assert.deepEqual(got(named, cat), []);
+  assert.deepEqual(got(named, bash(`cat ${roots.orchard}/docs/a.md`)), [path.join(roots.orchard, 'docs/a.md')]);
+});
+
+test('shell: a cd inside (…) ends there; a variable may hold a relative path', { skip }, () => {
+  const t = ws();
+  const got = (command) => T.skillDocsRead([skill(t.skillDir, 'See `docs/soil.md`.')], call('Bash', { command, cwd: t.root })).map((d) => d.path);
+  assert.deepEqual(got('(cd /shed && cat a.md); cat docs/soil.md'), [t.doc]);
+  assert.deepEqual(got('(cd /shed; (cd /barn); ls) && cat docs/soil.md'), [t.doc]);
+  assert.deepEqual(got('D=docs; cat "$D/soil.md"'), [t.doc]);
+  assert.deepEqual(got('(cd docs && cat soil.md)'), [t.doc]);
+  assert.deepEqual(got('cd /shed; cat docs/soil.md'), [], 'a plain cd stays');
+});
+
+// the real compactor, its summariser answering with a fixed text
+const real = (t, layout) => {
+  const logs = [];
+  const glm = { baseUrl: 'https://stub.invalid', apiKey: 'k', model: 'm', attempts: 1, async fetch() {
+    return { ok: true, status: 200, async json() { return { content: [{ type: 'text', text: `Task: water the ferns.\n- watered ${'and watered again '.repeat(60)}` }], stop_reason: 'end_turn', usage: {} }; } };
+  } };
+  const dir = fs.mkdtempSync(path.join(t.dir, 'run-'));
+  const tr = new Trigger({ store: new RuleStore(path.join(dir, 'store'), () => {}), archiveDir: layout === 3 ? path.join(dir, 'archive') : null, trigger: 10, fraction: 0.5, hardCap: 1e9, retryMs: 0, log: (x) => logs.push(x), render: renderStack,
+    readRoots: [t.dir], skillDocs: 100_000, compact: (a) => compactReal({ ...a, glm, layout, log: () => {} }) });
+  return async (body) => { const r = await tr.onUsage('s', { cache_read_input_tokens: 1e6 }, body); assert.ok(r, logs.join('\n')); return r; };
+};
+for (const layout of [1, 2, 3]) test(`layout ${layout}: a skill typed in the opening message, and one loaded by the Skill tool, name their files`, { skip }, async () => {
+  const t = ws();
+  const text = skill(t.skillDir, 'See `docs/soil.md`.').text;
+  // the opening message stays in front of the summary, the skill's text with it
+  const typed = (k) => { const b = bodyOf(k, read(t.doc)); b.messages[0].content = [{ type: 'text', text: '<command-message>watering</command-message>\n<command-name>/watering</command-name>' }, { type: 'text', text }]; return b; };
+  const loaded = (k) => { const [a, u] = call('Skill', { skill: 'watering' }); u.content.push({ type: 'text', text }); return bodyOf(k, [a, u, ...read(t.doc)]); };
+  for (const make of [typed, loaded]) {
+    const compact = real(t, layout);
+    call.n = 0;
+    assert.deepEqual(paths(await compact(make(12))), [t.doc], make.name);
+    call.n = 0;
+    assert.deepEqual(paths(await compact(make(30))), [t.doc], `${make.name}, second compaction`);
+  }
+});
+
+// One compaction whose list lets an item go: `kept` characters of list when it may not, and a file of `doc` characters.
+async function aging(t, { kept, doc }) {
+  fs.writeFileSync(t.ref, bulk('ferns', doc));
+  const logs = [], big = `OWES: agent → Ann: ${'w'.repeat(kept)}`;
+  const item = openItem(['ASKED: agent → Bo: when?'], { ages: [0] }), fallback = openItem(['ASKED: agent → Bo: when?', big], { ages: [0, 3] });
+  const tr = new Trigger({ store: new RuleStore(path.join(t.dir, 'store'), () => {}), archiveDir: path.join(t.dir, 'archive'), trigger: 10, fraction: 0.5, hardCap: 1e9, log: (x) => logs.push(x), render: renderStack, readRoots: [t.dir], skillDocs: 100_000,
+    compact: async () => {
+      const sk = skill(t.skillDir, 'See references/ferns.md');
+      const blocks = [{ header: 'H', layout: 2, attrs: {}, recompacted: 0, items: [{ kind: 'work-summary', text: 'Did.' }, item, { kind: 'skill', ...sk }] }];
+      return { blocks, summary: renderStack(blocks), openAgeOut: { item, fallback, aged: [big], after: 3 } };
+    } });
+  const r = await tr.onUsage('s', { cache_read_input_tokens: 1e6 }, bodyOf(12, read(t.ref), 10_000));
+  return { r, logs, listed: JSON.stringify(r?.blocks ?? '').includes('wwwww') };
+}
+test('the files go before the list of open items gets its old entries back', { skip }, async () => {
+  const { r, logs, listed } = await aging(ws(), { kept: 90_000, doc: 80_000 });
+  assert.ok(r, logs.join('\n'));
+  assert.equal(r.reads, undefined);
+  assert.equal(listed, false, 'the aged-out entry left the list');
+});
+test('the files go when the old entries have to come back because the archive has no section for them', { skip }, async () => {
+  const link = fs.linkSync;
+  fs.linkSync = () => { throw Object.assign(new Error('no links'), { code: 'EPERM' }); };
+  try {
+    const { r, logs, listed } = await aging(ws(), { kept: 40_000, doc: 40_000 });
+    assert.ok(r, logs.join('\n'));
+    assert.equal(r.reads, undefined);
+    assert.equal(listed, true);
+  } finally { fs.linkSync = link; }
+});
+
+test('pins off: a file to read first that does not fit is left out too, not the compaction', { skip }, async () => {
+  const t = ws();
+  t.w('docs/first.md', bulk('first', 50_000));
+  const { logs, compact } = setup(t, [skill(t.skillDir, 'Read `docs/first.md` first.')]);
+  const r = await compact(bodyOf(12, [], 3_000));
+  assert.equal(r.reads, undefined, logs.join('\n'));
+});
+
+test('a file named by a link, and one missing for a round, are still there at later compactions', { skip }, async () => {
+  const t = ws();
+  const v2 = t.w('docs/v2.md', 'two\n'), current = path.join(t.root, 'docs/current.md');
+  fs.symlinkSync('v2.md', current);
+  const { logs, compact } = setup(t, [skill(t.skillDir, 'See `docs/current.md` and `docs/soil.md`.')]);
+  const extra = [...read(t.doc), ...read(current)];
+  assert.deepEqual(paths(await compact(bodyOf(12, extra))), [v2, t.doc]);
+  const text = fs.readFileSync(t.doc);
+  fs.rmSync(t.doc);
+  assert.deepEqual(paths(await compact(bodyOf(30, extra))), [v2], logs.join('\n'));
+  fs.writeFileSync(t.doc, text);
+  assert.deepEqual(paths(await compact(bodyOf(48, extra))).sort(), [v2, t.doc].sort());
+});
+
+test('a skill in .codex/skills or .agents/skills has a workspace, and its own files are no secrets', { skip }, async () => {
+  for (const folder of ['.codex', '.agents']) {
+    const t = ws(), own = t.w(`${folder}/skills/watering/references/own.md`, 'own\n');
+    const { logs, compact } = setup(t, [skill(path.join(t.root, folder, 'skills/watering'), 'See `docs/soil.md`.')]);
+    assert.deepEqual(paths(await compact(bodyOf(12, [...bash('cat docs/soil.md'), ...read(own)]))), [own, t.doc], `${folder}\n${logs.join('\n')}`);
+  }
+});
+
+test('work stays small: no file opened past the count limit, one workspace lookup per skill, long words skipped', { skip }, () => {
+  const t = ws();
+  const docs = Array.from({ length: 30 }, (_, i) => ({ path: t.w(`docs/n${i}.md`, `n${i}\n`), named: path.join(t.root, `docs/n${i}.md`), skill: 'watering' }));
+  const open = fs.openSync, native = fs.realpathSync.native;
+  let opened = 0, looked = 0;
+  fs.openSync = (...a) => { opened++; return open(...a); };
+  try { assert.equal(T.captureSkillDocs(docs, { total: 1e5, max: 2, readRoots: [t.dir] }).keep.length, 30); } finally { fs.openSync = open; }
+  assert.equal(opened, 2);
+  fs.realpathSync.native = (...a) => { looked++; return native(...a); };
+  try { T.skillDocsRead([skill(t.skillDir, Array.from({ length: 500 }, (_, i) => `docs/m${i}.md`).join(' '))], []); } finally { fs.realpathSync.native = native; }
+  assert.ok(looked < 10, String(looked));
+  const t0 = process.hrtime.bigint();
+  T.skillDocsRead([skill(t.skillDir, `${'.'.repeat(100_000)}x docs/soil.md`)], []);
+  assert.ok(Number(process.hrtime.bigint() - t0) / 1e6 < 500);
 });
