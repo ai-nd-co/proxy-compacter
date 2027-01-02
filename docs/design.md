@@ -816,9 +816,10 @@ replayed skill refers to **and** the agent has read. It needs neither `COMPACT_R
   The rule remembers the paths (`skillDocs`, at most 30, those left out for room or missing just now included). A rule
   still holds at most 20 files in all, so an older version reads it after a rollback; it ignores `skillDocs`, and drops
   the files at its next compaction. When the request would grow past the usual tolerance (2% and 200 tokens), these
-  files are left out of that rule first, before anything else gives way. If that is not enough, so are the files to read
-  first that only this setting brought: the rule then has the re-read files it would have without the setting, and only
-  then can the compaction be refused. The log has one more line for each step, with the number of files left out.
+  files are left out of that rule before anything else gives way. If a file to read first that only this setting brought
+  would go with them, it is tried without the others first, the ordinary re-reads included, as none may take its room.
+  If that is not enough, or no such file is at stake, the rule has the re-read files it would have without the setting,
+  and only then can the compaction be refused. The log has one more line for each step, with the number of files left out.
 
 ## Running it for a real session
 
