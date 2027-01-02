@@ -161,7 +161,7 @@ test('files that would make the request grow are left out, not the compaction', 
   const r = await compact(bodyOf(12, read(t.ref), 3_000));
   assert.equal(r.reads, undefined);
   assert.deepEqual(r.skillDocs, [t.ref], 'tried again at the next compaction');
-  assert.ok(logs.some((m) => m.includes('skill docs left out this round: 1 file(s)')), logs.join('\n'));
+  assert.ok(logs.some((m) => m.includes('skill files left out this round: 1 re-read file(s)')), logs.join('\n'));
 });
 
 test('settings: the budget alone turns it on, with the named roots; off elsewhere than Linux', () => {
@@ -373,13 +373,13 @@ test('pins off: a large reference goes, the small file to read first stays, and 
   assert.deepEqual(paths(r), [start], logs.join('\n'));
   assert.deepEqual(r.skillDocs, [large]);
   assert.ok(logs.some((l) => l.includes('1 re-read files (1 pinned)')), logs.join('\n'));
-  assert.ok(logs.some((l) => l.includes('skill docs left out this round: 1 file(s)')));
+  assert.ok(logs.some((l) => l.includes('skill files left out this round: 1 re-read file(s)')));
   // not even that one fits
   t.w('docs/start.md', bulk('start', 50_000));
   const b = setup({ ...t, dir: path.join(t.dir, 'b') }, [skill(t.skillDir, 'Read `docs/start.md` first. Then `docs/large.md`.')], { readRoots: [t.dir] });
   assert.equal((await b.compact(bodyOf(12, [...read(start), ...read(large)], 3_000))).reads, undefined);
   assert.ok(b.logs.some((l) => l.includes('0 re-read files (0 pinned)')), b.logs.join('\n'));
-  assert.ok(b.logs.some((l) => l.includes('skill read-first files left out this round: 1 file(s)')));
+  assert.ok(b.logs.some((l) => l.includes('skill files left out this round: 1 re-read file(s)')));
 });
 
 test('pins on: a skill typed in the opening message keeps its file to read first beside a newer large reference', { skip }, async () => {
@@ -417,11 +417,15 @@ test('a relative cd through a variable keeps its folder, and a variable may hold
 test('with ordinary re-reads on, a reference left out for room does not come back in place of the file to read first', { skip }, async () => {
   const t = ws();
   const start = t.w('docs/start.md', bulk('start', 7_500)), ref = t.w('docs/ref.md', bulk('ref', 10_000));
-  const { logs, compact } = setup(t, [skill(t.skillDir, 'Read `docs/start.md` first. See `docs/ref.md`.')], { reads: 1 });
-  const r = await compact(bodyOf(12, [...read(start), ...read(ref)], 2_500));
-  assert.ok(logs.some((l) => l.includes('skill docs left out this round: 1 file(s)')), logs.join('\n'));
-  assert.deepEqual(paths(r), [start], logs.join('\n'));
-  assert.deepEqual(r.skillDocs, [ref]);
+  // (an older ordinary file does not either)
+  const notes = t.w('notes.txt', bulk('notes', 11_000)), reads = [...read(start), ...read(ref)];
+  for (const [i, more] of [[], read(notes)].entries()) {
+    const { logs, compact } = setup({ ...t, dir: path.join(t.dir, `s${i}`) }, [skill(t.skillDir, 'Read `docs/start.md` first. See `docs/ref.md`.')], { reads: 1, readRoots: [t.dir] });
+    const r = await compact(bodyOf(12, [...more, ...reads], 2_500));
+    assert.ok(logs.some((l) => l.includes(`skill files left out this round: ${i + 1} re-read file(s)`)), logs.join('\n'));
+    assert.deepEqual(paths(r), [start], logs.join('\n'));
+    assert.deepEqual(r.skillDocs, [ref]);
+  }
 });
 
 for (const at of ['.claude', '.codex', '.agents']) test(`a file to read first is found from a skill in ${at}/skills, and a newer large reference does not displace it`, { skip }, async () => {

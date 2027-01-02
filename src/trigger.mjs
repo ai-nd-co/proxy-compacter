@@ -3227,20 +3227,17 @@ export class Trigger {
       // more files than a rule may hold (validRule, also that of a version without them). A read-first file that found no
       // room above may still find it here, and one that finds none here either may still be an ordinary (partial) re-read; another copy of a role file, and a pin collapsed away, never come back this way.
       let docReads = [], docCopies = [];
-      if (withDocs) {
+      if (withDocs && !without) {
         const shut = new Set([...plan.files, ...pinReads.map((r) => r.path), ...(collapse?.dropped || []), ...(plan.twins || []), ...carriedSkillFiles]);
         const isTwin = (p) => this.pin && this.pin.test(p) && isRoleFile(p) && plan.files.some((q) => path.basename(q) === path.basename(p));
         const docs = skillDocsRead(named, M.slice(c.base, c.cut), { roots: this.roots || {}, carried: [...ruleDocs(prev), ...(inheritedSkills?.docs || [])] }).filter((d) => !shut.has(d.path) && !isTwin(d.path));
-        // left out to save room: nor as ordinary re-reads, which would take the room of the files to read first
-        if (without) docCopies = docs.map((d) => d.path);
-        else {
-          const got = captureSkillDocs(docs, { total: this.skillDocs, max: Math.max(0, Math.min(SKILL_DOCS_MAX, 10 + PIN_MAX - pinReads.length - this.reads)), sent: pinReads, readRoots: this.readRoots, log: quiet ? () => {} : logPin });
-          docReads = got.reads;
-          docPathsKept = got.keep;
-          docCopies = got.same;
-        }
+        const got = captureSkillDocs(docs, { total: this.skillDocs, max: Math.max(0, Math.min(SKILL_DOCS_MAX, 10 + PIN_MAX - pinReads.length - this.reads)), sent: pinReads, readRoots: this.readRoots, log: quiet ? () => {} : logPin });
+        docReads = got.reads;
+        docPathsKept = got.keep;
+        docCopies = got.same;
       }
-      return [...pinReads, ...docReads, ...(this.reads > 0 ? captureReads(M.slice(c.base, c.cut), { max: this.reads, picks, exclude: [...rawPinFiles, ...carriedSkillFiles, ...docReads.map((r) => r.path), ...docCopies, ...(collapse?.dropped || []), ...(plan.twins || [])], readRoots: this.readRoots }) : [])];
+      // (at the first step down no ordinary re-read either: none may take the room of a file to read first)
+      return [...pinReads, ...docReads, ...(this.reads > 0 && without !== 1 ? captureReads(M.slice(c.base, c.cut), { max: this.reads, picks, exclude: [...rawPinFiles, ...carriedSkillFiles, ...docReads.map((r) => r.path), ...docCopies, ...(collapse?.dropped || []), ...(plan.twins || [])], readRoots: this.readRoots }) : [])];
     };
     const reads = replayReads(skills);
     // the whole state or no compaction: dropping one tool would bring back the very 400 this replay prevents
@@ -3293,15 +3290,18 @@ export class Trigger {
       const alt = [...blocks.slice(0, last), { ...blocks[last], items: blocks[last].items.map((it, i) => (i === at ? ageOut.fallback : it)) }];
       return estTokensOf(projected(body, { ...rule, blocks: alt, summary: [headerNow(), legacy, this.render(alt)].filter(Boolean).join('\n\n') }));
     };
-    // The files of the skills never stand in the way of a compaction: remembered, and tried again next time. First those the
-    // skills only refer to go, then whatever else this setting brought (`replayReads`).
+    // The files of the skills never stand in the way of a compaction: remembered, and tried again next time. First all but
+    // the files to read first go, the ordinary re-reads too, then whatever else this setting brought (`replayReads`).
     let replayed = skills, without = 0;
     const dropDocs = (fits = () => now <= limit) => {
       while (this.skillDocs > 0 && without < 2 && !fits()) {
+        const has = (list, r) => list.some((x) => x.path === r.path && x.text === r.text);
+        const off = without ? null : replayReads(replayed, true, 2);
         const before = rule.reads || [], after = replayReads(replayed, true, ++without);
-        const gone = before.filter((r) => !after.some((x) => x.path === r.path && x.text === r.text)).length;
+        if (off && after.every((r) => has(off, r))) continue;   // no file to read first is at stake: as without the setting
+        const gone = before.filter((r) => !has(after, r)).length;
         if (after.length) rule.reads = after; else delete rule.reads;
-        if (gone) this.log(`[compact] ${session}: skill ${without === 1 ? 'docs' : 'read-first files'} left out this round: ${gone} file(s) would grow the request`);
+        if (gone) this.log(`[compact] ${session}: skill files left out this round: ${gone} re-read file(s) would grow the request`);
         now = estTokensOf(projected(body, rule));
       }
     };
